@@ -53,8 +53,12 @@ struct AssembledFace {
   // counter-clockwise winding about `normal`, covered area) and a triangulation
   // that fails those checks is rejected with `Errc::degenerate`. The hint is
   // ignored, and the face is triangulated as usual, when welding or winding
-  // normalization would change the vertex order it refers to.
-  std::optional<Triangulation2> triangulation;
+  // normalization would change the vertex order it refers to. The default
+  // initializer keeps aggregate initialization with three members
+  // (`AssembledFace{outer, holes, normal}`) warning-free under
+  // -Wmissing-field-initializers, which GCC and Clang enable in -Wextra and the
+  // project escalates with -Werror.
+  std::optional<Triangulation2> triangulation{};
 };
 
 namespace detail {
