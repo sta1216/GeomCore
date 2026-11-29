@@ -102,3 +102,12 @@ TEST_CASE("nurbs assemble: heal still pins its message") {
   CHECK(std::string_view(healed.error().message) ==
         "heal_brep: surface type is not supported yet");
 }
+
+// A rounded square mixes straight walls with convex quarter-circle corners; the
+// caps carry the arcs as `CircleCurve3` spans and every wall is a NURBS patch.
+TEST_CASE("nurbs assemble: a rounded square prism assembles") {
+  const geom::Result<geom::Brep> solid = nurbs_fixtures::rounded_square_prism(4.0, 1.0, 2.0);
+  REQUIRE(solid.has_value());
+  CHECK(geom::validate_topology(solid.value()).ok());
+  CHECK(solid.value().geometry().surfaces.size() == 10u);
+}

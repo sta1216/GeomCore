@@ -97,3 +97,23 @@ TEST_CASE("nurbs measure: a capsule prism keeps its exact arc-aware volume") {
   REQUIRE(volume.has_value());
   CHECK(volume.value() == doctest::Approx(expected).epsilon(1e-10));
 }
+
+// A concave section: the L-shaped hexagon. Straight walls only, so the quadrature
+// is exact up to rounding, but the reflex corner exercises the wall orientation
+// rule on a concave loop.
+TEST_CASE("nurbs measure: a concave hexagon prism keeps its exact volume") {
+  constexpr double side = 2.0;
+  constexpr double height = 3.0;
+  const geom::Result<geom::Brep> solid = nurbs_fixtures::concave_hexagon_prism(side, height);
+  REQUIRE(solid.has_value());
+  CHECK(geom::validate_topology(solid.value()).ok());
+
+  const double expected =
+      geom::polygon_area2(nurbs_fixtures::concave_hexagon_profile(side)) * height;
+  CHECK(expected == doctest::Approx(0.75 * side * side * height).epsilon(1e-12));
+  const geom::SolidId solid_id = solid.value().solid_ids().front();
+  const geom::Result<double> volume =
+      geom::detail::curved_solid_volume(solid.value(), solid_id, 1e-9);
+  REQUIRE(volume.has_value());
+  CHECK(volume.value() == doctest::Approx(expected).epsilon(1e-10));
+}

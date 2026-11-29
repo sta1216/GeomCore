@@ -366,9 +366,8 @@ inline geom::CircleCurve3 arc_circle(const Point2d& center, double radius, doubl
 // A capsule section (two straight sides, two half-circle caps) extruded along z.
 // Each section segment becomes one wall patch, and both caps are planar faces
 // whose loops carry the arc provenance, so the planar area is exact.
-inline std::vector<geom::CurvedAssembledFace> capsule_prism_faces(double w, double h,
-                                                                 double height) {
-  const CurvedProfile2d profile = capsule_profile(w, h);
+inline std::vector<geom::CurvedAssembledFace> curved_section_prism_faces(
+    const CurvedProfile2d& profile, double height) {
 
   std::vector<geom::CurvedAssembledFace> faces;
 
@@ -458,7 +457,39 @@ inline std::vector<geom::CurvedAssembledFace> capsule_prism_faces(double w, doub
 // The assembled capsule prism, or the assembler error.
 inline geom::Result<geom::Brep> capsule_prism(double w, double h, double height,
                                               double tolerance = 1e-9) {
-  return geom::assemble_curved_solid(capsule_prism_faces(w, h, height), tolerance);
+  return geom::assemble_curved_solid(curved_section_prism_faces(capsule_profile(w, h), height),
+                                     tolerance);
+}
+
+// The same construction for any mixed line/arc section: a rounded square prism
+// mixes four straight walls with four convex quarter-circle corners.
+inline geom::Result<geom::Brep> rounded_square_prism(double side, double radius, double height,
+                                                     double tolerance = 1e-9) {
+  return geom::assemble_curved_solid(
+      curved_section_prism_faces(rounded_square_profile(side, radius), height), tolerance);
+}
+
+// A concave polygon prism (a reflex corner exercises the wall orientation rule on
+// a concave loop): the L-shaped hexagon with a 2 x 2 notch.
+inline Polygon2d concave_hexagon_profile(double side) {
+  const double notch = 0.5 * side;
+  Polygon2d polygon;
+  polygon.vertices = {Point2d{0.0, 0.0},
+                      Point2d{side, 0.0},
+                      Point2d{side, notch},
+                      Point2d{notch, notch},
+                      Point2d{notch, side},
+                      Point2d{0.0, side}};
+  polygon.ring_starts = {0u, static_cast<std::uint32_t>(polygon.vertices.size())};
+  return polygon;
+}
+
+inline geom::Result<geom::Brep> concave_hexagon_prism(double side, double height,
+                                                      double tolerance = 1e-9) {
+  return geom::assemble_curved_solid(
+      curved_section_prism_faces(curved_profile_from_polygon2(concave_hexagon_profile(side)),
+                                 height),
+      tolerance);
 }
 
 // A regular hexagonal prism: planar polygon caps and one bilinear NURBS patch per
