@@ -41,6 +41,7 @@
 #include <vector>
 
 #include <geom/brep/assemble.hpp>
+#include <geom/brep/detail/faceted_certificate.hpp>
 #include <geom/brep/detail/faceted_mesh.hpp>
 #include <geom/brep/detail/sweep_path.hpp>
 #include <geom/brep/plane_frame.hpp>
@@ -206,6 +207,27 @@ inline Result<Brep> loft_between(const Plane3& start_plane,
     return Error{Errc::degenerate, message};
   }
 
+  // A section that twists far enough reverses the profile edges: the bands then
+  // cross even though both caps are valid polygons. Rejecting an edge whose
+  // direction flips keeps the correspondence honest (the caller still owns which
+  // vertex joins which).
+  {
+    const std::vector<std::vector<Point2d>>& first = start_rings.value();
+    const std::vector<std::vector<Point2d>>& second = end_rings.value();
+    for (std::size_t r = 0; r < first.size(); ++r) {
+      for (std::size_t i = 0; i < first[r].size(); ++i) {
+        const std::size_t next = (i + 1u) % first[r].size();
+        const double ax = first[r][next][0] - first[r][i][0];
+        const double ay = first[r][next][1] - first[r][i][1];
+        const double bx = second[r][next][0] - second[r][i][0];
+        const double by = second[r][next][1] - second[r][i][1];
+        if (ax * bx + ay * by <= 0.0) {
+          return Error{Errc::degenerate, "loft_between: the loft self-intersects"};
+        }
+      }
+    }
+  }
+
   // Both sections share the start frame's (u, v) and normal, so vertex i of a
   // ring joins vertex i of the same ring in the other section.
   std::vector<detail::SectionFrame> sections(2);
@@ -222,6 +244,10 @@ inline Result<Brep> loft_between(const Plane3& start_plane,
   detail::FacetedMesh mesh =
       detail::faceted_mesh(sections, station_profiles, certificate, end_certificate,
                            ring_sizes);
+
+  if (detail::faceted_self_intersects(mesh.facets, tolerance)) {
+    return Error{Errc::degenerate, "loft_between: the loft self-intersects"};
+  }
 
   Result<Brep> assembled = assemble_solid(mesh.faces, tolerance);
   if (!assembled) {

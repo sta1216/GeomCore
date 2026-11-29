@@ -94,14 +94,37 @@ inline void faceted_band(std::vector<AssembledFace>& faces,
   append({a0, b1, b0});
 }
 
+// A cap hint is only reusable when it indexes exactly the cap's ring vertices.
+// `triangulate_polygon2` drops collinear vertices, so a profile with a collinear
+// vertex produces a hint whose indices no longer match the caller's rings; the
+// assembler notices through its vertex-count check and re-triangulates, and the
+// certificate must do the same instead of reading a wrong triangulation.
+inline bool cap_hint_matches(const Triangulation2& hint,
+                             std::span<const std::uint32_t> ring_sizes) noexcept {
+  if (!hint.ok || hint.triangles.empty()) return false;
+  std::size_t total = 0;
+  for (std::uint32_t size : ring_sizes) total += size;
+  if (total < 3u) return false;
+  const std::size_t expected_triangles = total + 2u * ring_sizes.size() - 4u;
+  if (hint.triangles.size() != expected_triangles) return false;
+  for (const std::array<std::uint32_t, 3>& triangle : hint.triangles) {
+    for (std::uint32_t index : triangle) {
+      if (index >= total) return false;
+    }
+  }
+  return true;
+}
+
 // Core builder: `station_points[s][r][i]` is the 3D point of ring `r`, vertex `i`
 // at station `s`. `start_hint` / `end_hint` are the cap triangulations (empty or
 // `!ok` disables the reuse hint and the cap facets for that cap).
+// `per_edge_owners` gives every band quad its own owner id, which the loft needs
+// because two quads of one band can cross each other.
 inline FacetedMesh faceted_mesh_core(
     std::span<const SectionFrame> sections,
     std::span<const std::vector<std::vector<Point3d>>> station_points,
     std::span<const std::uint32_t> ring_sizes, const Triangulation2& start_hint,
-    const Triangulation2& end_hint) {
+    const Triangulation2& end_hint, bool per_edge_owners) {
   FacetedMesh mesh;
   const std::size_t station_count = sections.size();
   const std::int64_t bands = static_cast<std::int64_t>(station_count) - 1;
@@ -116,12 +139,18 @@ inline FacetedMesh faceted_mesh_core(
   const Vec3d& start_normal = sections.front().normal;
   end_cap.normal = sections.back().normal;
   start_cap.normal = Vec3d{-start_normal[0], -start_normal[1], -start_normal[2]};
-  const bool has_start_hint = start_hint.ok && !start_hint.triangles.empty();
-  const bool has_end_hint = end_hint.ok && !end_hint.triangles.empty();
+  const bool has_start_hint = cap_hint_matches(start_hint, ring_sizes);
+  const bool has_end_hint = cap_hint_matches(end_hint, ring_sizes);
+  std::size_t edge_total = 0;
+  for (std::uint32_t size : ring_sizes) edge_total += size;
+  const int end_cap_owner =
+      per_edge_owners ? static_cast<int>(bands) * static_cast<int>(edge_total)
+                      : static_cast<int>(bands);
+  const Triangulation2 start_mirror =
+      has_start_hint ? extrude_reverse_triangulation(start_hint, sizes)
+                      : Triangulation2{};
   if (has_end_hint) end_cap.triangulation = end_hint;
-  if (has_start_hint) {
-    start_cap.triangulation = extrude_reverse_triangulation(start_hint, sizes);
-  }
+  if (has_start_hint) start_cap.triangulation = start_mirror;
   for (std::size_t r = 0; r < ring_count; ++r) {
     std::vector<Point3d> reversed(station_points.front()[r].rbegin(),
                                   station_points.front()[r].rend());
@@ -137,33 +166,34 @@ inline FacetedMesh faceted_mesh_core(
   mesh.faces.push_back(std::move(end_cap));
 
   // Cap facets come from each cap's certificate triangulation mapped through its
-  // 3D points; the start cap mirrors the triangle winding like its rings.
+  // 3D points. The start cap uses the mirrored triangulation (per-ring mirror plus
+  // the winding swap), so the indices already match its reversed rings.
   const auto append_cap_facets = [&mesh, &station_points, &ring_sizes](
-                                    std::size_t station, bool reversed, int owner,
-                                    const Triangulation2& hint) {
+                                     std::size_t station, int owner,
+                                     const Triangulation2& hint) {
     std::vector<Point3d> flat;
     for (std::size_t r = 0; r < ring_sizes.size(); ++r) {
       flat.insert(flat.end(), station_points[station][r].begin(),
                   station_points[station][r].end());
     }
-    const std::size_t total = flat.size();
     for (const std::array<std::uint32_t, 3>& triangle : hint.triangles) {
       std::array<Point3d, 3> triangle_points{};
       for (int k = 0; k < 3; ++k) {
-        std::size_t index = triangle[static_cast<std::size_t>(k)];
-        if (reversed) index = total - 1u - index;
-        triangle_points[static_cast<std::size_t>(k)] = flat[index];
+        triangle_points[static_cast<std::size_t>(k)] =
+            flat[triangle[static_cast<std::size_t>(k)]];
       }
-      if (reversed) std::swap(triangle_points[1], triangle_points[2]);
       mesh.facets.push_back(FacetTriangle{triangle_points, Vec3d{}, owner});
     }
   };
-  if (has_start_hint) append_cap_facets(0u, true, -1, start_hint);
-  if (has_end_hint) {
-    append_cap_facets(station_count - 1u, false, static_cast<int>(bands), end_hint);
+  if (has_start_hint && ring_sizes.size() == 1u) {
+    append_cap_facets(0u, -1, start_mirror);
+  }
+  if (has_end_hint && ring_sizes.size() == 1u) {
+    append_cap_facets(station_count - 1u, end_cap_owner, end_hint);
   }
 
   // One band pair per profile edge per station pair.
+  std::size_t ring_offset = 0;
   for (std::size_t r = 0; r < ring_count; ++r) {
     const std::size_t ring_size = station_points.front()[r].size();
     for (std::size_t s = 0; s + 1u < station_count; ++s) {
@@ -171,10 +201,16 @@ inline FacetedMesh faceted_mesh_core(
       const std::vector<Point3d>& upper = station_points[s + 1u][r];
       for (std::size_t i = 0; i < ring_size; ++i) {
         const std::size_t next = (i + 1u) % ring_size;
+        const int band_owner =
+            per_edge_owners
+                ? static_cast<int>(s) * static_cast<int>(edge_total) +
+                      static_cast<int>(ring_offset + i)
+                : static_cast<int>(s);
         faceted_band(mesh.faces, mesh.facets, lower[i], lower[next], upper[i],
-                     upper[next], sections[s].normal, static_cast<int>(s));
+                     upper[next], sections[s].normal, band_owner);
       }
     }
+    ring_offset += ring_size;
   }
 
   return mesh;
@@ -197,7 +233,7 @@ inline FacetedMesh faceted_mesh(std::span<const SectionFrame> sections,
     }
   }
   return faceted_mesh_core(sections, station_points, ring_sizes, cap_triangulation,
-                           cap_triangulation);
+                           cap_triangulation, false);
 }
 
 // Loft shape: one profile per station (both profiles share the same ring
@@ -219,7 +255,8 @@ inline FacetedMesh faceted_mesh(std::span<const SectionFrame> sections,
       }
     }
   }
-  return faceted_mesh_core(sections, station_points, ring_sizes, start_hint, end_hint);
+  return faceted_mesh_core(sections, station_points, ring_sizes, start_hint, end_hint,
+                           true);
 }
 
 }  // namespace detail

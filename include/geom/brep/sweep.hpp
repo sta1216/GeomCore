@@ -34,6 +34,7 @@
 #include <vector>
 
 #include <geom/brep/assemble.hpp>
+#include <geom/brep/detail/faceted_certificate.hpp>
 #include <geom/brep/detail/faceted_mesh.hpp>
 #include <geom/brep/detail/sweep_path.hpp>
 #include <geom/cgeom/polygon2.hpp>
@@ -139,6 +140,10 @@ inline Result<Brep> sweep_profile(const NurbsCurve& path, const Polygon2d& profi
 
   detail::FacetedMesh mesh = detail::faceted_mesh(
       sections.value(), certificate_profile, certificate, ring_sizes);
+
+  if (detail::faceted_self_intersects(mesh.facets, tolerance)) {
+    return Error{Errc::degenerate, "sweep_profile: the sweep self-intersects"};
+  }
 
   Result<Brep> assembled = assemble_solid(mesh.faces, tolerance);
   if (!assembled) {
