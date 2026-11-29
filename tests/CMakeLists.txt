@@ -101,6 +101,7 @@ set(GEOM_TEST_SOURCES
   unit/half_space_test.cpp
   unit/fillet_prism_test.cpp
   unit/fillet_box_rounded_test.cpp
+  unit/sweep_path_test.cpp
   unit/extrude_test.cpp
 )
 
