@@ -104,6 +104,7 @@ set(GEOM_TEST_SOURCES
   unit/sweep_path_test.cpp
   unit/faceted_mesh_test.cpp
   unit/sweep_test.cpp
+  unit/loft_test.cpp
   unit/extrude_test.cpp
 )
 

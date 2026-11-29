@@ -1,17 +1,22 @@
 #pragma once
 
-// Builds the faceted polyhedron of a swept profile: two cap faces and two
-// triangles per profile edge per station pair. Everything downstream (assembly,
-// booleans, volume, tessellation) sees an ordinary planar-faced Brep, which is
-// why the sweep needs no surface geometry of its own.
+// Builds the faceted polyhedron of a swept or lofted profile: two cap faces and
+// two triangles per profile edge per station pair. Everything downstream
+// (assembly, booleans, volume, tessellation) sees an ordinary planar-faced Brep,
+// which is why the sweep needs no surface geometry of its own.
 //
-// Geometry contract: `profile` holds the NORMALIZED rings (outer ring
-// counter-clockwise, holes clockwise) and `ring_sizes` lists their lengths in
-// the same order, so a ring's points index `sections`-mapped stations directly.
-// The start cap reverses every ring so it winds about `-normal`, the end cap
-// keeps the normalized order; `cap_triangulation` indexes the concatenated
-// rings and is used as the face hint for both caps (the start cap mirrors it
-// through `detail::extrude_reverse_triangulation`).
+// `faceted_mesh_core` takes the 3D points of every station, so the sweep (one
+// profile mapped through a rotation-minimizing frame per station) and the loft
+// (a different profile per section) share a single face builder. The public
+// wrappers below cover both call shapes.
+//
+// Geometry contract: rings are normalized (outer ring counter-clockwise, holes
+// clockwise) and `ring_sizes` lists their lengths in order, so a ring's points
+// index the concatenated rings directly. The start cap reverses every ring so it
+// winds about `-normal`, the end cap keeps the normalized order; the cap
+// triangulations index the same concatenated rings and are used as the faces'
+// reuse hints (the start cap mirrors its hint through
+// `detail::extrude_reverse_triangulation`).
 //
 // `facets` is the geometry the self-intersection certificate consumes: one entry
 // per triangle with the outward direction it is expected to face and an owner id
@@ -60,9 +65,10 @@ inline Point3d faceted_point(const SectionFrame& frame, const Point2d& point) no
                  frame.origin[2] + frame.u[2] * point[0] + frame.v[2] * point[1]};
 }
 
-// Appends the two triangles of one band quad and reports which one faces the
-// expected outward direction. `a`/`b` are the 3D points of the lower and upper
-// section, `tangent` the lower section's tangent, `owner` the band index.
+// Appends the two triangles of one band quad and orients them along the expected
+// outward direction. `a0`/`a1` are the lower section's points of the edge,
+// `b0`/`b1` the upper section's, `tangent` the lower section's tangent and
+// `owner` the band index.
 inline void faceted_band(std::vector<AssembledFace>& faces,
                          std::vector<FacetTriangle>& facets,
                          const Point3d& a0, const Point3d& a1, const Point3d& b0,
@@ -88,26 +94,18 @@ inline void faceted_band(std::vector<AssembledFace>& faces,
   append({a0, b1, b0});
 }
 
-inline FacetedMesh faceted_mesh(std::span<const SectionFrame> sections,
-                                const Polygon2d& profile,
-                                const Triangulation2& cap_triangulation,
-                                std::span<const std::uint32_t> ring_sizes) {
+// Core builder: `station_points[s][r][i]` is the 3D point of ring `r`, vertex `i`
+// at station `s`. `start_hint` / `end_hint` are the cap triangulations (empty or
+// `!ok` disables the reuse hint and the cap facets for that cap).
+inline FacetedMesh faceted_mesh_core(
+    std::span<const SectionFrame> sections,
+    std::span<const std::vector<std::vector<Point3d>>> station_points,
+    std::span<const std::uint32_t> ring_sizes, const Triangulation2& start_hint,
+    const Triangulation2& end_hint) {
   FacetedMesh mesh;
   const std::size_t station_count = sections.size();
   const std::int64_t bands = static_cast<std::int64_t>(station_count) - 1;
-
-  // 3D points of every station and ring.
-  std::vector<std::vector<std::vector<Point3d>>> points(station_count);
-  for (std::size_t s = 0; s < station_count; ++s) {
-    points[s].resize(profile.ring_count());
-    for (std::uint32_t r = 0; r < profile.ring_count(); ++r) {
-      const std::span<const Point2d> ring = profile.ring(r);
-      points[s][r].reserve(ring.size());
-      for (const Point2d& point : ring) {
-        points[s][r].push_back(faceted_point(sections[s], point));
-      }
-    }
-  }
+  const std::size_t ring_count = ring_sizes.size();
 
   std::vector<std::uint32_t> sizes(ring_sizes.begin(), ring_sizes.end());
 
@@ -117,39 +115,39 @@ inline FacetedMesh faceted_mesh(std::span<const SectionFrame> sections,
   AssembledFace end_cap;
   const Vec3d& start_normal = sections.front().normal;
   end_cap.normal = sections.back().normal;
-  start_cap.normal =
-      Vec3d{-start_normal[0], -start_normal[1], -start_normal[2]};
-  const bool has_cap_hint = cap_triangulation.ok && !cap_triangulation.triangles.empty();
-  if (has_cap_hint) {
-    end_cap.triangulation = cap_triangulation;
-    start_cap.triangulation =
-        extrude_reverse_triangulation(cap_triangulation, sizes);
+  start_cap.normal = Vec3d{-start_normal[0], -start_normal[1], -start_normal[2]};
+  const bool has_start_hint = start_hint.ok && !start_hint.triangles.empty();
+  const bool has_end_hint = end_hint.ok && !end_hint.triangles.empty();
+  if (has_end_hint) end_cap.triangulation = end_hint;
+  if (has_start_hint) {
+    start_cap.triangulation = extrude_reverse_triangulation(start_hint, sizes);
   }
-  for (std::uint32_t r = 0; r < profile.ring_count(); ++r) {
-    std::vector<Point3d> reversed(points.front()[r].rbegin(),
-                                  points.front()[r].rend());
+  for (std::size_t r = 0; r < ring_count; ++r) {
+    std::vector<Point3d> reversed(station_points.front()[r].rbegin(),
+                                  station_points.front()[r].rend());
     if (r == 0u) {
       start_cap.outer = std::move(reversed);
-      end_cap.outer = points.back()[r];
+      end_cap.outer = station_points.back()[r];
     } else {
       start_cap.holes.push_back(std::move(reversed));
-      end_cap.holes.push_back(points.back()[r]);
+      end_cap.holes.push_back(station_points.back()[r]);
     }
   }
   mesh.faces.push_back(std::move(start_cap));
   mesh.faces.push_back(std::move(end_cap));
 
-  // Cap facets come from the certificate triangulation mapped through each cap's
+  // Cap facets come from each cap's certificate triangulation mapped through its
   // 3D points; the start cap mirrors the triangle winding like its rings.
-  const auto append_cap_facets = [&mesh, &profile, &points, &cap_triangulation](
-                                    std::uint32_t station, bool reversed,
-                                    int owner) {
+  const auto append_cap_facets = [&mesh, &station_points, &ring_sizes](
+                                    std::size_t station, bool reversed, int owner,
+                                    const Triangulation2& hint) {
     std::vector<Point3d> flat;
-    for (std::uint32_t r = 0; r < profile.ring_count(); ++r) {
-      flat.insert(flat.end(), points[station][r].begin(), points[station][r].end());
+    for (std::size_t r = 0; r < ring_sizes.size(); ++r) {
+      flat.insert(flat.end(), station_points[station][r].begin(),
+                  station_points[station][r].end());
     }
     const std::size_t total = flat.size();
-    for (const std::array<std::uint32_t, 3>& triangle : cap_triangulation.triangles) {
+    for (const std::array<std::uint32_t, 3>& triangle : hint.triangles) {
       std::array<Point3d, 3> triangle_points{};
       for (int k = 0; k < 3; ++k) {
         std::size_t index = triangle[static_cast<std::size_t>(k)];
@@ -160,18 +158,17 @@ inline FacetedMesh faceted_mesh(std::span<const SectionFrame> sections,
       mesh.facets.push_back(FacetTriangle{triangle_points, Vec3d{}, owner});
     }
   };
-  if (has_cap_hint) {
-    append_cap_facets(0u, true, -1);
-    append_cap_facets(static_cast<std::uint32_t>(station_count - 1u), false,
-                      static_cast<int>(bands));
+  if (has_start_hint) append_cap_facets(0u, true, -1, start_hint);
+  if (has_end_hint) {
+    append_cap_facets(station_count - 1u, false, static_cast<int>(bands), end_hint);
   }
 
   // One band pair per profile edge per station pair.
-  for (std::uint32_t r = 0; r < profile.ring_count(); ++r) {
-    const std::size_t ring_size = points.front()[r].size();
+  for (std::size_t r = 0; r < ring_count; ++r) {
+    const std::size_t ring_size = station_points.front()[r].size();
     for (std::size_t s = 0; s + 1u < station_count; ++s) {
-      const std::vector<Point3d>& lower = points[s][r];
-      const std::vector<Point3d>& upper = points[s + 1u][r];
+      const std::vector<Point3d>& lower = station_points[s][r];
+      const std::vector<Point3d>& upper = station_points[s + 1u][r];
       for (std::size_t i = 0; i < ring_size; ++i) {
         const std::size_t next = (i + 1u) % ring_size;
         faceted_band(mesh.faces, mesh.facets, lower[i], lower[next], upper[i],
@@ -181,6 +178,48 @@ inline FacetedMesh faceted_mesh(std::span<const SectionFrame> sections,
   }
 
   return mesh;
+}
+
+// Sweep shape: one profile mapped through every station frame.
+inline FacetedMesh faceted_mesh(std::span<const SectionFrame> sections,
+                                const Polygon2d& profile,
+                                const Triangulation2& cap_triangulation,
+                                std::span<const std::uint32_t> ring_sizes) {
+  std::vector<std::vector<std::vector<Point3d>>> station_points(sections.size());
+  for (std::size_t s = 0; s < sections.size(); ++s) {
+    station_points[s].resize(profile.ring_count());
+    for (std::uint32_t r = 0; r < profile.ring_count(); ++r) {
+      const std::span<const Point2d> ring = profile.ring(r);
+      station_points[s][r].reserve(ring.size());
+      for (const Point2d& point : ring) {
+        station_points[s][r].push_back(faceted_point(sections[s], point));
+      }
+    }
+  }
+  return faceted_mesh_core(sections, station_points, ring_sizes, cap_triangulation,
+                           cap_triangulation);
+}
+
+// Loft shape: one profile per station (both profiles share the same ring
+// structure) and one cap triangulation per cap.
+inline FacetedMesh faceted_mesh(std::span<const SectionFrame> sections,
+                                std::span<const Polygon2d> station_profiles,
+                                const Triangulation2& start_hint,
+                                const Triangulation2& end_hint,
+                                std::span<const std::uint32_t> ring_sizes) {
+  std::vector<std::vector<std::vector<Point3d>>> station_points(sections.size());
+  for (std::size_t s = 0; s < sections.size(); ++s) {
+    const Polygon2d& profile = station_profiles[s];
+    station_points[s].resize(profile.ring_count());
+    for (std::uint32_t r = 0; r < profile.ring_count(); ++r) {
+      const std::span<const Point2d> ring = profile.ring(r);
+      station_points[s][r].reserve(ring.size());
+      for (const Point2d& point : ring) {
+        station_points[s][r].push_back(faceted_point(sections[s], point));
+      }
+    }
+  }
+  return faceted_mesh_core(sections, station_points, ring_sizes, start_hint, end_hint);
 }
 
 }  // namespace detail
