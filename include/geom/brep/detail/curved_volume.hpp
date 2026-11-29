@@ -581,7 +581,11 @@ inline Result<double> curved_solid_volume(const Brep& brep, SolidId solid, doubl
                             (sa.value().p[2] + sb.value().p[2] + sc.value().p[2]) / 3.0};
           const Vec3d offset{middle.value().p[0] - chord[0], middle.value().p[1] - chord[1],
                              middle.value().p[2] - chord[2]};
-          level = std::max(level, curved_volume_sag_level(norm2(offset), tolerance));
+          // A NURBS patch is refined by its own sagitta, never by the uv edge
+          // heuristic (which assumes an arc-length parameterisation): a flat
+          // patch integrates exactly with one panel, and the sag level already
+          // bounds the chord error of a curved one.
+          level = curved_volume_sag_level(norm2(offset), tolerance);
         }
         if (level == 0) {
           const Result<double> contribution = integrate(a, b, c, area_uv);

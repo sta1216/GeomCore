@@ -581,10 +581,10 @@ git commit -m "docs(brep): record the NURBS surface contract and benchmark"
 
 | Task | Commit | Evidence |
 | --- | --- | --- |
-| 1 | pending | — |
-| 2 | pending | — |
-| 3 | pending | — |
-| 4 | pending | — |
-| 5 | pending | — |
-| 6 | pending | — |
-| 7 | pending | — |
+| 1 | complete | `dba8434` | `*curved_profile*` 6/6 (11 assertions) |
+| 2 | complete | `5406068` | `*nurbs projection*` 9/9 (102); `*uv*,*face loops*,*nurbs*` 47/47 |
+| 3 | complete | `0e5b49d` | `*nurbs assemble*` 5/5; `*assemble*` 38/38 (33,566) |
+| 4 | complete | `d4d881a` | `*nurbs tessellate*` 3/3 (64); `*tessellate*,*trimmed*` 64/64 |
+| 5 | complete | `ae1de2a` | `*nurbs measure*` 3/3; cube 0.9999999999966, hexagon `31.176914536176` at 1e-10 |
+| 6 | complete | `76c6329`, `cde8a83` | capsule volume `33.424777960738` (relative 9.3e-13), concave L prism, rounded square prism (10 surfaces) |
+| 7 | complete | this commit | bench `geom_bench_m4d3` (volume 0.55 ms), ADR-0047, benchmark doc, architecture sections 8.7 / 16.4, CI wired |
