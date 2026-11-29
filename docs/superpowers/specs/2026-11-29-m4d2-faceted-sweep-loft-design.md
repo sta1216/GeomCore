@@ -263,6 +263,29 @@ model tolerance handed to `assemble_solid` (welding and planarity).
   mismatched ring counts, self-intersecting sections.
 - Every case asserts the exact `Errc` and the exact message, following M4d-1.
 
+### Deviations recorded during implementation
+
+These four changes were forced by the code and are part of the delivered
+contract, not open questions.
+
+- **Cap facets only for hole-free caps.** A cap with holes contributes no facet to
+  the pair test. Its certificate triangles are bridged around the holes, so they
+  are long and thin and straddle the lateral bands of an annulus; including them
+  rejected the tube workload. Hole-free caps still contribute, and the assembler
+  trusts a supplied triangulation only when `cap_hint_matches` holds.
+- **Per-edge owners for the loft.** All of a loft's lateral quads would otherwise
+  live in one band, so the "non-adjacent owner" rule never compared them. Loft
+  facets carry `owner = band * edge_total + ring_offset + i`, the sweep keeps one
+  owner per band.
+- **Loft ring-edge direction rule.** A 90-degree correspondence twist intersects
+  only between adjacent quads, which the shared-vertex skip suppresses, so the
+  loft separately rejects any ring edge whose direction turns by `dot <= 0`
+  between the two sections: `loft_between: the loft self-intersects`.
+- **Sweep check order.** The profile feature check runs after the simplicity
+  certificate, because a pinched ring has two coincident non-adjacent vertices
+  and would otherwise report "feature smaller than the tolerance" instead of the
+  non-simple message. The error table above already lists it that way.
+
 ## What is left to the builder
 
 - The exact station-bisection rule and its depth cap constant.

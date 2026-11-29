@@ -464,3 +464,21 @@ git commit -m "docs(brep): record the faceted sweep and loft contract and benchm
 - **Type consistency:** `SectionFrame`, `FacetTriangle`, `FacetedMesh`, `faceted_mesh`, `faceted_self_intersects`, `sweep_stations`, `sweep_sections`, `sweep_profile`, `loft_between` are defined once (Task 1/2/4) and used with the same names and parameter lists afterwards.
 - **Review Focus:** the five risk inputs each have a named test in the task that owns the code (Tasks 1, 2, 4).
 - **Proportion:** 466 lines against a 276-line spec (1.7x, mostly test code that pins the assertions); the only implementation formulas included are the RMF reflection, which the tests cannot determine.
+
+## Results
+
+| Task | Commit | What landed |
+|---|---|---|
+| 1 | `9ae7a34` | `detail/sweep_path.hpp` (adaptive stations + double-reflection RMF), `sweep_path_test.cpp` (7 cases) |
+| 2 | `b1d57dd` | `detail/faceted_mesh.hpp`, `sweep.hpp` with `sweep_profile`, `faceted_mesh_test.cpp` (3), `sweep_test.cpp` (7) |
+| 3 | `56b7944` | `loft.hpp` with `loft_between`, `loft_test.cpp` (7) |
+| 4 | `eb1d2a8` | `detail/faceted_certificate.hpp` wired into both operators, `faceted_certificate_test.cpp` (10) |
+| 5 | `docs(brep): record the faceted sweep and loft contract and benchmark` | `bench/bench_m4d2.cpp`, ADR-0046, `docs/benchmarks/m4d2-sweep-loft.md`, CI wiring, architecture §8.7/§16.4 |
+
+Deviations from the steps above, all recorded in the spec's "Deviations recorded
+during implementation": cap facets are built only for hole-free caps;
+`cap_hint_matches` gates the assembler hint; loft facets use per-edge owners; the
+loft rejects a reversing ring edge by direction; the sweep feature check moved
+after the simplicity certificate. The certificate test file ended up with 10
+cases rather than the 9 listed in Task 4, because the debugging above added pins
+for the cap mapping and for the collinear-vertex hint mismatch.
