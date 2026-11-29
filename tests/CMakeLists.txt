@@ -108,6 +108,7 @@ set(GEOM_TEST_SOURCES
   unit/faceted_certificate_test.cpp
   unit/curved_profile_test.cpp
   unit/nurbs_projection_test.cpp
+  unit/nurbs_assemble_test.cpp
   unit/extrude_test.cpp
 )
 

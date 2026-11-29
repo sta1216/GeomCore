@@ -3,6 +3,7 @@
 // Shared fixtures for the M4d-3 NURBS surface tests. Everything here is test
 // scaffolding: the library never depends on this header.
 
+#include <geom/brep/assemble_curved.hpp>
 #include <geom/brep/solid_editor.hpp>
 #include <geom/brep/topology.hpp>
 #include <geom/cgeom/curved_profile2.hpp>
@@ -16,6 +17,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -240,4 +242,49 @@ inline geom::Brep make_single_face_solid(const NurbsSurface& patch,
   return editor.brep();
 }
 
+// Bilinear patch through four corners given in uv order (0,0), (1,0), (1,1),
+// (0,1). The surface is degree 1x1 over the unit parameter square.
+inline NurbsSurface bilinear_patch(const Point3d& p00, const Point3d& p10, const Point3d& p11,
+                                   const Point3d& p01) {
+  return NurbsSurface(1, 1, {0.0, 0.0, 1.0, 1.0}, {0.0, 0.0, 1.0, 1.0}, {p00, p01, p10, p11},
+                      {1.0, 1.0, 1.0, 1.0});
+}
+
+// One assembled face on a bilinear patch, wound in the order given.
+inline geom::CurvedAssembledFace bilinear_face(const Point3d& p00, const Point3d& p10,
+                                               const Point3d& p11, const Point3d& p01) {
+  geom::CurvedAssembledFace face;
+  face.surface = bilinear_patch(p00, p10, p11, p01);
+  face.loops = {{p00, p10, p11, p01}};
+  face.loops_uv = loops_uv_rectangle();
+  face.arc_spans = {{std::nullopt, std::nullopt, std::nullopt, std::nullopt}};
+  face.reversed = false;
+  return face;
+}
+
+// The six outward-wound bilinear faces of the unit cube. Each patch's du x dv
+// points out of the solid, so the assembled shell is consistently oriented.
+inline std::vector<geom::CurvedAssembledFace> fixture_bilinear_box_faces() {
+  const Point3d o{0.0, 0.0, 0.0};
+  const Point3d x{1.0, 0.0, 0.0};
+  const Point3d y{0.0, 1.0, 0.0};
+  const Point3d z{0.0, 0.0, 1.0};
+  const Point3d xy{1.0, 1.0, 0.0};
+  const Point3d xz{1.0, 0.0, 1.0};
+  const Point3d yz{0.0, 1.0, 1.0};
+  const Point3d xyz{1.0, 1.0, 1.0};
+  std::vector<geom::CurvedAssembledFace> faces;
+  faces.push_back(bilinear_face(o, y, xy, x));     // z = 0, outward -z
+  faces.push_back(bilinear_face(z, xz, xyz, yz));  // z = 1, outward +z
+  faces.push_back(bilinear_face(o, x, xz, z));     // y = 0, outward -y
+  faces.push_back(bilinear_face(xy, y, yz, xyz));  // y = 1, outward +y
+  faces.push_back(bilinear_face(y, o, z, yz));     // x = 0, outward -x
+  faces.push_back(bilinear_face(x, xy, xyz, xz));  // x = 1, outward +x
+  return faces;
+}
+
+// The assembled unit cube, or the assembler error.
+inline geom::Result<geom::Brep> fixture_bilinear_box(double tolerance = 1e-9) {
+  return geom::assemble_curved_solid(fixture_bilinear_box_faces(), tolerance);
+}
 }  // namespace nurbs_fixtures
