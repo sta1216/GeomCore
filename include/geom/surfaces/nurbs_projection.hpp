@@ -90,6 +90,14 @@ inline Result<Point2d> nurbs_project_point(const NurbsSurface& surface, const Po
       double step_v = -((a + lambda) * g_v - b * g_u) / det;
       bool improved = false;
       for (int halving = 0; halving < 40; ++halving) {
+        // At a domain boundary a step that points outwards clamps back onto the
+        // current point, so no halving can ever improve; freeze the trapped
+        // component and keep solving along the free one. Without this, a sample
+        // that projects onto the patch boundary stalls and falls through to the
+        // expensive grid restart.
+        if (std::clamp(u + step_u, u_low, u_high) == u && std::fabs(step_u) > 0.0) step_u = 0.0;
+        if (std::clamp(v + step_v, v_low, v_high) == v && std::fabs(step_v) > 0.0) step_v = 0.0;
+        if (!(std::fabs(step_u) + std::fabs(step_v) > 0.0)) return std::nullopt;
         const double next_u = std::clamp(u + step_u, u_low, u_high);
         const double next_v = std::clamp(v + step_v, v_low, v_high);
         const Vec3d candidate = residual_at(next_u, next_v);

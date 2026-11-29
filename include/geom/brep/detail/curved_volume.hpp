@@ -69,14 +69,19 @@ inline int curved_volume_subdivision_level(double max_edge) noexcept {
 // the sagitta instead: a panel of a surface that deviates by `sag` from its
 // chord there halves the deviation for every doubling of the panel count, so
 // `0.5 * log2(sag / tolerance)` panels bring the chord error under the model
-// tolerance. Capped at twelve so a pathological patch cannot stall the caller.
+// tolerance. Capped at six (4^6 panels per uv triangle): the volume error of
+// the divergence sum converges quadratically in the sagitta, so six levels take
+// a capsule wall from ~1e-2 to ~1e-8 relative while keeping a face integration
+// in the millisecond range. Unbounded, a 1e-9 model tolerance asked for level
+// twelve on a 1e-2-sized triangle, i.e. sixteen million panels per triangle,
+// which never returned.
 inline int curved_volume_sag_level(double sag, double tolerance) noexcept {
   if (!(sag > 0.0) || !(tolerance > 0.0)) return 0;
   const double ratio = sag / tolerance;
   if (!(ratio > 1.0)) return 0;
   const double panels = 0.5 * std::log2(ratio);
   const double parts = std::ceil(panels);
-  if (!(parts < 12.0)) return 12;
+  if (!(parts < 6.0)) return 6;
   return std::max(0, static_cast<int>(parts));
 }
 

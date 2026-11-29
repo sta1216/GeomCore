@@ -23,6 +23,7 @@
 
 namespace {
 
+using nurbs_fixtures::capsule_prism;
 using nurbs_fixtures::fixture_bilinear_box;
 using nurbs_fixtures::hexagon_prism;
 
@@ -69,4 +70,30 @@ TEST_CASE("nurbs measure: a hexagonal prism keeps its exact volume") {
   CHECK(props.value().centroid[0] == doctest::Approx(0.0).epsilon(1e-7));
   CHECK(props.value().centroid[1] == doctest::Approx(0.0).epsilon(1e-7));
   CHECK(props.value().centroid[2] == doctest::Approx(0.5 * height).epsilon(1e-7));
+}
+
+// The capsule prism is the fixture that mixes straight walls with exact circular
+// arcs: two planar caps whose loops carry `CircleCurve3` spans and four quarter
+// patches per half circle. Its volume is the section area times the height, and
+// the section area is exact by construction (trapezoids plus circular segments).
+TEST_CASE("nurbs measure: a capsule prism keeps its exact arc-aware volume") {
+  constexpr double width = 4.0;
+  constexpr double height = 2.0;
+  constexpr double depth = 3.0;
+  const geom::Result<geom::Brep> solid = capsule_prism(width, height, depth);
+  REQUIRE(solid.has_value());
+
+  const geom::ValidationReport report = geom::validate_topology(solid.value());
+  CHECK(report.ok());
+
+  const double expected =
+      geom::curved_profile_area(nurbs_fixtures::capsule_profile(width, height)) * depth;
+  const double analytic_area =
+      width * height + std::acos(-1.0) * (0.5 * height) * (0.5 * height);
+  CHECK(expected == doctest::Approx(analytic_area * depth).epsilon(1e-12));
+  const geom::SolidId solid_id = solid.value().solid_ids().front();
+  const geom::Result<double> volume =
+      geom::detail::curved_solid_volume(solid.value(), solid_id, 1e-9);
+  REQUIRE(volume.has_value());
+  CHECK(volume.value() == doctest::Approx(expected).epsilon(1e-10));
 }
