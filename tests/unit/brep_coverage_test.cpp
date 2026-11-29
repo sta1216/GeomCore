@@ -1346,6 +1346,8 @@ TEST_CASE("tessellate rejects unsupported and empty input") {
     CHECK(face.index() == 0u);
   }
   {
+    // A NURBS surface is supported since M4d-3, so this loop-less face now fails
+    // on its own merits instead of being rejected by the surface gate.
     geom::SolidEditor editor;
     editor.add_surface(geom::NurbsSurface(1, 1, {0.0, 0.0, 1.0, 1.0}, {0.0, 0.0, 1.0, 1.0},
                                           {{0.0, 0.0, 0.0},
@@ -1354,8 +1356,8 @@ TEST_CASE("tessellate rejects unsupported and empty input") {
                                            {1.0, 1.0, 0.0}},
                                           {1.0, 1.0, 1.0, 1.0}));
     editor.add_face(0u, false, 0.0).value();
-    expect_error(geom::tessellate(editor.brep(), {}), geom::Errc::unsupported,
-                 "tessellate: unsupported surface type");
+    expect_error(geom::tessellate(editor.brep(), {}), geom::Errc::degenerate,
+                 "tessellate: face has no loop");
   }
 }
 

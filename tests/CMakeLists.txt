@@ -109,6 +109,7 @@ set(GEOM_TEST_SOURCES
   unit/curved_profile_test.cpp
   unit/nurbs_projection_test.cpp
   unit/nurbs_assemble_test.cpp
+  unit/nurbs_tessellate_test.cpp
   unit/extrude_test.cpp
 )
 
