@@ -110,6 +110,7 @@ set(GEOM_TEST_SOURCES
   unit/nurbs_projection_test.cpp
   unit/nurbs_assemble_test.cpp
   unit/nurbs_tessellate_test.cpp
+  unit/nurbs_measure_test.cpp
   unit/extrude_test.cpp
 )
 

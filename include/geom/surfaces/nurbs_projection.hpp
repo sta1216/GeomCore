@@ -111,25 +111,37 @@ inline Result<Point2d> nurbs_project_point(const NurbsSurface& surface, const Po
 
   if (const std::optional<Point2d> uv = solve_from(guess[0], guess[1])) return *uv;
 
-  // Coarse restart: pick the best sample on a small grid, then solve again.
+  // Coarse restart: pick the best sample on a small grid, then solve again. A
+  // seed clamped onto a domain boundary can stall the damped step, which is the
+  // situation a loop that runs along a patch edge creates, so the interior grid
+  // is tried before the grid that includes the four boundary lines.
   constexpr int kGridSteps = 8;
-  double best_u = u_low;
-  double best_v = v_low;
-  double best_error = std::numeric_limits<double>::infinity();
-  for (int i = 0; i <= kGridSteps; ++i) {
-    const double u = u_low + (u_high - u_low) * static_cast<double>(i) / kGridSteps;
-    for (int j = 0; j <= kGridSteps; ++j) {
-      const double v = v_low + (v_high - v_low) * static_cast<double>(j) / kGridSteps;
-      const Vec3d residual = residual_at(u, v);
-      const double error2 = dot(residual, residual);
-      if (error2 < best_error) {
-        best_error = error2;
-        best_u = u;
-        best_v = v;
+  const auto best_grid_seed = [&](bool interior_only, Point2d& seed) {
+    const int first = interior_only ? 1 : 0;
+    const int last = interior_only ? kGridSteps - 1 : kGridSteps;
+    double best_error = std::numeric_limits<double>::infinity();
+    for (int i = first; i <= last; ++i) {
+      const double u = u_low + (u_high - u_low) * static_cast<double>(i) / kGridSteps;
+      for (int j = first; j <= last; ++j) {
+        const double v = v_low + (v_high - v_low) * static_cast<double>(j) / kGridSteps;
+        const Vec3d residual = residual_at(u, v);
+        const double error2 = dot(residual, residual);
+        if (error2 < best_error) {
+          best_error = error2;
+          seed = Point2d{u, v};
+        }
       }
     }
+    return std::isfinite(best_error);
+  };
+
+  Point2d seed{0.0, 0.0};
+  if (best_grid_seed(true, seed)) {
+    if (const std::optional<Point2d> uv = solve_from(seed[0], seed[1])) return *uv;
   }
-  if (const std::optional<Point2d> uv = solve_from(best_u, best_v)) return *uv;
+  if (best_grid_seed(false, seed)) {
+    if (const std::optional<Point2d> uv = solve_from(seed[0], seed[1])) return *uv;
+  }
   return Error{Errc::unsupported, "NURBS projection did not converge"};
 }
 

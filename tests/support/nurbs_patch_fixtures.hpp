@@ -4,6 +4,7 @@
 // scaffolding: the library never depends on this header.
 
 #include <geom/brep/assemble_curved.hpp>
+#include <geom/brep/plane_frame.hpp>
 #include <geom/brep/solid_editor.hpp>
 #include <geom/brep/topology.hpp>
 #include <geom/cgeom/curved_profile2.hpp>
@@ -13,6 +14,7 @@
 #include <geom/primitives/point.hpp>
 #include <geom/primitives/vec.hpp>
 #include <geom/surfaces/nurbs_surface.hpp>
+#include <geom/surfaces/plane.hpp>
 
 #include <cmath>
 #include <cstddef>
@@ -51,15 +53,26 @@ inline ProfileSegment arc_segment(Point2d start, Point2d end, Point2d center, do
 
 // Rectangle of w x h with two half-circle caps of radius h/2, counter-clockwise.
 // Area = w*h + pi*(h/2)^2.
+//
+// Each half circle is stored as two quarter arcs. A single half-turn span has
+// antipodal endpoints, and the assembler cannot recover its traversal direction
+// from those endpoints alone (it wraps the angle difference into (-pi, pi]), so
+// the sampled half would depend on the wrap convention. Quarter turns are
+// unambiguous and assemble exactly.
 inline CurvedProfile2d capsule_profile(double w, double h) {
   const double r = 0.5 * h;
+  const double quarter = 0.5 * std::acos(-1.0);
   CurvedProfile2d profile;
   profile.segments.push_back(line_segment(Point2d{0.0, 0.0}, Point2d{w, 0.0}));
-  profile.segments.push_back(arc_segment(Point2d{w, 0.0}, Point2d{w, h}, Point2d{w, r}, r,
-                                         std::acos(-1.0)));
+  profile.segments.push_back(
+      arc_segment(Point2d{w, 0.0}, Point2d{w + r, r}, Point2d{w, r}, r, quarter));
+  profile.segments.push_back(
+      arc_segment(Point2d{w + r, r}, Point2d{w, h}, Point2d{w, r}, r, quarter));
   profile.segments.push_back(line_segment(Point2d{w, h}, Point2d{0.0, h}));
-  profile.segments.push_back(arc_segment(Point2d{0.0, h}, Point2d{0.0, 0.0}, Point2d{0.0, r}, r,
-                                         std::acos(-1.0)));
+  profile.segments.push_back(arc_segment(Point2d{0.0, h}, Point2d{-r, r}, Point2d{0.0, r}, r,
+                                         quarter));
+  profile.segments.push_back(
+      arc_segment(Point2d{-r, r}, Point2d{0.0, 0.0}, Point2d{0.0, r}, r, quarter));
   return profile;
 }
 
@@ -286,5 +299,226 @@ inline std::vector<geom::CurvedAssembledFace> fixture_bilinear_box_faces() {
 // The assembled unit cube, or the assembler error.
 inline geom::Result<geom::Brep> fixture_bilinear_box(double tolerance = 1e-9) {
   return geom::assemble_curved_solid(fixture_bilinear_box_faces(), tolerance);
+}
+
+// One extruded arc wall: a rational quadratic arc in xy centred at `center`,
+// starting at `start_angle` and sweeping `sweep`, extruded from z0 to z1. The
+// arc is split into quarter arcs exactly like `fixture_arc_patch`.
+inline NurbsSurface arc_wall_patch(const Point2d& center, double radius, double start_angle,
+                                   double sweep, double z0, double z1) {
+  const double quarter = 0.5 * std::acos(-1.0);
+  int segments = static_cast<int>(std::ceil(std::fabs(sweep) / quarter - 1e-9));
+  if (segments < 1) segments = 1;
+  const double delta = sweep / static_cast<double>(segments);
+  const double middle_weight = std::cos(0.5 * delta);
+
+  std::vector<Point3d> arc;
+  std::vector<double> weight;
+  std::vector<double> ku{0.0, 0.0, 0.0};
+  for (int s = 1; s < segments; ++s) {
+    const double t = static_cast<double>(s) / static_cast<double>(segments);
+    ku.push_back(t);
+    ku.push_back(t);
+  }
+  const auto place = [&](double angle, double reach, double z) {
+    return Point3d{center[0] + reach * std::cos(angle), center[1] + reach * std::sin(angle), z};
+  };
+  for (int s = 0; s < segments; ++s) {
+    const double a = start_angle + delta * static_cast<double>(s);
+    const double b = a + delta;
+    if (s == 0) {
+      arc.push_back(place(a, radius, z0));
+      weight.push_back(1.0);
+    }
+    arc.push_back(place(0.5 * (a + b), radius / middle_weight, z0));
+    weight.push_back(middle_weight);
+    arc.push_back(place(b, radius, z0));
+    weight.push_back(1.0);
+  }
+  ku.push_back(1.0);
+  ku.push_back(1.0);
+  ku.push_back(1.0);
+
+  std::vector<Point3d> control;
+  std::vector<double> weights;
+  for (std::size_t i = 0; i < arc.size(); ++i) {
+    control.push_back(arc[i]);
+    control.push_back(Point3d{arc[i][0], arc[i][1], z1});
+    weights.push_back(weight[i]);
+    weights.push_back(weight[i]);
+  }
+  return NurbsSurface(2, 1, ku, {0.0, 0.0, 1.0, 1.0}, control, weights);
+}
+
+// A circle whose parameter zero is the arc's start point. The assembler samples
+// a shared arc edge as `circle.eval(t)` for `t` in `[0, sweep]`, so the circle
+// frame has to be anchored at the end the wall patch is built from; anchoring it
+// at a world axis would sample the complementary half of the circle.
+inline geom::CircleCurve3 arc_circle(const Point2d& center, double radius, double start_angle,
+                                     double sweep, double z) {
+  const double sign = sweep >= 0.0 ? 1.0 : -1.0;
+  return geom::CircleCurve3{
+      Point3d{center[0], center[1], z},
+      Vec3d{std::cos(start_angle), std::sin(start_angle), 0.0},
+      Vec3d{-sign * std::sin(start_angle), sign * std::cos(start_angle), 0.0}, radius};
+}
+
+// A capsule section (two straight sides, two half-circle caps) extruded along z.
+// Each section segment becomes one wall patch, and both caps are planar faces
+// whose loops carry the arc provenance, so the planar area is exact.
+inline std::vector<geom::CurvedAssembledFace> capsule_prism_faces(double w, double h,
+                                                                 double height) {
+  const CurvedProfile2d profile = capsule_profile(w, h);
+
+  std::vector<geom::CurvedAssembledFace> faces;
+
+  // Caps: both planes point along +z. The bottom cap is flagged reversed, which
+  // is how a closed shell expresses "this face's outward side is -z" without
+  // reversing the loop and its arcs.
+  const geom::Plane3 bottom_plane{Vec3d{0.0, 0.0, 1.0}, 0.0};
+  const geom::Plane3 top_plane{Vec3d{0.0, 0.0, 1.0}, height};
+  for (int cap = 0; cap < 2; ++cap) {
+    const geom::Plane3& plane = cap == 0 ? bottom_plane : top_plane;
+    const double z = cap == 0 ? 0.0 : height;
+    const geom::PlaneFrame frame = geom::make_plane_frame(plane).value();
+    geom::CurvedAssembledFace face;
+    face.surface = plane;
+    face.reversed = cap == 0;
+    std::vector<Point3d> points;
+    std::vector<Point2d> uv;
+    std::vector<std::optional<geom::CurvedArcSpan>> arcs;
+    // The bottom cap walks the section backwards: a closed shell needs adjacent
+    // faces to traverse their shared edge in opposite directions, and the
+    // outward side of the bottom cap is -z.
+    const std::size_t count = profile.segments.size();
+    for (std::size_t j = 0; j < count; ++j) {
+      // `p` is the loop point (a segment start), `q` the segment that leaves it.
+      // In the backward walk the point is the segment's start and the leaving
+      // segment is the previous one, walked from its end back to its start.
+      const std::size_t p = cap == 0 ? (count - j) % count : j;
+      const std::size_t q = cap == 0 ? (count - 1 - j) % count : j;
+      const ProfileSegment& segment = profile.segments[q];
+      const double first_angle =
+          std::atan2(segment.start[1] - segment.center[1], segment.start[0] - segment.center[0]);
+      points.push_back(Point3d{profile.segments[p].start[0], profile.segments[p].start[1], z});
+      uv.push_back(geom::plane_frame_to_2d(frame, points.back()));
+      if (segment.is_arc) {
+        const geom::CircleCurve3 circle =
+            arc_circle(segment.center, segment.radius, first_angle, segment.arc_sweep, z);
+        arcs.push_back(
+            geom::CurvedArcSpan{circle, 0.0, std::fabs(segment.arc_sweep)});
+      } else {
+        arcs.push_back(std::nullopt);
+      }
+    }
+    face.loops.push_back(std::move(points));
+    face.loops_uv.push_back(std::move(uv));
+    face.arc_spans.push_back(std::move(arcs));
+    faces.push_back(std::move(face));
+  }
+
+  // Walls: one patch per section segment; du x dv points out of the solid.
+  for (const ProfileSegment& segment : profile.segments) {
+    if (!segment.is_arc) {
+      faces.push_back(bilinear_face(Point3d{segment.start[0], segment.start[1], 0.0},
+                                    Point3d{segment.end[0], segment.end[1], 0.0},
+                                    Point3d{segment.end[0], segment.end[1], height},
+                                    Point3d{segment.start[0], segment.start[1], height}));
+      continue;
+    }
+    const double start_angle =
+        std::atan2(segment.start[1] - segment.center[1], segment.start[0] - segment.center[0]);
+    geom::CurvedAssembledFace face;
+    face.surface = arc_wall_patch(segment.center, segment.radius, start_angle, segment.arc_sweep,
+                                  0.0, height);
+    std::vector<Point3d> points{Point3d{segment.start[0], segment.start[1], 0.0},
+                                Point3d{segment.end[0], segment.end[1], 0.0},
+                                Point3d{segment.end[0], segment.end[1], height},
+                                Point3d{segment.start[0], segment.start[1], height}};
+    face.loops.push_back(points);
+    face.loops_uv.push_back({Point2d{0.0, 0.0}, Point2d{1.0, 0.0}, Point2d{1.0, 1.0},
+                             Point2d{0.0, 1.0}});
+    // The two horizontal boundary segments are the same circles as the cap arcs,
+    // so the shared edges describe the same curve on both faces.
+    const double first_angle =
+        std::atan2(segment.start[1] - segment.center[1], segment.start[0] - segment.center[0]);
+    const double sweep = std::fabs(segment.arc_sweep);
+    const geom::CircleCurve3 bottom_circle =
+        arc_circle(segment.center, segment.radius, first_angle, segment.arc_sweep, 0.0);
+    const geom::CircleCurve3 top_circle =
+        arc_circle(segment.center, segment.radius, first_angle, segment.arc_sweep, height);
+    face.arc_spans.push_back({geom::CurvedArcSpan{bottom_circle, 0.0, sweep}, std::nullopt,
+                              geom::CurvedArcSpan{top_circle, 0.0, sweep}, std::nullopt});
+    face.reversed = false;
+    faces.push_back(std::move(face));
+  }
+  return faces;
+}
+
+// The assembled capsule prism, or the assembler error.
+inline geom::Result<geom::Brep> capsule_prism(double w, double h, double height,
+                                              double tolerance = 1e-9) {
+  return geom::assemble_curved_solid(capsule_prism_faces(w, h, height), tolerance);
+}
+
+// A regular hexagonal prism: planar polygon caps and one bilinear NURBS patch per
+// side. Because every cap boundary is a straight segment, the boundary is a
+// chord-exact polygon and the volume is `area * height` up to rounding, which is
+// what the measuring tests need from a NURBS-bounded solid without arcs.
+inline std::vector<geom::CurvedAssembledFace> hexagon_prism_faces(double side, double height) {
+  constexpr int kSides = 6;
+  constexpr double kTwoPi = 6.283185307179586476925286766559;
+  std::vector<Point2d> ring;
+  ring.reserve(kSides);
+  for (int i = 0; i < kSides; ++i) {
+    const double angle = kTwoPi * static_cast<double>(i) / kSides;
+    ring.push_back(Point2d{side * std::cos(angle), side * std::sin(angle)});
+  }
+
+  std::vector<geom::CurvedAssembledFace> faces;
+
+  // Caps. The bottom loop runs backwards so that adjacent faces traverse every
+  // shared edge in opposite directions.
+  for (int cap = 0; cap < 2; ++cap) {
+    const double z = cap == 0 ? 0.0 : height;
+    // The stored plane normal is the outward one: the bottom cap points down and
+    // keeps a counter-clockwise loop in that frame, which is also what the planar
+    // mass and volume integrators expect.
+    const geom::Plane3 plane = cap == 0 ? geom::Plane3{Vec3d{0.0, 0.0, -1.0}, 0.0}
+                                        : geom::Plane3{Vec3d{0.0, 0.0, 1.0}, height};
+    const geom::PlaneFrame frame = geom::make_plane_frame(plane).value();
+    geom::CurvedAssembledFace face;
+    face.surface = plane;
+    face.reversed = false;
+    std::vector<Point3d> points;
+    std::vector<Point2d> uv;
+    std::vector<std::optional<geom::CurvedArcSpan>> spans;
+    for (int j = 0; j < kSides; ++j) {
+      const Point2d& corner = cap == 0 ? ring[(kSides - j) % kSides] : ring[j];
+      points.push_back(Point3d{corner[0], corner[1], z});
+      uv.push_back(geom::plane_frame_to_2d(frame, points.back()));
+      spans.push_back(std::nullopt);
+    }
+    face.loops.push_back(std::move(points));
+    face.loops_uv.push_back(std::move(uv));
+    face.arc_spans.push_back(std::move(spans));
+    faces.push_back(std::move(face));
+  }
+
+  // Walls: du runs along the ring, dv up the prism, so du x dv points outward.
+  for (int i = 0; i < kSides; ++i) {
+    const Point2d& start = ring[i];
+    const Point2d& end = ring[(i + 1) % kSides];
+    faces.push_back(bilinear_face(Point3d{start[0], start[1], 0.0},
+                                  Point3d{end[0], end[1], 0.0},
+                                  Point3d{end[0], end[1], height},
+                                  Point3d{start[0], start[1], height}));
+  }
+  return faces;
+}
+
+inline geom::Result<geom::Brep> hexagon_prism(double side, double height,
+                                              double tolerance = 1e-9) {
+  return geom::assemble_curved_solid(hexagon_prism_faces(side, height), tolerance);
 }
 }  // namespace nurbs_fixtures

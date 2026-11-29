@@ -796,9 +796,10 @@ TEST_CASE("curved_solid_volume: error paths") {
 TEST_CASE("curved_solid_volume: rejects NURBS faces") {
   const geom::Brep brep = make_nurbs_face_solid();
   REQUIRE(brep.solid_count() == 1);
+  // The NURBS surface gate is gone since M4d-3: this fixture has no pcurves, so
+  // the projection fails before any integration starts.
   check_error(geom::detail::curved_solid_volume(brep, brep.solid_ids().front(), kTolerance),
-              geom::Errc::unsupported,
-              "curved_solid_volume: NURBS surfaces are not supported");
+              geom::Errc::invalid_topology, "face_loops_uv: edge has no curve");
 }
 
 TEST_CASE("curved volume: a degenerate sliver ring is kept for the triangulator") {
