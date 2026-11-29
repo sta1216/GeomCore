@@ -3,19 +3,31 @@
 // Shared fixtures for the M4d-3 NURBS surface tests. Everything here is test
 // scaffolding: the library never depends on this header.
 
+#include <geom/brep/solid_editor.hpp>
+#include <geom/brep/topology.hpp>
 #include <geom/cgeom/curved_profile2.hpp>
 #include <geom/cgeom/polygon2.hpp>
 #include <geom/core/error.hpp>
+#include <geom/curves/analytic_curve.hpp>
+#include <geom/primitives/point.hpp>
+#include <geom/primitives/vec.hpp>
+#include <geom/surfaces/nurbs_surface.hpp>
 
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <utility>
 #include <vector>
 
 namespace nurbs_fixtures {
 
 using geom::CurvedProfile2d;
+using geom::NurbsSurface;
 using geom::Point2d;
+using geom::Point3d;
 using geom::Polygon2d;
 using geom::ProfileSegment;
+using geom::Vec3d;
 
 // Axis-aligned square [0, side] x [0, side], counter-clockwise, one ring.
 inline Polygon2d square_profile2d(double side) {
@@ -88,6 +100,144 @@ inline CurvedProfile2d mirrored_profile(const CurvedProfile2d& profile) {
     mirrored.segments.push_back(segment);
   }
   return mirrored;
+}
+
+// NURBS patches and single-face solids for the M4d-3 pipeline tests. The
+// bilinear patches are really planes typed as NURBS; they exist so the
+// projection, domain and assembly code paths run through the NURBS branch
+// without depending on curved geometry.
+
+// Bilinear patch over the unit square in the z = 0 plane: eval(u, v) = (u, v, 0).
+inline NurbsSurface fixture_bilinear_patch() {
+  return NurbsSurface(
+      1, 1, {0.0, 0.0, 1.0, 1.0}, {0.0, 0.0, 1.0, 1.0},
+      {Point3d{0.0, 0.0, 0.0}, Point3d{0.0, 1.0, 0.0}, Point3d{1.0, 0.0, 0.0},
+       Point3d{1.0, 1.0, 0.0}},
+      {1.0, 1.0, 1.0, 1.0});
+}
+
+// Bilinear patch over [0, width] x [0, 1]: used to violate the u-domain limit.
+inline NurbsSurface fixture_wide_patch(double width) {
+  return NurbsSurface(1, 1, {0.0, 0.0, width, width}, {0.0, 0.0, 1.0, 1.0},
+                      {Point3d{0.0, 0.0, 0.0}, Point3d{0.0, 1.0, 0.0}, Point3d{width, 0.0, 0.0},
+                       Point3d{width, 1.0, 0.0}},
+                      {1.0, 1.0, 1.0, 1.0});
+}
+
+// Quarter-arc rational quadratic Bezier in the xy plane, chained until it spans
+// `sweep` radians, extruded linearly along z. u runs over the arc, v over the
+// linear extrusion.
+inline NurbsSurface fixture_arc_patch(double radius, double sweep) {
+  const double pi = std::acos(-1.0);
+  const double quarter = 0.5 * pi;
+  int segments = static_cast<int>(std::ceil(std::fabs(sweep) / quarter - 1e-9));
+  if (segments < 1) segments = 1;
+  const double delta = sweep / static_cast<double>(segments);
+  const double middle_weight = std::cos(0.5 * delta);
+
+  std::vector<Point3d> arc;   // one row per control point, z = 0
+  std::vector<double> weight; // one weight per row
+  std::vector<double> ku;
+  ku.push_back(0.0);
+  ku.push_back(0.0);
+  ku.push_back(0.0);
+  // Interior knots carry multiplicity two (degree two, C1 joins between the
+  // quadratic arcs); the two end knots are clamped with multiplicity three.
+  for (int s = 1; s < segments; ++s) {
+    const double t = static_cast<double>(s) / static_cast<double>(segments);
+    ku.push_back(t);
+    ku.push_back(t);
+  }
+  for (int s = 0; s < segments; ++s) {
+    const double a = delta * static_cast<double>(s);
+    const double b = a + delta;
+    if (s == 0) {
+      arc.push_back(Point3d{radius * std::cos(a), radius * std::sin(a), 0.0});
+      weight.push_back(1.0);
+    }
+    const double m = 0.5 * (a + b);
+    const double reach = radius / middle_weight;
+    // The middle control point lies at the intersection of the end tangents.
+    arc.push_back(Point3d{reach * std::cos(m), reach * std::sin(m), 0.0});
+    weight.push_back(middle_weight);
+    arc.push_back(Point3d{radius * std::cos(b), radius * std::sin(b), 0.0});
+    weight.push_back(1.0);
+  }
+  ku.push_back(1.0);
+  ku.push_back(1.0);
+  ku.push_back(1.0);
+
+  const std::size_t rows = arc.size();
+  std::vector<Point3d> control;
+  std::vector<double> weights;
+  control.reserve(2u * rows);
+  weights.reserve(2u * rows);
+  for (std::size_t i = 0; i < rows; ++i) {
+    control.push_back(arc[i]);
+    control.push_back(Point3d{arc[i][0], arc[i][1], 1.0});
+    weights.push_back(weight[i]);
+    weights.push_back(weight[i]);
+  }
+  return NurbsSurface(2, 1, ku, {0.0, 0.0, 1.0, 1.0}, control, weights);
+}
+
+// Bilinear patch whose du and dv are parallel at the domain centre, so the
+// domain centre is a singular point.
+inline NurbsSurface fixture_centre_singular_patch() {
+  return NurbsSurface(
+      1, 1, {0.0, 0.0, 1.0, 1.0}, {0.0, 0.0, 1.0, 1.0},
+      {Point3d{0.0, 0.0, 0.0}, Point3d{0.0, 1.0, 0.0}, Point3d{1.0, 0.0, 0.0},
+       Point3d{0.0, 0.0, 0.0}},
+      {1.0, 1.0, 1.0, 1.0});
+}
+
+// A NURBS surface that fails is_valid() (u degree zero).
+inline NurbsSurface fixture_invalid_patch() {
+  return NurbsSurface(0, 1, {0.0, 1.0}, {0.0, 0.0, 1.0, 1.0},
+                      {Point3d{0.0, 0.0, 0.0}, Point3d{0.0, 1.0, 0.0}}, {1.0, 1.0});
+}
+
+// The parameter rectangle [0, 1]^2, counter-clockwise, as a single loop.
+inline std::vector<std::vector<Point2d>> loops_uv_rectangle() {
+  return {{Point2d{0.0, 0.0}, Point2d{1.0, 0.0}, Point2d{1.0, 1.0}, Point2d{0.0, 1.0}}};
+}
+
+// Builds a one-face solid on `patch`. Every loop is a closed polyline: each
+// corner is the patch value at its parameter pair, each edge is the straight
+// segment between consecutive corners, and each coedge carries the parameter
+// segment as its pcurve. The 3D geometry is therefore exact for patches whose
+// parameter lines are straight, and the pcurve keeps the parameter values
+// exact for every patch.
+inline geom::Brep make_single_face_solid(const NurbsSurface& patch,
+                                         const std::vector<std::vector<Point2d>>& loops) {
+  geom::SolidEditor editor;
+  const std::uint32_t surface = editor.add_surface(patch);
+  std::vector<geom::CoedgeSpec> coedges;
+  for (const std::vector<Point2d>& loop : loops) {
+    const std::size_t n = loop.size();
+    std::vector<geom::VertexId> vertices;
+    vertices.reserve(n);
+    for (const Point2d& uv : loop) {
+      vertices.push_back(editor.add_vertex(patch.eval(uv[0], uv[1]), 0.0).value());
+    }
+    for (std::size_t i = 0; i < n; ++i) {
+      const Point2d& from = loop[i];
+      const Point2d& to = loop[(i + 1) % n];
+      const Point3d start = patch.eval(from[0], from[1]);
+      const Point3d end = patch.eval(to[0], to[1]);
+      const Vec3d direction{end[0] - start[0], end[1] - start[1], end[2] - start[2]};
+      const std::uint32_t curve = editor.add_curve(geom::LineCurve3{start, direction});
+      const geom::EdgeId edge = editor
+                                    .add_edge(vertices[i], vertices[(i + 1) % n], curve, 0.0, 1.0,
+                                              0.0)
+                                    .value();
+      const std::uint32_t pcurve = editor.add_pcurve(geom::Pcurve2d{from, to});
+      coedges.push_back(geom::CoedgeSpec{edge, false, pcurve, 0.0});
+    }
+  }
+  const geom::FaceId face = editor.add_face(surface, false, 0.0).value();
+  editor.add_loop(face, coedges, true).value();
+  return editor.brep();
 }
 
 }  // namespace nurbs_fixtures

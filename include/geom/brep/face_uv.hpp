@@ -18,6 +18,7 @@
 #include <geom/primitives/point.hpp>
 #include <geom/primitives/vec.hpp>
 #include <geom/surfaces/analytic.hpp>
+#include <geom/surfaces/nurbs_projection.hpp>
 #include <geom/surfaces/plane.hpp>
 
 namespace geom {
@@ -84,17 +85,21 @@ inline double face_uv_unwrap(double value, double reference) noexcept {
 
 // The surface a face is parameterized on, plus the frame used to project onto a
 // plane. A cylinder, cone, sphere or torus is periodic in u; a torus is also
-// periodic in v.
+// periodic in v. A NURBS surface is parameterized on its own open chart, so it
+// is never periodic here.
 struct FaceUvProjection {
   const SurfaceGeometry* surface = nullptr;
   PlaneFrame frame{};
   double tolerance = 0.0;
+  bool is_nurbs = false;
 
   bool is_plane() const noexcept {
     return surface != nullptr && std::holds_alternative<Plane3>(*surface);
   }
 
-  bool periodic_u() const noexcept { return surface != nullptr && !is_plane(); }
+  bool periodic_u() const noexcept {
+    return surface != nullptr && !is_plane() && !is_nurbs;
+  }
 
   bool periodic_v() const noexcept {
     return surface != nullptr && std::holds_alternative<Torus3>(*surface);
@@ -253,6 +258,24 @@ inline Result<Point2d> face_uv_project(const FaceUvProjection& projection, const
   if (const auto* torus = std::get_if<Torus3>(&surface)) {
     return face_uv_project_torus(*torus, point);
   }
+  if (const auto* nurbs = std::get_if<NurbsSurface>(&surface)) {
+    const auto [u_low, u_high] = nurbs->domain_u();
+    const auto [v_low, v_high] = nurbs->domain_v();
+    // A NURBS patch is solved, not evaluated in closed form, so its parameters
+    // are only known to the projection tolerance. Continuity along the loop is
+    // judged in 3D instead (see face_uv_read_loop).
+    const Point2d guess = has_previous_u
+                              ? Point2d{previous_u, v_low}
+                              : Point2d{0.5 * (u_low + u_high), 0.5 * (v_low + v_high)};
+    const double scale = 1.0 + std::fabs(u_high - u_low) + std::fabs(v_high - v_low);
+    const double solve_tolerance = projection.tolerance > 0.0 ? projection.tolerance : 1e-12;
+    const Result<Point2d> uv =
+        nurbs_project_point(*nurbs, point, guess, scale, solve_tolerance);
+    if (!uv.has_value()) {
+      return Error{Errc::unsupported, "face_loops_uv: point is off the NURBS surface", 0u, 0u};
+    }
+    return uv;
+  }
   return Error{Errc::unsupported, "face_loops_uv: surface type is not supported", 0u, 0u};
 }
 
@@ -267,6 +290,7 @@ inline Point3d face_uv_eval(const FaceUvProjection& projection, const Point2d& u
   if (const auto* cone = std::get_if<Cone3>(&surface)) return cone->eval(uv[0], uv[1]);
   if (const auto* sphere = std::get_if<Sphere3>(&surface)) return sphere->eval(uv[0], uv[1]);
   if (const auto* torus = std::get_if<Torus3>(&surface)) return torus->eval(uv[0], uv[1]);
+  if (const auto* nurbs = std::get_if<NurbsSurface>(&surface)) return nurbs->eval(uv[0], uv[1]);
   return Point3d{};
 }
 
@@ -289,7 +313,21 @@ inline Result<FaceUvProjection> face_uv_projection(const Brep& brep, const Face&
     return projection;
   }
   if (std::holds_alternative<NurbsSurface>(*projection.surface)) {
-    return Error{Errc::unsupported, "face_loops_uv: NURBS surfaces are not supported", 0u, 0u};
+    const auto& nurbs = std::get<NurbsSurface>(*projection.surface);
+    const auto [u_low, u_high] = nurbs.domain_u();
+    // C1: one patch per arc covers at most a half turn, so its u chart must not
+    // be wider than pi. Wider charts would be unwrapped by the 2*pi machinery
+    // that assumes a full turn equals the period.
+    if (u_high - u_low > kFaceUvPi + 1e-12) {
+      return Error{Errc::unsupported, "face_loops_uv: NURBS patch u domain must be at most pi",
+                   0u, 0u};
+    }
+    // C2/C3: the surface must be well formed before anything evaluates it.
+    if (!nurbs.is_valid()) {
+      return Error{Errc::degenerate, "face_loops_uv: NURBS surface is not valid", 0u, 0u};
+    }
+    projection.is_nurbs = true;
+    return projection;
   }
   return projection;
 }
@@ -615,7 +653,8 @@ inline Result<FaceUvLoop> face_uv_read_loop(const Brep& brep, FaceId face_id, Lo
                      (projection.periodic_v() &&
                       face_uv_period_shift(raw[1] - previous_raw[1], kFaceUvAngleTolerance)) ||
                      (std::fabs(raw[0] - previous_raw[0]) <= kFaceUvAngleTolerance &&
-                      std::fabs(raw[1] - previous_raw[1]) <= kFaceUvAngleTolerance)) {
+                      std::fabs(raw[1] - previous_raw[1]) <= kFaceUvAngleTolerance) ||
+                     (projection.is_nurbs && position_junction)) {
             continue;
           } else {
             return Error{Errc::invalid_topology, "face_loops_uv: coedge chain is not continuous",
@@ -682,6 +721,38 @@ inline Result<FaceUvLoop> face_uv_read_loop(const Brep& brep, FaceId face_id, Lo
   if (result.points.size() < 3u) {
     return Error{Errc::invalid_topology, "face_loops_uv: loop has fewer than three points",
                  loop_id.index(), 0u};
+  }
+  // C4/C5: a NURBS chart is a finite open patch. Every loop point must stay in
+  // it, and the patch must be regular wherever it is used or sampled (the
+  // boundary points plus the domain centre). Both conditions are cheaper to
+  // check here, once per loop, than at every evaluation downstream.
+  if (projection.is_nurbs) {
+    const auto* nurbs = std::get_if<NurbsSurface>(projection.surface);
+    if (nurbs == nullptr) {
+      return Error{Errc::invalid_topology, "face_loops_uv: NURBS projection lost its surface",
+                   loop_id.index(), 0u};
+    }
+    const auto [u_low, u_high] = nurbs->domain_u();
+    const auto [v_low, v_high] = nurbs->domain_v();
+    const double margin = std::max(tolerance, 1e-12);
+    for (const Point2d& uv : result.points) {
+      if (uv[0] < u_low - margin || uv[0] > u_high + margin || uv[1] < v_low - margin ||
+          uv[1] > v_high + margin) {
+        return Error{Errc::unsupported, "face_loops_uv: loop leaves the NURBS parameter domain",
+                     loop_id.index(), 0u};
+      }
+    }
+    const double scale = 1.0 + (u_high - u_low) + (v_high - v_low);
+    const double threshold = scale * scale * 1e-12;
+    std::vector<Point2d> probes = result.points;
+    probes.push_back(Point2d{0.5 * (u_low + u_high), 0.5 * (v_low + v_high)});
+    for (const Point2d& uv : probes) {
+      const Vec3d normal = cross(nurbs->du(uv[0], uv[1]), nurbs->dv(uv[0], uv[1]));
+      if (dot(normal, normal) <= threshold) {
+        return Error{Errc::unsupported, "face_loops_uv: NURBS patch has a singular point",
+                     loop_id.index(), 0u};
+      }
+    }
   }
   return result;
 }
