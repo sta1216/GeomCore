@@ -26,19 +26,6 @@ Polygon2d square_profile() {
   return profile;
 }
 
-Polygon2d regular_ring(std::uint32_t sides, double radius) {
-  Polygon2d polygon;
-  polygon.ring_starts = {0u, sides};
-  polygon.vertices.reserve(sides);
-  for (std::uint32_t i = 0; i < sides; ++i) {
-    const double angle = 6.28318530717958647692 * static_cast<double>(i) /
-                         static_cast<double>(sides);
-    polygon.vertices.push_back(
-        Point2d{radius * std::cos(angle), radius * std::sin(angle)});
-  }
-  return polygon;
-}
-
 Polygon2d ring_with_hole(std::uint32_t outer_sides, double outer_radius,
                          std::uint32_t hole_sides, double hole_radius) {
   Polygon2d polygon;
