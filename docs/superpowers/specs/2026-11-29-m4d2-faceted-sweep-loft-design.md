@@ -231,8 +231,8 @@ model tolerance handed to `assemble_solid` (welding and planarity).
 | station cap exceeded | `unsupported` | `sweep_profile: path needs more stations than the cap allows` |
 | stations closer than `tolerance` | `degenerate` | `sweep_profile: facet tolerance is too small for the model tolerance` |
 | profile coordinates non-finite | `non_finite` | `sweep_profile: profile coordinates are not finite` |
-| profile feature closer than `tolerance` | `degenerate` | `sweep_profile: profile feature is smaller than the tolerance` |
 | profile malformed or not simple | `degenerate` | `sweep_profile: profile is degenerate` / `sweep_profile: profile is not a simple polygon with holes` (loft: `loft_between: profile is degenerate` / `loft_between: profile is not a simple polygon with holes`) |
+| profile feature closer than `tolerance` | `degenerate` | `sweep_profile: profile feature is smaller than the tolerance` |
 | folded band or triangle self-intersection | `degenerate` | `sweep_profile: the sweep self-intersects` |
 | assembly failure | `invalid_topology` | `sweep_profile: solid could not be assembled` |
 | loft: planes not parallel/co-directed | `degenerate` | `loft_between: section planes must be parallel and co-directed` |
