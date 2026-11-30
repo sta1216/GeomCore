@@ -60,7 +60,7 @@ assembler can sample and compare NURBS edges.
   `validate_curved_profile` accepts NURBS segments; `curved_profile_area`
   integrates them.
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 In `tests/unit/nurbs_curve_test.cpp`, add `nurbs curve: default is invalid`
 (`NurbsCurve c; CHECK_FALSE(c.is_valid());`), `nurbs curve: reversal keeps the
@@ -78,14 +78,14 @@ entirely from arcs versus splines: areas equal within `1e-9` relative),
 `curved_profile: an invalid nurbs segment is rejected` (`degenerate`,
 `"curved_profile: section curve is not a valid NURBS curve"`).
 
-- [ ] **Step 2: Run them and watch them fail**
+- [x] **Step 2: Run them and watch them fail**
 
 Run: `.\build\tests\Debug\geom_tests.exe --test-case="*nurbs curve*,*nurbs segment*,*nurbs stadium*"`
 Expected: build error `C2039: 'knots': is not a member of 'geom::v1::NurbsCurve'`,
 then after the type edits the endpoint and invalid-curve cases fail with
 `CHECK( ... ) is NOT correct!`.
 
-- [ ] **Step 3: Implement**
+- [x] **Step 3: Implement**
 
 `NurbsCurve`: add a default constructor that leaves the curve invalid, the three
 accessors, and `reversed()` (reverse knots via `k_high + k_low - k`, reverse the
@@ -98,12 +98,12 @@ control net and ``weights``; keep degree).
 `∫ (x·y' - y·x') dt` per NURBS segment by composite Gauss-Legendre (7 points per
 knot span, split until `1e-13` relative agreement or 12 levels).
 
-- [ ] **Step 4: Run the tests, then the profile lane**
+- [x] **Step 4: Run the tests, then the profile lane**
 
 Run: `*nurbs curve*,*curved_profile*` -> all pass; `*curved_profile*` stays at
 its previous count plus 4.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 `feat(cgeom): accept NURBS-curve section boundaries`
 
@@ -122,7 +122,7 @@ its previous count plus 4.
   `assemble_curved_detail::assemble_curved_sample_curve(const NurbsCurve&,
   double t0, double t1, double tolerance) -> std::vector<Point3d>`.
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 In `tests/unit/nurbs_assemble_test.cpp`, add
 `nurbs assemble: a NURBS-curve wall edge keeps its curve` (build a one-wall
@@ -132,13 +132,13 @@ its edge curves, and `face_uv_edge_samples` of that edge contains a point within
 `nurbs assemble: mismatched NURBS edges are rejected`
 (`Errc::invalid_topology`, `"assemble_curved_solid: shared edge curve mismatch"`).
 
-- [ ] **Step 2: Run and watch them fail**
+- [x] **Step 2: Run and watch them fail**
 
 Run: `--test-case="*NURBS-curve wall*"`.
 Expected: FAIL — the edge curve is a polyline (two endpoints), so the midpoint
 sample is a chord point, and the mismatch case does not reach that message.
 
-- [ ] **Step 3: Implement**
+- [x] **Step 3: Implement**
 
 Step 4 (`:793-835`): when a piece's slot carries a NURBS curve, add
 `CurveGeometry{NurbsCurve}` and set `t0 = domain().first`, `t1 = domain().second`.
@@ -149,11 +149,11 @@ Step 6 (`:858-876`): add the `sample_curve` branch — per knot span, insert spa
 ends plus interior points by chord-height refinement, at least `degree + 1` per
 span, at most 4096 per coedge.
 
-- [ ] **Step 4: Run the lane**
+- [x] **Step 4: Run the lane**
 
 Run: `--test-case="*nurbs assemble*,*assemble*"` -> all pass.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 `feat(brep): sample NURBS curve edges when assembling`
 
@@ -177,7 +177,7 @@ Run: `--test-case="*nurbs assemble*,*assemble*"` -> all pass.
   `detail::curved_section_wall_patch(const ProfileSegment&, const Plane3&,
   double z0, double z1) -> NurbsSurface`.
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 `nurbs_profile_prism_test.cpp`: `nurbs profile prism: a spline teardrop keeps
 its volume` (volume equals `curved_profile_area(profile) * height` within
@@ -194,11 +194,11 @@ their volume` (against `mass_properties` at `1e-9` and a faceted estimate at
 rejects non-parallel planes` (`unsupported`, `"loft_curved_sections: section
 planes must be parallel and co-directed"`).
 
-- [ ] **Step 2: Run and watch them fail**
+- [x] **Step 2: Run and watch them fail**
 
 Expected: `C1083: Cannot open include file: 'geom/brep/curved_section.hpp'`.
 
-- [ ] **Step 3: Implement**
+- [x] **Step 3: Implement**
 
 `curved_section_wall_patch`: build the tensor-product patch (u: curve degree,
 accessors, knots scaled to `[0,1]`; v: degree 1, `{0,0,1,1}`, rows at `z0`/`z1`;
@@ -212,12 +212,12 @@ equal segment counts and kinds; per-segment degree/knots/weights equal; two
 `SectionFrame`s from the start plane; rows `C0`/`C1` per segment; caps from both
 sections; assembly.
 
-- [ ] **Step 4: Run the lanes**
+- [x] **Step 4: Run the lanes**
 
 `*nurbs profile*` -> all pass; `*nurbs*,*curved_profile*,*volume*` unchanged
 counts plus the new cases.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 `feat(brep): extrude and loft NURBS-curve sections`
 
@@ -233,19 +233,19 @@ counts plus the new cases.
   `docs/architecture/geometry-library-architecture.md`,
   `docs/superpowers/plans/2026-11-30-m4d4-nurbs-section-boundaries.md`
 
-- [ ] **Step 1: Benchmark** — a spline teardrop prism: assemble, tessellate and
+- [x] **Step 1: Benchmark** — a spline teardrop prism: assemble, tessellate and
   volume medians over five samples, analytic volume cross-check, exit 2 on
   mismatch; `geom_bench_m4d4` target and CI step `tee bench-m4d4.txt`.
-- [ ] **Step 2: ADR-0048** — context, decision, rejection table (spec's table
+- [x] **Step 2: ADR-0048** — context, decision, rejection table (spec's table
   verbatim), alternatives rejected (separate profile type, conic conversion,
   fitted loft), known limits (sampled certificate, no booleans, weights must
   match), consequences.
-- [ ] **Step 3: Benchmark doc** — header bullets, workload, results, test
+- [x] **Step 3: Benchmark doc** — header bullets, workload, results, test
   evidence, reproduce.
-- [ ] **Step 4: Architecture** — §8.7 and §16.4 paragraphs.
-- [ ] **Step 5: Full Release gate** — record cases/assertions verbatim; update
+- [x] **Step 4: Architecture** — §8.7 and §16.4 paragraphs.
+- [x] **Step 5: Full Release gate** — record cases/assertions verbatim; update
   the plan's Results table, the ledger and the task report.
-- [ ] **Step 6: Commit** `docs(brep): record the NURBS section contract and
+- [x] **Step 6: Commit** `docs(brep): record the NURBS section contract and
   benchmark`
 
 ## Self-Review
@@ -265,7 +265,7 @@ counts plus the new cases.
 
 | Task | Commit | Evidence |
 | --- | --- | --- |
-| 1 | | |
-| 2 | | |
-| 3 | | |
-| 4 | | |
+| 1 | `2ffa393` | `*curved_profile*,*nurbs curve*` 11 cases / 26 assertions, exit 0 |
+| 2 | `936ec88`, `28a8172`, `2bdad94` | `*nurbs edge solid*` 5 cases / 43 assertions; `*nurbs*` 63 / 655, exit 0 |
+| 3 | `e924880`, `d5dc05b`, `8663780` | `*nurbs profile*` 13 cases / 69 assertions (68 s); `*nurbs*,*curved_profile*,*volume*` 110 / 1,540 (174 s), exit 0 |
+| 4 | this commit | Release bench: assemble `496.688/517.247/675.160 ms`, volume `1,425.958/1,477.206/1,868.691 ms`, `12.698388638812` vs `12.698388980385` (`2.7e-8`); full Release gate 1,296 cases / 686,369 assertions, 0 failed, 0 skipped, exit 0 (827.7 s) |

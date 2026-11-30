@@ -131,4 +131,8 @@ if(GEOM_BUILD_BENCH)
   add_executable(geom_bench_m4d3 bench/bench_m4d3.cpp)
   target_link_libraries(geom_bench_m4d3 PRIVATE geom_core)
   target_compile_features(geom_bench_m4d3 PRIVATE cxx_std_20)
+
+  add_executable(geom_bench_m4d4 bench/bench_m4d4.cpp)
+  target_link_libraries(geom_bench_m4d4 PRIVATE geom_core)
+  target_compile_features(geom_bench_m4d4 PRIVATE cxx_std_20)
 endif()
