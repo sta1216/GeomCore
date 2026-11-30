@@ -47,6 +47,11 @@ struct CurvedAssembledFace {
   // the other side, so the face normal must be flipped relative to the surface.
   // The boolean driver sets this for kept B-side fragments.
   bool reversed = false;
+  // Optional exact curve for a loop segment that is neither straight nor an arc
+  // (a NURBS-curve boundary). Same shape as `arc_spans`, indexed by the loop
+  // point that starts the segment. Declared last and defaulted so every
+  // existing aggregate initialiser keeps compiling.
+  std::vector<std::vector<std::optional<NurbsCurve>>> curve_spans;
 };
 
 namespace detail {
