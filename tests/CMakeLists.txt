@@ -113,6 +113,8 @@ set(GEOM_TEST_SOURCES
   unit/nurbs_tessellate_test.cpp
   unit/nurbs_measure_test.cpp
   unit/nurbs_edge_solid_test.cpp
+  unit/nurbs_profile_prism_test.cpp
+  unit/nurbs_profile_loft_test.cpp
   unit/extrude_test.cpp
 )
 
