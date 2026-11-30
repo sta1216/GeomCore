@@ -11,6 +11,7 @@
 #include <geom/cgeom/polygon2.hpp>
 #include <geom/core/error.hpp>
 #include <geom/curves/analytic_curve.hpp>
+#include <geom/curves/nurbs_curve.hpp>
 #include <geom/primitives/point.hpp>
 #include <geom/primitives/vec.hpp>
 #include <geom/surfaces/nurbs_surface.hpp>
@@ -551,5 +552,72 @@ inline std::vector<geom::CurvedAssembledFace> hexagon_prism_faces(double side, d
 inline geom::Result<geom::Brep> hexagon_prism(double side, double height,
                                               double tolerance = 1e-9) {
   return geom::assemble_curved_solid(hexagon_prism_faces(side, height), tolerance);
+}
+
+// Quadratic NURBS curve from `start` to `end`, pulled towards `bulge`. All
+// weights are one, so eval(0.5) is the quadratic midpoint (start + 2*bulge +
+// end) / 4 and the curve leaves the straight chord: an edge built from it is a
+// genuine spline rather than a polyline.
+inline geom::NurbsCurve bowed_edge_curve(Point3d start, Point3d bulge, Point3d end) {
+  return geom::NurbsCurve(2, {0.0, 0.0, 0.0, 1.0, 1.0, 1.0}, {start, bulge, end},
+                          {1.0, 1.0, 1.0});
+}
+
+// Two faces over the same three-corner loop, closed like a flat pillow: the
+// shared edge A -> B is one genuine quadratic NURBS curve, the other two
+// segments are chords. Both surfaces are the z = 0 plane, which contains every
+// loop point and the bowed edge, so both faces are geometrically exact.
+//
+// The first face walks A -> B -> C and carries the curve on segment 0; the
+// second walks A -> C -> B and carries the same curve on segment 2 (B -> A), so
+// the two faces traverse all three shared edges in opposite directions.
+//
+// The curve's midpoint is (1, -0.5, 0) and the chord's midpoint is (1, 0, 0), so
+// a chord-shaped edge could never report the curve value the test pins.
+//
+// With `reverse_order` the A -> C -> B face comes first, so the edge is first
+// defined by a face that walks B -> A while its payload still stores the A -> B
+// curve: the assembler then has to orient the edge's copy against v0.
+inline std::vector<geom::CurvedAssembledFace> nurbs_edge_pillow_faces(
+    bool reverse_order = false) {
+  const geom::Plane3 plane{Vec3d{0.0, 0.0, 1.0}, 0.0};
+  const geom::PlaneFrame frame = geom::make_plane_frame(plane).value();
+  const Point3d a{0.0, 0.0, 0.0};
+  const Point3d b{2.0, 0.0, 0.0};
+  const Point3d c{1.0, 1.0, 0.0};
+  const geom::NurbsCurve curve = bowed_edge_curve(a, Point3d{1.0, -1.0, 0.0}, b);
+
+  std::vector<geom::CurvedAssembledFace> faces;
+  faces.reserve(2);
+  for (int slot = 0; slot < 2; ++slot) {
+    const int side = reverse_order ? 1 - slot : slot;
+    // points[0] starts segment 0, matching the assembler's segment layout.
+    const std::vector<Point3d> points =
+        side == 0 ? std::vector<Point3d>{a, b, c} : std::vector<Point3d>{a, c, b};
+    std::vector<Point2d> uv;
+    uv.reserve(points.size());
+    for (const Point3d& point : points) uv.push_back(geom::plane_frame_to_2d(frame, point));
+
+    std::vector<std::optional<geom::NurbsCurve>> curves(points.size());
+    // Segment 0 is A -> B on the first face, segment 2 is B -> A on the second.
+    curves[side == 0 ? 0u : 2u] = curve;
+
+    geom::CurvedAssembledFace face;
+    face.surface = plane;
+    face.loops.push_back(points);
+    face.loops_uv.push_back(std::move(uv));
+    face.arc_spans.push_back(std::vector<std::optional<geom::CurvedArcSpan>>(points.size()));
+    face.curve_spans.push_back(std::move(curves));
+    // The two loops run oppositely, so the second face's outward normal is -z.
+    face.reversed = side == 1;
+    faces.push_back(std::move(face));
+  }
+  return faces;
+}
+
+// The assembled pillow, or the assembler error.
+inline geom::Result<geom::Brep> nurbs_edge_pillow(bool reverse_order = false,
+                                                  double tolerance = 1e-9) {
+  return geom::assemble_curved_solid(nurbs_edge_pillow_faces(reverse_order), tolerance);
 }
 }  // namespace nurbs_fixtures
