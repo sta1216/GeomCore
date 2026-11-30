@@ -62,6 +62,10 @@ inline std::array<double, 4> eval_curve(const std::vector<double>& U, int p,
 
 class NurbsCurve {
  public:
+  // An empty curve: is_valid() is false, so it is only useful as a placeholder
+  // member (a profile segment that is not a NURBS segment).
+  NurbsCurve() = default;
+
   NurbsCurve(int degree, std::vector<double> knots, std::vector<Point3d> control,
              std::vector<double> weights)
       : p_(degree), U_(std::move(knots)), P_(std::move(control)), W_(std::move(weights)) {}
@@ -112,6 +116,25 @@ class NurbsCurve {
 
   int degree() const noexcept { return p_; }
   std::size_t control_count() const noexcept { return P_.size(); }
+
+  // The net, exposed for consumers that build a surface over this curve (the
+  // wall patch of a section) or that compare two curves for equality.
+  const std::vector<double>& knots() const noexcept { return U_; }
+  const std::vector<Point3d>& control_points() const noexcept { return P_; }
+  const std::vector<double>& weights() const noexcept { return W_; }
+
+  // Same geometry, traversed backwards. An invalid curve reverses to an invalid
+  // curve. The knots are mirrored into [a, b] so the result stays nondecreasing.
+  NurbsCurve reversed() const {
+    const auto [a, b] = domain();
+    std::vector<double> knots(U_.size());
+    for (std::size_t i = 0; i < U_.size(); ++i) {
+      knots[i] = a + b - U_[U_.size() - 1u - i];
+    }
+    std::vector<Point3d> control(P_.rbegin(), P_.rend());
+    std::vector<double> weights(W_.rbegin(), W_.rend());
+    return NurbsCurve(p_, std::move(knots), std::move(control), std::move(weights));
+  }
 
   std::pair<double, double> domain() const noexcept {
     if (!is_valid()) return {0.0, 0.0};
