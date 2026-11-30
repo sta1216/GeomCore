@@ -417,6 +417,10 @@ struct assemble_curved_edge_slot {
   double t1 = 1.0;
   std::uint32_t curve = kNoGeometry;
   EdgeId id{};
+  // Exact curve for an edge that is neither straight nor an arc. Both faces of
+  // a shared edge carry the same curve; `assemble_curved_same_curve` proves it.
+  bool has_nurbs = false;
+  NurbsCurve nurbs;
 };
 
 inline std::uint64_t assemble_curved_edge_key(std::uint32_t v0, std::uint32_t v1) noexcept {
@@ -787,6 +791,15 @@ inline Result<Brep> assemble_curved_impl(std::span<const CurvedAssembledFace> fa
           slot.arc = piece.arc;
           slot.sweep = piece.sweep;
           slot.circle = piece.circle;
+          const std::vector<std::vector<std::optional<NurbsCurve>>>& face_curves =
+              faces[use.face].curve_spans;
+          if (use.loop < face_curves.size() && piece.start < face_curves[use.loop].size()) {
+            const std::optional<NurbsCurve>& nurbs = face_curves[use.loop][piece.start];
+            if (nurbs.has_value()) {
+              slot.has_nurbs = true;
+              slot.nurbs = *nurbs;
+            }
+          }
           edges.push_back(slot);
           edges_of_key[key].push_back(edge);
         }
