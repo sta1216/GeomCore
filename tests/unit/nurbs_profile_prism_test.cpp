@@ -87,6 +87,35 @@ TEST_CASE("nurbs profile prism: a spline teardrop keeps its volume") {
   CHECK(relative_gap(solid_volume(solid.value()), expected) <= kVolumeGap);
 }
 
+TEST_CASE("nurbs profile prism: a clockwise section is normalised") {
+  const CurvedProfile2d counter_clockwise = nurbs_fixtures::spline_teardrop_profile();
+  const CurvedProfile2d clockwise = nurbs_fixtures::mirrored_profile(counter_clockwise);
+  REQUIRE(geom::validate_curved_profile(clockwise).has_value());
+  const geom::Result<Brep> solid =
+      geom::extrude_curved_profile(section_plane(0.0), clockwise, 3.0, kTolerance);
+  REQUIRE(solid.has_value());
+
+  CHECK(geom::validate_topology(solid.value()).ok());
+  CHECK(solid.value().face_count() == 6u);
+  CHECK(wall_face_count(solid.value()) == 4u);
+  const double expected = geom::curved_profile_area(counter_clockwise) * 3.0;
+  CHECK(relative_gap(solid_volume(solid.value()), expected) <= kVolumeGap);
+}
+
+TEST_CASE("nurbs profile prism: a wide knot range is renormalised") {
+  const CurvedProfile2d unit = nurbs_fixtures::spline_teardrop_profile();
+  const CurvedProfile2d wide = nurbs_fixtures::scaled_knots(unit, 10.0);
+  REQUIRE(geom::validate_curved_profile(wide).has_value());
+  const geom::Result<Brep> solid =
+      geom::extrude_curved_profile(section_plane(0.0), wide, 2.0, kTolerance);
+  REQUIRE(solid.has_value());
+
+  CHECK(geom::validate_topology(solid.value()).ok());
+  CHECK(solid.value().face_count() == 6u);
+  const double expected = geom::curved_profile_area(wide) * 2.0;
+  CHECK(relative_gap(solid_volume(solid.value()), expected) <= kVolumeGap);
+}
+
 TEST_CASE("nurbs profile prism: a spline notch assembles") {
   const CurvedProfile2d profile = nurbs_fixtures::spline_notch_profile();
   REQUIRE(geom::validate_curved_profile(profile).has_value());

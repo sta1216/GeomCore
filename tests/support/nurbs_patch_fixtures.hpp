@@ -113,6 +113,14 @@ inline CurvedProfile2d mirrored_profile(const CurvedProfile2d& profile) {
     segment.center = Point2d{-source.center[0], source.center[1]};
     segment.radius = source.radius;
     segment.arc_sweep = source.arc_sweep;
+    segment.is_nurbs = source.is_nurbs;
+    if (source.is_nurbs) {
+      std::vector<Point3d> points = source.curve.control_points();
+      for (Point3d& point : points) point[0] = -point[0];
+      const geom::NurbsCurve mirrored_curve(source.curve.degree(), source.curve.knots(),
+                                            std::move(points), source.curve.weights());
+      segment.curve = mirrored_curve.reversed();
+    }
     mirrored.segments.push_back(segment);
   }
   return mirrored;
@@ -719,5 +727,21 @@ inline CurvedProfile2d scaled_profile(const CurvedProfile2d& profile, double fac
     scaled.segments.push_back(out);
   }
   return scaled;
+}
+
+// Scales every NURBS segment's knot vector by `factor`, which moves the caller's
+// parameter domain from [0,1] to [0,factor] without moving the geometry. The
+// generators must renormalise that domain onto [0,1] to keep the wall patch and
+// the `face_uv_projection` u limit happy.
+inline CurvedProfile2d scaled_knots(const CurvedProfile2d& profile, double factor) {
+  CurvedProfile2d out = profile;
+  for (ProfileSegment& segment : out.segments) {
+    if (!segment.is_nurbs) continue;
+    std::vector<double> knots = segment.curve.knots();
+    for (double& knot : knots) knot *= factor;
+    segment.curve = geom::NurbsCurve(segment.curve.degree(), std::move(knots),
+                                     segment.curve.control_points(), segment.curve.weights());
+  }
+  return out;
 }
 }  // namespace nurbs_fixtures
