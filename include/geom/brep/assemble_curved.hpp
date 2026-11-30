@@ -824,6 +824,24 @@ inline Result<Brep> assemble_curved_impl(std::span<const CurvedAssembledFace> fa
         return Error{Errc::invalid_topology,
                      "assemble_curved_solid: shared edge curve mismatch", 0u, 0u};
       }
+      if (!slot.arc) {
+        // Both faces of a shared edge must describe the same curve: either both
+        // carry a NURBS curve and it compares equal, or neither does.
+        const std::vector<std::vector<std::optional<NurbsCurve>>>& face_curves =
+            faces[use.face].curve_spans;
+        std::optional<NurbsCurve> other_curve;
+        if (use.loop < face_curves.size() && piece.start < face_curves[use.loop].size()) {
+          other_curve = face_curves[use.loop][piece.start];
+        }
+        const bool matches =
+            other_curve.has_value() == slot.has_nurbs &&
+            (!slot.has_nurbs ||
+             assemble_curved_same_curve(*other_curve, slot.nurbs, tolerance));
+        if (!matches) {
+          return Error{Errc::invalid_topology,
+                       "assemble_curved_solid: shared edge curve mismatch", 0u, 0u};
+        }
+      }
       if (slot.arc) {
         if (!assemble_curved_same_circle(piece.circle, slot.circle, tolerance)) {
           return Error{Errc::invalid_topology,
@@ -913,6 +931,13 @@ inline Result<Brep> assemble_curved_impl(std::span<const CurvedAssembledFace> fa
       slot.t0 = 0.0;
       slot.t1 = t1;
       slot.curve = editor.add_curve(CurveGeometry{slot.circle});
+    } else if (slot.has_nurbs) {
+      // The caller's own curve becomes the edge geometry; its parameter domain
+      // is the edge's range, so the pcurve sampler walks the real spline.
+      const std::pair<double, double> domain = slot.nurbs.domain();
+      slot.curve = editor.add_curve(CurveGeometry{slot.nurbs});
+      slot.t0 = domain.first;
+      slot.t1 = domain.second;
     } else {
       const std::array<Point3d, 2> span_points{welder.points()[slot.v0],
                                                welder.points()[slot.v1]};
@@ -965,6 +990,8 @@ inline Result<Brep> assemble_curved_impl(std::span<const CurvedAssembledFace> fa
                 static_cast<double>(k) / static_cast<double>(segments);
             samples.push_back(slot.circle.eval(slot.t0 + span * fraction));
           }
+        } else if (slot.has_nurbs) {
+          samples = assemble_curved_sample_curve(slot.nurbs, slot.t0, slot.t1, tolerance);
         } else {
           samples.push_back(welder.points()[slot.v0]);
           samples.push_back(welder.points()[slot.v1]);
