@@ -798,6 +798,18 @@ inline Result<Brep> assemble_curved_impl(std::span<const CurvedAssembledFace> fa
             if (nurbs.has_value()) {
               slot.has_nurbs = true;
               slot.nurbs = *nurbs;
+              // Edge geometry always runs from v0 to v1: a pcurve lists its
+              // points along t0 -> t1, starting at the edge's start vertex. The
+              // face that first defines the edge may walk it either way round,
+              // so orient the stored copy against the welded start point.
+              if (nurbs->is_valid()) {
+                const std::pair<double, double> domain = nurbs->domain();
+                const double to_start = assemble_curved_distance(
+                    nurbs->eval(domain.first), welder.points()[slot.v0]);
+                const double to_end = assemble_curved_distance(
+                    nurbs->eval(domain.second), welder.points()[slot.v0]);
+                if (to_end < to_start) slot.nurbs = nurbs->reversed();
+              }
             }
           }
           edges.push_back(slot);
@@ -826,17 +838,20 @@ inline Result<Brep> assemble_curved_impl(std::span<const CurvedAssembledFace> fa
       }
       if (!slot.arc) {
         // Both faces of a shared edge must describe the same curve: either both
-        // carry a NURBS curve and it compares equal, or neither does.
+        // carry a NURBS curve and it compares equal, or neither does. A face
+        // that traverses the edge the other way round may hand its curve over
+        // reversed, so the comparison accepts either orientation.
         const std::vector<std::vector<std::optional<NurbsCurve>>>& face_curves =
             faces[use.face].curve_spans;
         std::optional<NurbsCurve> other_curve;
         if (use.loop < face_curves.size() && piece.start < face_curves[use.loop].size()) {
           other_curve = face_curves[use.loop][piece.start];
         }
-        const bool matches =
-            other_curve.has_value() == slot.has_nurbs &&
-            (!slot.has_nurbs ||
-             assemble_curved_same_curve(*other_curve, slot.nurbs, tolerance));
+        bool matches = other_curve.has_value() == slot.has_nurbs;
+        if (matches && slot.has_nurbs) {
+          matches = assemble_curved_same_curve(*other_curve, slot.nurbs, tolerance) ||
+                    assemble_curved_same_curve(other_curve->reversed(), slot.nurbs, tolerance);
+        }
         if (!matches) {
           return Error{Errc::invalid_topology,
                        "assemble_curved_solid: shared edge curve mismatch", 0u, 0u};
