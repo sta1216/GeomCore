@@ -11,6 +11,7 @@
 #include <geom/cgeom/polygon2.hpp>
 #include <geom/core/error.hpp>
 #include <geom/curves/analytic_curve.hpp>
+#include <geom/curves/nurbs_curve.hpp>
 #include <geom/primitives/point.hpp>
 #include <geom/primitives/vec.hpp>
 #include <geom/surfaces/nurbs_surface.hpp>
@@ -43,12 +44,13 @@ inline Polygon2d square_profile2d(double side) {
 }
 
 inline ProfileSegment line_segment(Point2d start, Point2d end) {
-  return ProfileSegment{start, end, false, Point2d{0.0, 0.0}, 0.0, 0.0};
+  return ProfileSegment{start, end, false, Point2d{0.0, 0.0}, 0.0, 0.0, false,
+                        geom::NurbsCurve{}};
 }
 
 inline ProfileSegment arc_segment(Point2d start, Point2d end, Point2d center, double radius,
                                   double sweep) {
-  return ProfileSegment{start, end, true, center, radius, sweep};
+  return ProfileSegment{start, end, true, center, radius, sweep, false, geom::NurbsCurve{}};
 }
 
 // Rectangle of w x h with two half-circle caps of radius h/2, counter-clockwise.
@@ -112,6 +114,14 @@ inline CurvedProfile2d mirrored_profile(const CurvedProfile2d& profile) {
     segment.center = Point2d{-source.center[0], source.center[1]};
     segment.radius = source.radius;
     segment.arc_sweep = source.arc_sweep;
+    segment.is_nurbs = source.is_nurbs;
+    if (source.is_nurbs) {
+      std::vector<Point3d> points = source.curve.control_points();
+      for (Point3d& point : points) point[0] = -point[0];
+      const geom::NurbsCurve mirrored_curve(source.curve.degree(), source.curve.knots(),
+                                            std::move(points), source.curve.weights());
+      segment.curve = mirrored_curve.reversed();
+    }
     mirrored.segments.push_back(segment);
   }
   return mirrored;
@@ -551,5 +561,188 @@ inline std::vector<geom::CurvedAssembledFace> hexagon_prism_faces(double side, d
 inline geom::Result<geom::Brep> hexagon_prism(double side, double height,
                                               double tolerance = 1e-9) {
   return geom::assemble_curved_solid(hexagon_prism_faces(side, height), tolerance);
+}
+
+// Quadratic NURBS curve from `start` to `end`, pulled towards `bulge`. All
+// weights are one, so eval(0.5) is the quadratic midpoint (start + 2*bulge +
+// end) / 4 and the curve leaves the straight chord: an edge built from it is a
+// genuine spline rather than a polyline.
+inline geom::NurbsCurve bowed_edge_curve(Point3d start, Point3d bulge, Point3d end) {
+  return geom::NurbsCurve(2, {0.0, 0.0, 0.0, 1.0, 1.0, 1.0}, {start, bulge, end},
+                          {1.0, 1.0, 1.0});
+}
+
+// Two faces over the same three-corner loop, closed like a flat pillow: the
+// shared edge A -> B is one genuine quadratic NURBS curve, the other two
+// segments are chords. Both surfaces are the z = 0 plane, which contains every
+// loop point and the bowed edge, so both faces are geometrically exact.
+//
+// The first face walks A -> B -> C and carries the curve on segment 0; the
+// second walks A -> C -> B and carries the same curve on segment 2 (B -> A), so
+// the two faces traverse all three shared edges in opposite directions.
+//
+// The curve's midpoint is (1, -0.5, 0) and the chord's midpoint is (1, 0, 0), so
+// a chord-shaped edge could never report the curve value the test pins.
+//
+// With `reverse_order` the A -> C -> B face comes first, so the edge is first
+// defined by a face that walks B -> A while its payload still stores the A -> B
+// curve: the assembler then has to orient the edge's copy against v0.
+inline std::vector<geom::CurvedAssembledFace> nurbs_edge_pillow_faces(
+    bool reverse_order = false) {
+  const geom::Plane3 plane{Vec3d{0.0, 0.0, 1.0}, 0.0};
+  const geom::PlaneFrame frame = geom::make_plane_frame(plane).value();
+  const Point3d a{0.0, 0.0, 0.0};
+  const Point3d b{2.0, 0.0, 0.0};
+  const Point3d c{1.0, 1.0, 0.0};
+  const geom::NurbsCurve curve = bowed_edge_curve(a, Point3d{1.0, -1.0, 0.0}, b);
+
+  std::vector<geom::CurvedAssembledFace> faces;
+  faces.reserve(2);
+  for (int slot = 0; slot < 2; ++slot) {
+    const int side = reverse_order ? 1 - slot : slot;
+    // points[0] starts segment 0, matching the assembler's segment layout.
+    const std::vector<Point3d> points =
+        side == 0 ? std::vector<Point3d>{a, b, c} : std::vector<Point3d>{a, c, b};
+    std::vector<Point2d> uv;
+    uv.reserve(points.size());
+    for (const Point3d& point : points) uv.push_back(geom::plane_frame_to_2d(frame, point));
+
+    std::vector<std::optional<geom::NurbsCurve>> curves(points.size());
+    // Segment 0 is A -> B on the first face, segment 2 is B -> A on the second.
+    curves[side == 0 ? 0u : 2u] = curve;
+
+    geom::CurvedAssembledFace face;
+    face.surface = plane;
+    face.loops.push_back(points);
+    face.loops_uv.push_back(std::move(uv));
+    face.arc_spans.push_back(std::vector<std::optional<geom::CurvedArcSpan>>(points.size()));
+    face.curve_spans.push_back(std::move(curves));
+    // The two loops run oppositely, so the second face's outward normal is -z.
+    face.reversed = side == 1;
+    faces.push_back(std::move(face));
+  }
+  return faces;
+}
+
+// The assembled pillow, or the assembler error.
+inline geom::Result<geom::Brep> nurbs_edge_pillow(bool reverse_order = false,
+                                                  double tolerance = 1e-9) {
+  return geom::assemble_curved_solid(nurbs_edge_pillow_faces(reverse_order), tolerance);
+}
+
+// ---------------------------------------------------------------------------
+// M4d-4 section fixtures: curved sections for the profile prism and loft.
+// ---------------------------------------------------------------------------
+
+constexpr double kSectionHalfPi = 1.5707963267948966192313216916398;
+
+// One cubic Bezier section segment in the section plane (z = 0 in profile
+// space), stored as a genuine NURBS curve with unit weights. The control points
+// are start -> first_control -> second_control -> end.
+inline ProfileSegment spline_segment(Point2d start, Point2d first_control, Point2d second_control,
+                                     Point2d end) {
+  ProfileSegment segment;
+  segment.start = start;
+  segment.end = end;
+  segment.is_nurbs = true;
+  segment.curve = geom::NurbsCurve(
+      3, {0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0},
+      {Point3d{start[0], start[1], 0.0}, Point3d{first_control[0], first_control[1], 0.0},
+       Point3d{second_control[0], second_control[1], 0.0}, Point3d{end[0], end[1], 0.0}},
+      {1.0, 1.0, 1.0, 1.0});
+  return segment;
+}
+
+// A teardrop section, counter-clockwise: a half circle bottom made of two
+// quarter arcs and a pointed top made of two cubic splines. Area = pi/2 plus the
+// area the two splines enclose above the chord y = 0.
+inline CurvedProfile2d spline_teardrop_profile() {
+  CurvedProfile2d profile;
+  profile.segments = {
+      arc_segment(Point2d{-1.0, 0.0}, Point2d{0.0, -1.0}, Point2d{0.0, 0.0}, 1.0,
+                  kSectionHalfPi),
+      arc_segment(Point2d{0.0, -1.0}, Point2d{1.0, 0.0}, Point2d{0.0, 0.0}, 1.0,
+                  kSectionHalfPi),
+      spline_segment(Point2d{1.0, 0.0}, Point2d{1.2, 0.7}, Point2d{0.6, 1.6},
+                     Point2d{0.0, 1.6}),
+      spline_segment(Point2d{0.0, 1.6}, Point2d{-0.6, 1.6}, Point2d{-1.2, 0.7},
+                     Point2d{-1.0, 0.0})};
+  return profile;
+}
+
+// A 4 x 4 square whose right side carries a two-spline notch, counter-clockwise.
+// Eight segments, so its prism has eight wall faces.
+inline CurvedProfile2d spline_notch_profile() {
+  CurvedProfile2d profile;
+  profile.segments = {
+      line_segment(Point2d{0.0, 0.0}, Point2d{4.0, 0.0}),
+      line_segment(Point2d{4.0, 0.0}, Point2d{4.0, 1.0}),
+      spline_segment(Point2d{4.0, 1.0}, Point2d{3.5, 1.3}, Point2d{3.0, 1.6},
+                     Point2d{3.0, 2.0}),
+      spline_segment(Point2d{3.0, 2.0}, Point2d{3.0, 2.4}, Point2d{3.5, 2.7},
+                     Point2d{4.0, 3.0}),
+      line_segment(Point2d{4.0, 3.0}, Point2d{4.0, 4.0}),
+      line_segment(Point2d{4.0, 4.0}, Point2d{2.0, 4.0}),
+      line_segment(Point2d{2.0, 4.0}, Point2d{0.0, 4.0}),
+      line_segment(Point2d{0.0, 4.0}, Point2d{0.0, 0.0})};
+  return profile;
+}
+
+// A closed loop whose middle two chords cross: a bowtie, so the sampled section
+// polygon is not simple. validate_curved_profile still accepts it (the loop is
+// closed and continuous); the generator's sample certificate must reject it.
+inline CurvedProfile2d self_intersecting_profile() {
+  CurvedProfile2d profile;
+  profile.segments = {
+      line_segment(Point2d{0.0, 0.0}, Point2d{1.0, 1.0}),
+      line_segment(Point2d{1.0, 1.0}, Point2d{1.0, 0.0}),
+      line_segment(Point2d{1.0, 0.0}, Point2d{0.0, 1.0}),
+      line_segment(Point2d{0.0, 1.0}, Point2d{0.0, 0.0})};
+  return profile;
+}
+
+// The same section scaled by `factor` about the profile frame origin: points and
+// radii multiply, sweeps and knot vectors do not change.
+inline CurvedProfile2d scaled_profile(const CurvedProfile2d& profile, double factor) {
+  const auto scale2 = [factor](Point2d p) {
+    return Point2d{p[0] * factor, p[1] * factor};
+  };
+  CurvedProfile2d scaled;
+  scaled.reversed_ok = profile.reversed_ok;
+  scaled.segments.reserve(profile.segments.size());
+  for (const ProfileSegment& segment : profile.segments) {
+    ProfileSegment out = segment;
+    out.start = scale2(segment.start);
+    out.end = scale2(segment.end);
+    out.center = scale2(segment.center);
+    out.radius = segment.radius * factor;
+    if (segment.is_nurbs) {
+      std::vector<Point3d> points = segment.curve.control_points();
+      for (Point3d& point : points) {
+        point[0] *= factor;
+        point[1] *= factor;
+      }
+      out.curve = geom::NurbsCurve(segment.curve.degree(), segment.curve.knots(),
+                                   std::move(points), segment.curve.weights());
+    }
+    scaled.segments.push_back(out);
+  }
+  return scaled;
+}
+
+// Scales every NURBS segment's knot vector by `factor`, which moves the caller's
+// parameter domain from [0,1] to [0,factor] without moving the geometry. The
+// generators must renormalise that domain onto [0,1] to keep the wall patch and
+// the `face_uv_projection` u limit happy.
+inline CurvedProfile2d scaled_knots(const CurvedProfile2d& profile, double factor) {
+  CurvedProfile2d out = profile;
+  for (ProfileSegment& segment : out.segments) {
+    if (!segment.is_nurbs) continue;
+    std::vector<double> knots = segment.curve.knots();
+    for (double& knot : knots) knot *= factor;
+    segment.curve = geom::NurbsCurve(segment.curve.degree(), std::move(knots),
+                                     segment.curve.control_points(), segment.curve.weights());
+  }
+  return out;
 }
 }  // namespace nurbs_fixtures

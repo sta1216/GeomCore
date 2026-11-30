@@ -1061,14 +1061,14 @@ TEST_CASE("trim_face: assembling the cone meridian halves welds the apex copies"
     faces.push_back(CurvedAssembledFace{
         cone.geometry().surfaces[cone.face(lateral).surface], std::move(fragment.loops),
         std::move(fragment.loops_uv), std::move(fragment.arc_spans),
-        cone.face(lateral).reversed});
+        cone.face(lateral).reversed, {}});
   }
   {
     CurvedFragment fragment = base_split.value().front();
     faces.push_back(CurvedAssembledFace{
         cone.geometry().surfaces[cone.face(base).surface], std::move(fragment.loops),
         std::move(fragment.loops_uv), std::move(fragment.arc_spans),
-        cone.face(base).reversed});
+        cone.face(base).reversed, {}});
   }
 
   const Result<Brep> assembled = assemble_curved_solid(faces, kTol);

@@ -47,6 +47,11 @@ struct CurvedAssembledFace {
   // the other side, so the face normal must be flipped relative to the surface.
   // The boolean driver sets this for kept B-side fragments.
   bool reversed = false;
+  // Optional exact curve for a loop segment that is neither straight nor an arc
+  // (a NURBS-curve boundary). Same shape as `arc_spans`, indexed by the loop
+  // point that starts the segment. Declared last and defaulted so every
+  // existing aggregate initialiser keeps compiling.
+  std::vector<std::vector<std::optional<NurbsCurve>>> curve_spans;
 };
 
 namespace detail {
@@ -412,12 +417,101 @@ struct assemble_curved_edge_slot {
   double t1 = 1.0;
   std::uint32_t curve = kNoGeometry;
   EdgeId id{};
+  // Exact curve for an edge that is neither straight nor an arc. Both faces of
+  // a shared edge carry the same curve; `assemble_curved_same_curve` proves it.
+  bool has_nurbs = false;
+  NurbsCurve nurbs;
 };
 
 inline std::uint64_t assemble_curved_edge_key(std::uint32_t v0, std::uint32_t v1) noexcept {
   const std::uint32_t low = std::min(v0, v1);
   const std::uint32_t high = std::max(v0, v1);
   return (static_cast<std::uint64_t>(low) << 32) | static_cast<std::uint64_t>(high);
+}
+
+// Structural equality of two NURBS curves within `tolerance`: degree, knot
+// vector, control points and weights all have to agree. Two faces of one edge
+// keep separate copies of the curve, so this is the predicate that proves they
+// are the same curve.
+inline bool assemble_curved_same_curve(const NurbsCurve& lhs, const NurbsCurve& rhs,
+                                       double tolerance) noexcept {
+  if (!lhs.is_valid() || !rhs.is_valid()) return false;
+  if (lhs.degree() != rhs.degree()) return false;
+  const std::vector<double>& lhs_knots = lhs.knots();
+  const std::vector<double>& rhs_knots = rhs.knots();
+  if (lhs_knots.size() != rhs_knots.size()) return false;
+  for (std::size_t i = 0; i < lhs_knots.size(); ++i) {
+    if (std::fabs(lhs_knots[i] - rhs_knots[i]) > tolerance) return false;
+  }
+  const std::vector<Point3d>& lhs_points = lhs.control_points();
+  const std::vector<Point3d>& rhs_points = rhs.control_points();
+  if (lhs_points.size() != rhs_points.size()) return false;
+  for (std::size_t i = 0; i < lhs_points.size(); ++i) {
+    const Vec3d delta{lhs_points[i][0] - rhs_points[i][0],
+                      lhs_points[i][1] - rhs_points[i][1],
+                      lhs_points[i][2] - rhs_points[i][2]};
+    if (norm2(delta) > tolerance) return false;
+  }
+  const std::vector<double>& lhs_weights = lhs.weights();
+  const std::vector<double>& rhs_weights = rhs.weights();
+  if (lhs_weights.size() != rhs_weights.size()) return false;
+  for (std::size_t i = 0; i < lhs_weights.size(); ++i) {
+    if (std::fabs(lhs_weights[i] - rhs_weights[i]) > tolerance) return false;
+  }
+  return true;
+}
+
+// Samples a NURBS edge so that consecutive chords stay within `tolerance` of
+// the curve. Every knot inside the range is a sample; the deviating intervals
+// are then bisected in rounds so the density stays uniform, capped at 16384
+// samples in total. A round that would not fit the cap is skipped as a whole,
+// which keeps the coarse intervals evenly spread instead of spending the whole
+// budget on the start of the curve.
+inline std::vector<Point3d> assemble_curved_sample_curve(const NurbsCurve& curve, double t0,
+                                                         double t1, double tolerance) {
+  std::vector<Point3d> samples;
+  if (!curve.is_valid()) {
+    samples.push_back(Point3d{});
+    return samples;
+  }
+  if (!(t1 > t0)) {
+    samples.push_back(curve.eval(t0));
+    return samples;
+  }
+  constexpr std::size_t kMaxSamples = 16384u;
+  std::vector<double> parameters{t0};
+  for (double knot : curve.knots()) {
+    if (knot > t0 && knot < t1) parameters.push_back(knot);
+  }
+  parameters.push_back(t1);
+
+  const auto chord_deviates = [&curve, tolerance](double a, double b) {
+    const Point3d first = curve.eval(a);
+    const Point3d last = curve.eval(b);
+    const Point3d middle = curve.eval(0.5 * (a + b));
+    const Point3d chord_middle{0.5 * (first[0] + last[0]), 0.5 * (first[1] + last[1]),
+                               0.5 * (first[2] + last[2])};
+    const Vec3d deviation{middle[0] - chord_middle[0], middle[1] - chord_middle[1],
+                          middle[2] - chord_middle[2]};
+    return norm2(deviation) > tolerance && (b - a) > 1e-12;
+  };
+  for (;;) {
+    std::vector<std::size_t> failing;
+    for (std::size_t i = 0; i + 1u < parameters.size(); ++i) {
+      if (chord_deviates(parameters[i], parameters[i + 1u])) failing.push_back(i);
+    }
+    if (failing.empty() || parameters.size() + failing.size() > kMaxSamples) break;
+    for (auto it = failing.rbegin(); it != failing.rend(); ++it) {
+      const double a = parameters[*it];
+      const double b = parameters[*it + 1u];
+      parameters.insert(parameters.begin() + static_cast<std::ptrdiff_t>(*it) + 1,
+                        0.5 * (a + b));
+    }
+  }
+
+  samples.reserve(parameters.size());
+  for (double parameter : parameters) samples.push_back(curve.eval(parameter));
+  return samples;
 }
 
 // Projects a polyline of 3D samples into the face's parameter space, keeping
@@ -705,6 +799,27 @@ inline Result<Brep> assemble_curved_impl(std::span<const CurvedAssembledFace> fa
           slot.arc = piece.arc;
           slot.sweep = piece.sweep;
           slot.circle = piece.circle;
+          const std::vector<std::vector<std::optional<NurbsCurve>>>& face_curves =
+              faces[use.face].curve_spans;
+          if (use.loop < face_curves.size() && piece.start < face_curves[use.loop].size()) {
+            const std::optional<NurbsCurve>& nurbs = face_curves[use.loop][piece.start];
+            if (nurbs.has_value()) {
+              slot.has_nurbs = true;
+              slot.nurbs = *nurbs;
+              // Edge geometry always runs from v0 to v1: a pcurve lists its
+              // points along t0 -> t1, starting at the edge's start vertex. The
+              // face that first defines the edge may walk it either way round,
+              // so orient the stored copy against the welded start point.
+              if (nurbs->is_valid()) {
+                const std::pair<double, double> domain = nurbs->domain();
+                const double to_start = assemble_curved_distance(
+                    nurbs->eval(domain.first), welder.points()[slot.v0]);
+                const double to_end = assemble_curved_distance(
+                    nurbs->eval(domain.second), welder.points()[slot.v0]);
+                if (to_end < to_start) slot.nurbs = nurbs->reversed();
+              }
+            }
+          }
           edges.push_back(slot);
           edges_of_key[key].push_back(edge);
         }
@@ -728,6 +843,27 @@ inline Result<Brep> assemble_curved_impl(std::span<const CurvedAssembledFace> fa
       if (use.arc != slot.arc) {
         return Error{Errc::invalid_topology,
                      "assemble_curved_solid: shared edge curve mismatch", 0u, 0u};
+      }
+      if (!slot.arc) {
+        // Both faces of a shared edge must describe the same curve: either both
+        // carry a NURBS curve and it compares equal, or neither does. A face
+        // that traverses the edge the other way round may hand its curve over
+        // reversed, so the comparison accepts either orientation.
+        const std::vector<std::vector<std::optional<NurbsCurve>>>& face_curves =
+            faces[use.face].curve_spans;
+        std::optional<NurbsCurve> other_curve;
+        if (use.loop < face_curves.size() && piece.start < face_curves[use.loop].size()) {
+          other_curve = face_curves[use.loop][piece.start];
+        }
+        bool matches = other_curve.has_value() == slot.has_nurbs;
+        if (matches && slot.has_nurbs) {
+          matches = assemble_curved_same_curve(*other_curve, slot.nurbs, tolerance) ||
+                    assemble_curved_same_curve(other_curve->reversed(), slot.nurbs, tolerance);
+        }
+        if (!matches) {
+          return Error{Errc::invalid_topology,
+                       "assemble_curved_solid: shared edge curve mismatch", 0u, 0u};
+        }
       }
       if (slot.arc) {
         if (!assemble_curved_same_circle(piece.circle, slot.circle, tolerance)) {
@@ -818,6 +954,13 @@ inline Result<Brep> assemble_curved_impl(std::span<const CurvedAssembledFace> fa
       slot.t0 = 0.0;
       slot.t1 = t1;
       slot.curve = editor.add_curve(CurveGeometry{slot.circle});
+    } else if (slot.has_nurbs) {
+      // The caller's own curve becomes the edge geometry; its parameter domain
+      // is the edge's range, so the pcurve sampler walks the real spline.
+      const std::pair<double, double> domain = slot.nurbs.domain();
+      slot.curve = editor.add_curve(CurveGeometry{slot.nurbs});
+      slot.t0 = domain.first;
+      slot.t1 = domain.second;
     } else {
       const std::array<Point3d, 2> span_points{welder.points()[slot.v0],
                                                welder.points()[slot.v1]};
@@ -870,6 +1013,8 @@ inline Result<Brep> assemble_curved_impl(std::span<const CurvedAssembledFace> fa
                 static_cast<double>(k) / static_cast<double>(segments);
             samples.push_back(slot.circle.eval(slot.t0 + span * fraction));
           }
+        } else if (slot.has_nurbs) {
+          samples = assemble_curved_sample_curve(slot.nurbs, slot.t0, slot.t1, tolerance);
         } else {
           samples.push_back(welder.points()[slot.v0]);
           samples.push_back(welder.points()[slot.v1]);
