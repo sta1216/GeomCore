@@ -462,8 +462,11 @@ inline bool assemble_curved_same_curve(const NurbsCurve& lhs, const NurbsCurve& 
 }
 
 // Samples a NURBS edge so that consecutive chords stay within `tolerance` of
-// the curve. Every knot inside the range is a sample; each interval is then
-// bisected while its chord deviates, capped at 4096 samples in total.
+// the curve. Every knot inside the range is a sample; the deviating intervals
+// are then bisected in rounds so the density stays uniform, capped at 16384
+// samples in total. A round that would not fit the cap is skipped as a whole,
+// which keeps the coarse intervals evenly spread instead of spending the whole
+// budget on the start of the curve.
 inline std::vector<Point3d> assemble_curved_sample_curve(const NurbsCurve& curve, double t0,
                                                          double t1, double tolerance) {
   std::vector<Point3d> samples;
@@ -475,17 +478,14 @@ inline std::vector<Point3d> assemble_curved_sample_curve(const NurbsCurve& curve
     samples.push_back(curve.eval(t0));
     return samples;
   }
-  constexpr std::size_t kMaxSamples = 4096u;
+  constexpr std::size_t kMaxSamples = 16384u;
   std::vector<double> parameters{t0};
   for (double knot : curve.knots()) {
     if (knot > t0 && knot < t1) parameters.push_back(knot);
   }
   parameters.push_back(t1);
 
-  std::size_t index = 0;
-  while (index + 1u < parameters.size() && parameters.size() < kMaxSamples) {
-    const double a = parameters[index];
-    const double b = parameters[index + 1u];
+  const auto chord_deviates = [&curve, tolerance](double a, double b) {
     const Point3d first = curve.eval(a);
     const Point3d last = curve.eval(b);
     const Point3d middle = curve.eval(0.5 * (a + b));
@@ -493,12 +493,20 @@ inline std::vector<Point3d> assemble_curved_sample_curve(const NurbsCurve& curve
                                0.5 * (first[2] + last[2])};
     const Vec3d deviation{middle[0] - chord_middle[0], middle[1] - chord_middle[1],
                           middle[2] - chord_middle[2]};
-    if (norm2(deviation) > tolerance && (b - a) > 1e-12) {
-      parameters.insert(parameters.begin() + static_cast<std::ptrdiff_t>(index) + 1,
-                        0.5 * (a + b));
-      continue;
+    return norm2(deviation) > tolerance && (b - a) > 1e-12;
+  };
+  for (;;) {
+    std::vector<std::size_t> failing;
+    for (std::size_t i = 0; i + 1u < parameters.size(); ++i) {
+      if (chord_deviates(parameters[i], parameters[i + 1u])) failing.push_back(i);
     }
-    ++index;
+    if (failing.empty() || parameters.size() + failing.size() > kMaxSamples) break;
+    for (auto it = failing.rbegin(); it != failing.rend(); ++it) {
+      const double a = parameters[*it];
+      const double b = parameters[*it + 1u];
+      parameters.insert(parameters.begin() + static_cast<std::ptrdiff_t>(*it) + 1,
+                        0.5 * (a + b));
+    }
   }
 
   samples.reserve(parameters.size());
