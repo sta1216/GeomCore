@@ -44,12 +44,13 @@ inline Polygon2d square_profile2d(double side) {
 }
 
 inline ProfileSegment line_segment(Point2d start, Point2d end) {
-  return ProfileSegment{start, end, false, Point2d{0.0, 0.0}, 0.0, 0.0};
+  return ProfileSegment{start, end, false, Point2d{0.0, 0.0}, 0.0, 0.0, false,
+                        geom::NurbsCurve{}};
 }
 
 inline ProfileSegment arc_segment(Point2d start, Point2d end, Point2d center, double radius,
                                   double sweep) {
-  return ProfileSegment{start, end, true, center, radius, sweep};
+  return ProfileSegment{start, end, true, center, radius, sweep, false, geom::NurbsCurve{}};
 }
 
 // Rectangle of w x h with two half-circle caps of radius h/2, counter-clockwise.
