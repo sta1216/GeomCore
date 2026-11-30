@@ -95,6 +95,20 @@ class NurbsSurface {
     return project(eval_h(uu, vv), deriv_h(uu, vv, false));
   }
 
+  // Read-only access to the defining net. The assembler needs these to decide
+  // whether two faces share one surface, and a caller that wants to refine or
+  // split a patch needs the degrees and knots.
+  int degree_u() const noexcept { return pu_; }
+  int degree_v() const noexcept { return pv_; }
+  const std::vector<double>& knots_u() const noexcept { return ku_; }
+  const std::vector<double>& knots_v() const noexcept { return kv_; }
+  Point3d control(std::size_t i, std::size_t j) const noexcept {
+    return P_[i * nv() + j];
+  }
+  double weight(std::size_t i, std::size_t j) const noexcept {
+    return W_[i * nv() + j];
+  }
+
  private:
   // Finite knots, nondecreasing order, and no knot repeated more than p + 1
   // times. Finiteness is checked before ordering so infinities cannot slip in.

@@ -314,7 +314,9 @@ TEST_CASE("a face without a loop is rejected") {
   CHECK(std::string_view(loops.error().message).starts_with("face_loops_uv:"));
 }
 
-TEST_CASE("a NURBS surface face is unsupported") {
+TEST_CASE("a NURBS face is read and a malformed loop is rejected") {
+  // The surface gate is gone (M4d-3): the NURBS branch now runs, so this
+  // one-coedge loop fails on its own merits — its single edge cannot close.
   geom::SolidEditor editor;
   const std::uint32_t surface = editor.add_surface(
       geom::NurbsSurface(1, 1, {0.0, 0.0, 1.0, 1.0}, {0.0, 0.0, 1.0, 1.0},
@@ -332,7 +334,8 @@ TEST_CASE("a NURBS surface face is unsupported") {
 
   const auto loops = geom::face_loops_uv(editor.brep(), face, kTolerance);
   REQUIRE_FALSE(loops.has_value());
-  CHECK(loops.error().code == geom::Errc::unsupported);
+  CHECK(loops.error().code == geom::Errc::numeric_failure);
+  CHECK(std::string_view(loops.error().message) == "face_loops_uv: loop is not closed");
 }
 
 TEST_CASE("a non-finite pcurve point is rejected") {

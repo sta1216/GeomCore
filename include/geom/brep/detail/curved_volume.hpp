@@ -64,6 +64,27 @@ inline int curved_volume_subdivision_level(double max_edge) noexcept {
   return std::min(8, static_cast<int>(std::ceil(std::log2(panels))));
 }
 
+// A NURBS face has a parameter domain that says nothing about its geometric
+// size, so the uv edge gives no useful panel count. Its panel count comes from
+// the sagitta instead: a panel of a surface that deviates by `sag` from its
+// chord there halves the deviation for every doubling of the panel count, so
+// `0.5 * log2(sag / tolerance)` panels bring the chord error under the model
+// tolerance. Capped at six (4^6 panels per uv triangle): the volume error of
+// the divergence sum converges quadratically in the sagitta, so six levels take
+// a capsule wall from ~1e-2 to ~1e-8 relative while keeping a face integration
+// in the millisecond range. Unbounded, a 1e-9 model tolerance asked for level
+// twelve on a 1e-2-sized triangle, i.e. sixteen million panels per triangle,
+// which never returned.
+inline int curved_volume_sag_level(double sag, double tolerance) noexcept {
+  if (!(sag > 0.0) || !(tolerance > 0.0)) return 0;
+  const double ratio = sag / tolerance;
+  if (!(ratio > 1.0)) return 0;
+  const double panels = 0.5 * std::log2(ratio);
+  const double parts = std::ceil(panels);
+  if (!(parts < 6.0)) return 6;
+  return std::max(0, static_cast<int>(parts));
+}
+
 // Drops samples that sit within `tolerance` of the segment through their
 // surviving neighbours. face_loops_uv samples every edge at a fixed number of
 // segments, so a straight edge arrives as a dense run of collinear points; the
@@ -293,11 +314,6 @@ inline Result<double> curved_solid_volume(const Brep& brep, SolidId solid, doubl
                      "curved_solid_volume: face surface is not valid", face_id.index(),
                      solid.index()};
       }
-      if (std::holds_alternative<NurbsSurface>(brep.geometry().surfaces[face.surface])) {
-        return Error{Errc::unsupported,
-                     "curved_solid_volume: NURBS surfaces are not supported",
-                     face_id.index(), solid.index()};
-      }
     }
   }
 
@@ -331,6 +347,7 @@ inline Result<double> curved_solid_volume(const Brep& brep, SolidId solid, doubl
 
       const SurfaceGeometry& surface = brep.geometry().surfaces[face.surface];
       const bool planar = std::holds_alternative<Plane3>(surface);
+      const NurbsSurface* nurbs_surface = std::get_if<NurbsSurface>(&surface);
       const Cone3* cone = std::get_if<Cone3>(&surface);
       // The cone chart's collapsed side is the apex row v = radius/tan(half_angle).
       // Face loops carry that row as a single uv copy, or as two copies when the
@@ -536,11 +553,40 @@ inline Result<double> curved_solid_volume(const Brep& brep, SolidId solid, doubl
         const auto edge_length = [](const Point2d& p, const Point2d& q) {
           return std::hypot(q[0] - p[0], q[1] - p[1]);
         };
-        const int level =
-            planar ? 0
-                   : curved_volume_subdivision_level(std::max({edge_length(a, b),
-                                                               edge_length(b, c),
-                                                               edge_length(c, a)}));
+        int level = 0;
+        if (!planar) {
+          level = curved_volume_subdivision_level(std::max({edge_length(a, b),
+                                                            edge_length(b, c),
+                                                            edge_length(c, a)}));
+        }
+        if (nurbs_surface != nullptr) {
+          // The uv edge says nothing about the geometric size of a NURBS patch,
+          // so its panel count comes from the sagitta of the triangle: the
+          // surface point at the triangle centroid against the centroid of the
+          // three corner samples.
+          const auto surface_point = [&](const Point2d& uv) {
+            return surface_eval(surface, uv[0] + shift[0], uv[1] + shift[1]);
+          };
+          const Result<SurfacePoint> sa = surface_point(a);
+          if (!sa.has_value()) return sa.error();
+          const Result<SurfacePoint> sb = surface_point(b);
+          if (!sb.has_value()) return sb.error();
+          const Result<SurfacePoint> sc = surface_point(c);
+          if (!sc.has_value()) return sc.error();
+          const Point2d centre{(a[0] + b[0] + c[0]) / 3.0, (a[1] + b[1] + c[1]) / 3.0};
+          const Result<SurfacePoint> middle = surface_point(centre);
+          if (!middle.has_value()) return middle.error();
+          const Vec3d chord{(sa.value().p[0] + sb.value().p[0] + sc.value().p[0]) / 3.0,
+                            (sa.value().p[1] + sb.value().p[1] + sc.value().p[1]) / 3.0,
+                            (sa.value().p[2] + sb.value().p[2] + sc.value().p[2]) / 3.0};
+          const Vec3d offset{middle.value().p[0] - chord[0], middle.value().p[1] - chord[1],
+                             middle.value().p[2] - chord[2]};
+          // A NURBS patch is refined by its own sagitta, never by the uv edge
+          // heuristic (which assumes an arc-length parameterisation): a flat
+          // patch integrates exactly with one panel, and the sag level already
+          // bounds the chord error of a curved one.
+          level = curved_volume_sag_level(norm2(offset), tolerance);
+        }
         if (level == 0) {
           const Result<double> contribution = integrate(a, b, c, area_uv);
           if (!contribution.has_value()) return contribution.error();

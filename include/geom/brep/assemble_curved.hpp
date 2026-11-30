@@ -147,6 +147,20 @@ inline bool assemble_curved_same_surface(const SurfaceGeometry& lhs, const Surfa
            assemble_curved_length(a->axis - b.axis) <= tolerance &&
            assemble_curved_length(a->x_axis - b.x_axis) <= tolerance;
   }
+  if (const NurbsSurface* a = std::get_if<NurbsSurface>(&lhs)) {
+    const NurbsSurface& b = std::get<NurbsSurface>(rhs);
+    if (!a->is_valid() || !b.is_valid()) return false;
+    if (a->degree_u() != b.degree_u() || a->degree_v() != b.degree_v()) return false;
+    if (a->nu() != b.nu() || a->nv() != b.nv()) return false;
+    if (a->knots_u() != b.knots_u() || a->knots_v() != b.knots_v()) return false;
+    for (std::size_t i = 0; i < a->nu(); ++i) {
+      for (std::size_t j = 0; j < a->nv(); ++j) {
+        if (assemble_curved_distance(a->control(i, j), b.control(i, j)) > tolerance) return false;
+        if (std::abs(a->weight(i, j) - b.weight(i, j)) > tolerance) return false;
+      }
+    }
+    return true;
+  }
   return false;
 }
 
@@ -429,13 +443,15 @@ inline Result<std::uint32_t> assemble_curved_add_pcurve(
 
 inline Result<FaceUvProjection> assemble_curved_projection(const SurfaceGeometry& surface,
                                                            double tolerance) {
-  if (std::holds_alternative<NurbsSurface>(surface)) {
-    return Error{Errc::unsupported, "assemble_curved_solid: NURBS surfaces are not supported", 0u,
-                 0u};
-  }
   FaceUvProjection projection;
   projection.surface = &surface;
   projection.tolerance = tolerance;
+  if (std::holds_alternative<NurbsSurface>(surface)) {
+    // A NURBS patch has an open parameter chart: no periodic axis, no frame,
+    // and every point is projected with nurbs_project_point.
+    projection.is_nurbs = true;
+    return projection;
+  }
   if (const Plane3* plane = std::get_if<Plane3>(&surface)) {
     const Result<PlaneFrame> frame = make_plane_frame(*plane);
     if (!frame) {

@@ -864,6 +864,13 @@ inline Result<void> mass_add_face(const Brep& brep, FaceId id, const MassPropert
                               weights, acc);
     return {};
   }
+  if (const NurbsSurface* nurbs = std::get_if<NurbsSurface>(&surface)) {
+    // A NURBS patch has no analytic uv grid to integrate over, so it takes the
+    // trimmed parametric path: the loop's parameter ring is already rectilinear
+    // for the patches the assembler accepts, and the quadrature walk below
+    // refines by the deflection.
+    return mass_add_trimmed_face(brep, id, *nurbs, options, reference, acc);
+  }
   return Error{Errc::unsupported, "mass_properties: unsupported surface type", id.index(), 0u};
 }
 

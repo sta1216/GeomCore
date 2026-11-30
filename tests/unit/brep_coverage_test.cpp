@@ -1268,7 +1268,9 @@ TEST_CASE("mass_properties rejects open shells and malformed planar faces") {
                  "mass_properties: face surface index out of range");
   }
   {
-    // Face with an unsupported (NURBS) surface.
+    // A NURBS face whose boundary edges carry no curve geometry. Since M4d-3 the
+    // surface itself is supported, so the face falls through to the trimmed path
+    // and is rejected there for the missing boundary curves.
     geom::SolidEditor editor;
     const std::uint32_t surface = editor.add_surface(
         geom::NurbsSurface(1, 1, {0.0, 0.0, 1.0, 1.0}, {0.0, 0.0, 1.0, 1.0},
@@ -1287,7 +1289,7 @@ TEST_CASE("mass_properties rejects open shells and malformed planar faces") {
     const geom::ShellId shell = editor.add_shell(std::array<geom::FaceId, 1>{face}, true).value();
     editor.add_solid(std::array<geom::ShellId, 1>{shell}, 0.0).value();
     expect_error(geom::mass_properties(editor.brep()), geom::Errc::unsupported,
-                 "mass_properties: unsupported surface type");
+                 "mass_properties: curved face is not an untrimmed full rectangle");
   }
 }
 
@@ -1346,6 +1348,8 @@ TEST_CASE("tessellate rejects unsupported and empty input") {
     CHECK(face.index() == 0u);
   }
   {
+    // A NURBS surface is supported since M4d-3, so this loop-less face now fails
+    // on its own merits instead of being rejected by the surface gate.
     geom::SolidEditor editor;
     editor.add_surface(geom::NurbsSurface(1, 1, {0.0, 0.0, 1.0, 1.0}, {0.0, 0.0, 1.0, 1.0},
                                           {{0.0, 0.0, 0.0},
@@ -1354,8 +1358,8 @@ TEST_CASE("tessellate rejects unsupported and empty input") {
                                            {1.0, 1.0, 0.0}},
                                           {1.0, 1.0, 1.0, 1.0}));
     editor.add_face(0u, false, 0.0).value();
-    expect_error(geom::tessellate(editor.brep(), {}), geom::Errc::unsupported,
-                 "tessellate: unsupported surface type");
+    expect_error(geom::tessellate(editor.brep(), {}), geom::Errc::degenerate,
+                 "tessellate: face has no loop");
   }
 }
 

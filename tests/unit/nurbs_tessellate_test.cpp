@@ -1,0 +1,67 @@
+#include <doctest/doctest.h>
+
+#include <geom/brep/tessellate.hpp>
+#include <geom/brep/topology.hpp>
+#include <geom/core/result.hpp>
+
+#include <algorithm>
+#include <cstdint>
+#include <map>
+#include <utility>
+
+#include "../support/nurbs_patch_fixtures.hpp"
+
+namespace {
+
+using geom::Brep;
+using geom::TriMesh;
+
+void check_watertight(const TriMesh& mesh) {
+  std::map<std::pair<std::uint32_t, std::uint32_t>, int> uses;
+  for (const auto& triangle : mesh.triangles) {
+    for (int k = 0; k < 3; ++k) {
+      const std::uint32_t a = triangle[static_cast<std::size_t>(k)];
+      const std::uint32_t b = triangle[static_cast<std::size_t>((k + 1) % 3)];
+      uses[{std::min(a, b), std::max(a, b)}] += 1;
+    }
+  }
+  for (const auto& [edge, count] : uses) CHECK(count == 2);
+}
+
+}  // namespace
+
+TEST_CASE("nurbs tessellate: a bilinear cube is watertight") {
+  const geom::Result<Brep> box = nurbs_fixtures::fixture_bilinear_box();
+  REQUIRE(box.has_value());
+  geom::TessellationOptions options;
+  options.deflection = 0.1;
+  const geom::Result<TriMesh> mesh = geom::tessellate(box.value(), options);
+  REQUIRE(mesh.has_value());
+  CHECK(mesh.value().triangles.size() >= 12u);
+  check_watertight(mesh.value());
+  for (const auto& triangle : mesh.value().triangles) {
+    for (const std::uint32_t index : triangle) CHECK(index < mesh.value().positions.size());
+  }
+}
+
+TEST_CASE("nurbs tessellate: a coarser deflection produces no more triangles") {
+  const geom::Result<Brep> box = nurbs_fixtures::fixture_bilinear_box();
+  REQUIRE(box.has_value());
+  geom::TessellationOptions fine_options;
+  fine_options.deflection = 0.01;
+  geom::TessellationOptions coarse_options;
+  coarse_options.deflection = 0.5;
+  const geom::Result<TriMesh> fine = geom::tessellate(box.value(), fine_options);
+  const geom::Result<TriMesh> coarse = geom::tessellate(box.value(), coarse_options);
+  REQUIRE(fine.has_value());
+  REQUIRE(coarse.has_value());
+  CHECK(coarse.value().triangles.size() <= fine.value().triangles.size());
+}
+
+TEST_CASE("nurbs tessellate: no face is rejected as an unsupported surface") {
+  const geom::Result<Brep> box = nurbs_fixtures::fixture_bilinear_box();
+  REQUIRE(box.has_value());
+  const geom::Result<TriMesh> mesh = geom::tessellate(box.value(), geom::TessellationOptions{});
+  REQUIRE(mesh.has_value());
+  CHECK_FALSE(mesh.value().triangles.empty());
+}

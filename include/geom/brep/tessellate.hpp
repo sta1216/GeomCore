@@ -2411,8 +2411,8 @@ inline bool tessellate_face_has_polyline_edge(const Brep& brep, FaceId id) {
 
 // Dispatches one face to its analytic grid. A face that the analytic builder
 // cannot represent as a full primitive (a trimmed band, a cap with a window) is
-// triangulated from its boundary samples in the face uv domain instead. Nurbs
-// faces remain unsupported.
+// triangulated from its boundary samples in the face uv domain instead. A Nurbs
+// face always takes the trimmed path.
 inline Result<void> sample_curved_face(TessellateState& state, const Brep& brep, FaceId id,
                                        const TessellationOptions& options) {
   const Face& face = brep.face(id);
@@ -2420,6 +2420,20 @@ inline Result<void> sample_curved_face(TessellateState& state, const Brep& brep,
     return Error{Errc::unsupported, "tessellate: face has no surface geometry", id.index(), 0u};
   }
   const SurfaceGeometry& surface = brep.geometry().surfaces[face.surface];
+  // A NURBS patch has no analytic grid: it goes straight to the trimmed path,
+  // which samples the coedge edges into the shared pool (so the mesh stays
+  // watertight) and refines the uv triangles by sag through face_uv_eval.
+  if (std::holds_alternative<NurbsSurface>(surface)) {
+    // The boundary ring must be rectilinear in uv to 1e-9 for the strip path,
+    // so the projection is solved much tighter than the deflection: a coarse
+    // deflection would otherwise leave samples far enough off the chart to be
+    // rejected as a slanted trim.
+    const double projection_tolerance = std::min(options.deflection, 1e-10);
+    const Result<FaceUvProjection> projection =
+        face_uv_projection(brep, face, projection_tolerance);
+    if (!projection.has_value()) return projection.error();
+    return tessellate_trimmed_face(state, brep, id, projection.value(), options.deflection);
+  }
   // The analytic grid runs on a scratch copy so a rejected attempt leaves no
   // partial samples in the shared pool.
   TessellateState attempt = state;
@@ -2460,7 +2474,8 @@ inline Result<void> sample_curved_face(TessellateState& state, const Brep& brep,
 inline bool tessellate_supported_surface(const SurfaceGeometry& surface) {
   return std::holds_alternative<Plane3>(surface) ||
          std::holds_alternative<Cylinder3>(surface) || std::holds_alternative<Cone3>(surface) ||
-         std::holds_alternative<Sphere3>(surface) || std::holds_alternative<Torus3>(surface);
+         std::holds_alternative<Sphere3>(surface) || std::holds_alternative<Torus3>(surface) ||
+         std::holds_alternative<NurbsSurface>(surface);
 }
 
 // Fast path for the canonical box: six planar faces, each a single outer loop of
