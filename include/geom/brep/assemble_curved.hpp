@@ -420,6 +420,83 @@ inline std::uint64_t assemble_curved_edge_key(std::uint32_t v0, std::uint32_t v1
   return (static_cast<std::uint64_t>(low) << 32) | static_cast<std::uint64_t>(high);
 }
 
+// Structural equality of two NURBS curves within `tolerance`: degree, knot
+// vector, control points and weights all have to agree. Two faces of one edge
+// keep separate copies of the curve, so this is the predicate that proves they
+// are the same curve.
+inline bool assemble_curved_same_curve(const NurbsCurve& lhs, const NurbsCurve& rhs,
+                                       double tolerance) noexcept {
+  if (!lhs.is_valid() || !rhs.is_valid()) return false;
+  if (lhs.degree() != rhs.degree()) return false;
+  const std::vector<double>& lhs_knots = lhs.knots();
+  const std::vector<double>& rhs_knots = rhs.knots();
+  if (lhs_knots.size() != rhs_knots.size()) return false;
+  for (std::size_t i = 0; i < lhs_knots.size(); ++i) {
+    if (std::fabs(lhs_knots[i] - rhs_knots[i]) > tolerance) return false;
+  }
+  const std::vector<Point3d>& lhs_points = lhs.control_points();
+  const std::vector<Point3d>& rhs_points = rhs.control_points();
+  if (lhs_points.size() != rhs_points.size()) return false;
+  for (std::size_t i = 0; i < lhs_points.size(); ++i) {
+    const Vec3d delta{lhs_points[i][0] - rhs_points[i][0],
+                      lhs_points[i][1] - rhs_points[i][1],
+                      lhs_points[i][2] - rhs_points[i][2]};
+    if (norm2(delta) > tolerance) return false;
+  }
+  const std::vector<double>& lhs_weights = lhs.weights();
+  const std::vector<double>& rhs_weights = rhs.weights();
+  if (lhs_weights.size() != rhs_weights.size()) return false;
+  for (std::size_t i = 0; i < lhs_weights.size(); ++i) {
+    if (std::fabs(lhs_weights[i] - rhs_weights[i]) > tolerance) return false;
+  }
+  return true;
+}
+
+// Samples a NURBS edge so that consecutive chords stay within `tolerance` of
+// the curve. Every knot inside the range is a sample; each interval is then
+// bisected while its chord deviates, capped at 4096 samples in total.
+inline std::vector<Point3d> assemble_curved_sample_curve(const NurbsCurve& curve, double t0,
+                                                         double t1, double tolerance) {
+  std::vector<Point3d> samples;
+  if (!curve.is_valid()) {
+    samples.push_back(Point3d{});
+    return samples;
+  }
+  if (!(t1 > t0)) {
+    samples.push_back(curve.eval(t0));
+    return samples;
+  }
+  constexpr std::size_t kMaxSamples = 4096u;
+  std::vector<double> parameters{t0};
+  for (double knot : curve.knots()) {
+    if (knot > t0 && knot < t1) parameters.push_back(knot);
+  }
+  parameters.push_back(t1);
+
+  std::size_t index = 0;
+  while (index + 1u < parameters.size() && parameters.size() < kMaxSamples) {
+    const double a = parameters[index];
+    const double b = parameters[index + 1u];
+    const Point3d first = curve.eval(a);
+    const Point3d last = curve.eval(b);
+    const Point3d middle = curve.eval(0.5 * (a + b));
+    const Point3d chord_middle{0.5 * (first[0] + last[0]), 0.5 * (first[1] + last[1]),
+                               0.5 * (first[2] + last[2])};
+    const Vec3d deviation{middle[0] - chord_middle[0], middle[1] - chord_middle[1],
+                          middle[2] - chord_middle[2]};
+    if (norm2(deviation) > tolerance && (b - a) > 1e-12) {
+      parameters.insert(parameters.begin() + static_cast<std::ptrdiff_t>(index) + 1,
+                        0.5 * (a + b));
+      continue;
+    }
+    ++index;
+  }
+
+  samples.reserve(parameters.size());
+  for (double parameter : parameters) samples.push_back(curve.eval(parameter));
+  return samples;
+}
+
 // Projects a polyline of 3D samples into the face's parameter space, keeping
 // the periodic branch continuous with the fragment's uv ring.
 inline Result<std::uint32_t> assemble_curved_add_pcurve(

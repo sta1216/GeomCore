@@ -106,6 +106,7 @@ set(GEOM_TEST_SOURCES
   unit/sweep_test.cpp
   unit/loft_test.cpp
   unit/faceted_certificate_test.cpp
+  unit/nurbs_edge_sampling_test.cpp
   unit/curved_profile_test.cpp
   unit/nurbs_projection_test.cpp
   unit/nurbs_assemble_test.cpp
