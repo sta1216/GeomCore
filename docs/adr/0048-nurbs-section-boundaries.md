@@ -172,11 +172,16 @@ NURBS curve splitter).
   a loop that only self-intersects between samples passes.
 - The generated solids are tessellated and measured through the M4d-4.5 sampler:
   `tessellate` shares the chord bisection for degree-2-and-higher NURBS edges and
-  snaps each projected trimmed-ring point onto the ring's own rectilinear `uv`
-  box lines within `curved_sampling_deflection`, so `mass_properties` accepts the
-  same solid that `detail::curved_solid_volume` measures. Arbitrarily trimmed
-  NURBS faces (a trim curve that is neither a parameter line nor a rectilinear
-  ring) still return `unsupported`.
+  snaps each projected trimmed-ring coordinate onto the ring's own rectilinear
+  `uv` box lines when it is within `1e-9 * (1 + max(|u|, |v|))` of that line, while
+  `mass_properties` snaps with `curved_sampling_deflection` (default `1e-5`) and
+  applies the same per-axis width guard, so `mass_properties` accepts the same
+  solid that `detail::curved_solid_volume` measures. The mass tolerance is a
+  parameter-space bound: a trim that is only approximately rectilinear within it
+  is squared off rather than refused, so its volume can carry the surface sag over
+  that parameter offset — below the deflection-level error of the trimmed
+  quadrature. Arbitrarily trimmed NURBS faces (a trim curve that is neither a
+  parameter line nor a rectilinear ring) still return `unsupported`.
 - No boolean, healing or offset operator accepts these solids as operands yet.
   That is M4d-5 work.
 
@@ -188,7 +193,7 @@ five samples, min/median/max:
 
 | Workload | Assemble (ms) | Volume (ms) | Tessellate (ms) |
 | --- | --- | --- | --- |
-| Spline teardrop prism (6 faces, 12 edges) | 365.110 / 398.070 / 454.827 | 1,228.953 / 1,402.972 / 1,557.172 | 35.490 / 47.554 / 52.034 |
+| Spline teardrop prism (6 faces, 12 edges) | 497.018 / 553.102 / 663.125 | 1,551.503 / 1,687.296 / 2,474.992 | 47.436 / 63.193 / 70.134 |
 
 Volume against the closed form `(pi/2 + 2.662) * 3 = 12.698388980385` measured
 `12.698388638812`, relative error `2.7e-8`. That residual is the pcurve chord

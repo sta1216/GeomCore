@@ -198,16 +198,17 @@ inline bool tessellate_polyline_edge_supported(const Brep& brep, const Edge& edg
          tessellate_point_close(nurbs->eval(edge.t1), brep.vertex(edge.v1).point);
 }
 
-// A NURBS edge the chord sampler can sample: a valid curve with a non-degenerate
-// parameter range whose endpoints weld to the edge vertices. Degree 1 keeps its
-// control-polygon branch (bit-for-bit, because the curved boolean relies on it);
-// degree 2 and above take the shared chord sampler at the requested deflection.
+// A NURBS edge the chord sampler can sample: a valid curve of degree two or more
+// with a non-degenerate parameter range whose endpoints weld to the edge
+// vertices. Degree 1 keeps its control-polygon branch (bit-for-bit, because the
+// curved boolean relies on it); degree 2 and above take the shared chord sampler
+// at the requested deflection.
 inline bool tessellate_nurbs_edge_supported(const Brep& brep, const Edge& edge) {
   if (edge.curve == kNoGeometry || edge.curve >= brep.geometry().curves.size()) return false;
   const CurveGeometry& curve = brep.geometry().curves[edge.curve];
   const NurbsCurve* nurbs = std::get_if<NurbsCurve>(&curve);
-  if (nurbs == nullptr || !nurbs->is_valid() || !std::isfinite(edge.t0) ||
-      !std::isfinite(edge.t1) || !(edge.t1 > edge.t0)) {
+  if (nurbs == nullptr || nurbs->degree() < 2 || !nurbs->is_valid() ||
+      !std::isfinite(edge.t0) || !std::isfinite(edge.t1) || !(edge.t1 > edge.t0)) {
     return false;
   }
   return tessellate_point_close(nurbs->eval(edge.t0), brep.vertex(edge.v0).point) &&
@@ -272,8 +273,24 @@ inline Result<std::vector<Point3d>> tessellate_sample_edge(const Brep& brep, Edg
     }
     const NurbsCurve* nurbs = std::get_if<NurbsCurve>(&curve);
     constexpr std::size_t kMaxSamples = 4096u;
-    const std::vector<double> parameters =
+    std::vector<double> parameters =
         detail::nurbs_chord_parameters(*nurbs, edge.t0, edge.t1, deflection, kMaxSamples);
+    if (closed) {
+      // The seam sample is dropped below, so a closed ring needs at least four
+      // parameters to keep three ring vertices: a two- or three-parameter loop
+      // would collapse into a line, which the mass path would integrate as zero
+      // area. Fall back to an even seed set when the tolerance was coarse enough
+      // that the sampler returned fewer.
+      constexpr std::size_t kClosedMinimum = 4u;
+      if (parameters.size() < kClosedMinimum) {
+        parameters.clear();
+        for (std::size_t k = 0; k < kClosedMinimum; ++k) {
+          const double fraction =
+              static_cast<double>(k) / static_cast<double>(kClosedMinimum - 1u);
+          parameters.push_back(edge.t0 + (edge.t1 - edge.t0) * fraction);
+        }
+      }
+    }
     const std::size_t count = parameters.size();
     samples.reserve(closed ? count - 1u : count);
     samples.push_back(start);
@@ -1441,8 +1458,11 @@ inline bool tessellate_ring_rectilinear(const std::vector<Point2d>& points) {
 // the projection tolerance, so its samples can miss the box line by an ulp or
 // two. The strip decomposition groups rows by exact v (and columns by exact u),
 // so such a sample would become its own zero-height row and split the face into
-// slivers whose long chords span the curvature and can never be refined. The
-// snap is limited to the box lines: an interior sample never moves.
+// slivers whose long chords span the curvature and can never be refined. A
+// coordinate moves only when it is within the ring-scale tolerance of that
+// axis' box line and the box is wider than the tolerance, so a legitimately thin
+// ring is left alone instead of being collapsed onto one line; an interior
+// sample is never within tolerance of a box line on a ring wider than it.
 inline void tessellate_snap_rectilinear_ring(std::vector<Point2d>& points) {
   if (points.size() < 3) return;
   double u_min = points[0][0];
@@ -1455,17 +1475,20 @@ inline void tessellate_snap_rectilinear_ring(std::vector<Point2d>& points) {
     v_min = std::min(v_min, point[1]);
     v_max = std::max(v_max, point[1]);
   }
+  const double scale =
+      1.0 + std::max({std::fabs(u_min), std::fabs(u_max), std::fabs(v_min), std::fabs(v_max)});
+  const double tolerance = 1e-9 * scale;
+  const bool snap_u = (u_max - u_min) > tolerance;
+  const bool snap_v = (v_max - v_min) > tolerance;
   for (Point2d& point : points) {
-    const double scale = 1.0 + std::max(std::fabs(point[0]), std::fabs(point[1]));
-    const double tolerance = 1e-9 * scale;
-    if (std::fabs(point[0] - u_min) <= tolerance) {
+    if (snap_u && std::fabs(point[0] - u_min) <= tolerance) {
       point[0] = u_min;
-    } else if (std::fabs(point[0] - u_max) <= tolerance) {
+    } else if (snap_u && std::fabs(point[0] - u_max) <= tolerance) {
       point[0] = u_max;
     }
-    if (std::fabs(point[1] - v_min) <= tolerance) {
+    if (snap_v && std::fabs(point[1] - v_min) <= tolerance) {
       point[1] = v_min;
-    } else if (std::fabs(point[1] - v_max) <= tolerance) {
+    } else if (snap_v && std::fabs(point[1] - v_max) <= tolerance) {
       point[1] = v_max;
     }
   }

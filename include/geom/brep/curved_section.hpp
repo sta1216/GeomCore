@@ -424,9 +424,10 @@ inline bool curved_section_same_structure(const NurbsCurve& lhs, const NurbsCurv
 }  // namespace detail
 
 // Extrudes a closed curved section along its plane normal. The section is
-// normalised to counter-clockwise winding first; the base cap carries the
-// caller's curve direction and is marked reversed so its outward normal is
-// -normal, the top cap runs the lifted curves in their natural direction.
+// normalised to counter-clockwise winding first; the base cap stores the
+// opposite plane (its outward normal), walks the section backwards and is never
+// marked reversed, the top cap runs the lifted curves in their natural direction
+// on the section plane.
 inline Result<Brep> extrude_curved_profile(const Plane3& plane, const CurvedProfile2d& profile,
                                            double height, double tolerance) {
   if (!(tolerance > 0.0) || !std::isfinite(tolerance)) {

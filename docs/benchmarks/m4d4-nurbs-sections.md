@@ -30,7 +30,7 @@ NURBS curve edges, the walls are tensor-product NURBS patches.
 
 | Workload | Assemble (ms) | Volume (ms) | Tessellate (ms) |
 | --- | --- | --- | --- |
-| Spline teardrop prism, h 3, tol `1e-7`, deflection `1e-3` | 365.110 / 398.070 / 454.827 | 1,228.953 / 1,402.972 / 1,557.172 | 35.490 / 47.554 / 52.034 |
+| Spline teardrop prism, h 3, tol `1e-7`, deflection `1e-3` | 497.018 / 553.102 / 663.125 | 1,551.503 / 1,687.296 / 2,474.992 | 47.436 / 63.193 / 70.134 |
 
 Volume: measured `12.698388638812`, expected `12.698388980385`, relative error
 `2.7e-8`. Tessellation produces 508 triangles over 256 vertices, and the
@@ -38,9 +38,14 @@ benchmark asserts that every mesh edge is used by exactly two triangles, so the
 mesh is watertight before the timings are printed.
 
 Tessellation shares the M4d-4 chord bisection (`detail/nurbs_chord_sampling.hpp`,
-`max_samples = 4096` for tessellation, `16384` for pcurves), and it snaps each
-projected trimmed-ring point onto the ring's own rectilinear box lines before the
-rectilinearity gate, so the strip decomposition never sees a curved trim as
+`max_samples = 4096` for tessellation, `16384` for pcurves). The shared criterion
+checks the quarter points as well as the midpoint, so an S-bend cannot hide on its
+chord; the seeded knot set is thinned when it alone would exceed the cap, so the
+returned sample vector never exceeds `max_samples`. The numbers above were
+re-measured after that hardening: the extra evaluations per interval cost roughly a
+third more assemble time than the midpoint-only criterion. Tessellation also snaps
+each projected trimmed-ring point onto the ring's own rectilinear box lines before
+the rectilinearity gate, so the strip decomposition never sees a curved trim as
 zero-height sliver rows. `mass_properties` accepts the solid through the same
 snapping and agrees with `detail::curved_solid_volume` to `1.1e-8` relative with
 a centroid `z` of `1.5`. Arbitrarily trimmed NURBS faces remain `unsupported`;
@@ -72,9 +77,9 @@ sampling rather than to the generator or the integrator.
 
 M4d-4.5 additions:
 
-- `nurbs chord sampling:*`: 3 cases / 8 assertions, exit 0.
-- `*nurbs*,*tessellate*,*curved_profile*`: 106 cases / 9,266 assertions, exit 0.
-- `*nurbs*,*curved_profile*,*volume*,*tessellate*,*mass*`: 156 cases / 10,276
+- `nurbs chord sampling:*`, the three restored assembler sampling tests and the S-bend, cap-thinning and doubled-knot cases: 9 cases / 26 assertions, exit 0.
+- `*nurbs*,*tessellate*,*curved_profile*`: 108 cases / 10,113 assertions, exit 0.
+- `*nurbs*,*curved_profile*,*volume*,*tessellate*,*mass*`: 163 cases / 11,129
   assertions, exit 0.
 
 ## Scope
