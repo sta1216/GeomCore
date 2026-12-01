@@ -1,0 +1,185 @@
+#include <doctest/doctest.h>
+
+#include <algorithm>
+#include <cmath>
+#include <string_view>
+#include <utility>
+
+#include <geom/brep/boolean_solid_curved.hpp>
+#include <geom/brep/curved_section.hpp>
+#include <geom/brep/detail/curved_volume.hpp>
+#include <geom/brep/primitives.hpp>
+#include <geom/brep/validate.hpp>
+#include <geom/core/error.hpp>
+#include <geom/surfaces/plane.hpp>
+
+namespace {
+
+constexpr double kPi = 3.14159265358979323846;
+constexpr double kTolerance = 1e-5;
+constexpr double kVolumeGap = 2e-6;
+
+geom::ProfileSegment arc_segment(geom::Point2d start, geom::Point2d end, geom::Point2d center,
+                                 double radius, double sweep) {
+  geom::ProfileSegment segment{};
+  segment.start = start;
+  segment.end = end;
+  segment.is_arc = true;
+  segment.center = center;
+  segment.radius = radius;
+  segment.arc_sweep = sweep;
+  return segment;
+}
+
+geom::ProfileSegment cubic_segment(geom::Point2d start, geom::Point2d first,
+                                   geom::Point2d second, geom::Point2d end) {
+  geom::ProfileSegment segment{};
+  segment.start = start;
+  segment.end = end;
+  segment.is_nurbs = true;
+  segment.curve = geom::NurbsCurve(
+      3, {0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0},
+      {geom::Point3d{start[0], start[1], 0.0}, geom::Point3d{first[0], first[1], 0.0},
+       geom::Point3d{second[0], second[1], 0.0}, geom::Point3d{end[0], end[1], 0.0}},
+      {1.0, 1.0, 1.0, 1.0});
+  return segment;
+}
+
+geom::CurvedProfile2d teardrop() {
+  geom::CurvedProfile2d profile;
+  profile.segments.push_back(arc_segment({-1.0, 0.0}, {0.0, -1.0}, {0.0, 0.0}, 1.0, kPi / 2.0));
+  profile.segments.push_back(arc_segment({0.0, -1.0}, {1.0, 0.0}, {0.0, 0.0}, 1.0, kPi / 2.0));
+  profile.segments.push_back(
+      cubic_segment({1.0, 0.0}, {1.2, 0.7}, {0.6, 1.6}, {0.0, 1.6}));
+  profile.segments.push_back(
+      cubic_segment({0.0, 1.6}, {-0.6, 1.6}, {-1.2, 0.7}, {-1.0, 0.0}));
+  return profile;
+}
+
+geom::Brep section_prism(double height, double tolerance) {
+  const geom::Result<geom::Brep> prism = geom::extrude_curved_profile(
+      geom::Plane3{geom::Vec3d{0.0, 0.0, 1.0}, 0.0}, teardrop(), height, tolerance);
+  REQUIRE(prism.has_value());
+  return prism.value();
+}
+
+geom::Brep cutter_box() {
+  const geom::Result<geom::Brep> box =
+      geom::make_box(geom::Point3d{-2.0, -2.0, -1.0}, geom::Point3d{2.0, 2.0, 1.5}, 1e-9);
+  REQUIRE(box.has_value());
+  return box.value();
+}
+
+geom::Result<geom::Brep> boolean(const geom::Brep& a, const geom::Brep& b,
+                                 geom::SolidBooleanOp op, double tolerance) {
+  const geom::Result<geom::CurvedBooleanResult> result = geom::boolean_solid_curved(
+      a, a.solid_ids().front(), b, b.solid_ids().front(), op,
+      geom::CurvedBooleanOptions{tolerance});
+  if (!result.has_value()) return result.error();
+  return std::move(result.value().brep);
+}
+
+double volume_of(const geom::Brep& brep) {
+  const geom::Result<double> volume = geom::detail::curved_solid_volume(
+      brep, brep.solid_ids().front(), std::max(1e-6, kTolerance));
+  REQUIRE(volume.has_value());
+  return volume.value();
+}
+
+double relative_gap(double actual, double expected) {
+  return std::abs(actual - expected) / std::abs(expected);
+}
+
+}  // namespace
+
+TEST_CASE("nurbs boolean: a plane box cuts the teardrop prism") {
+  const geom::Brep prism = section_prism(3.0, kTolerance);
+  const geom::Brep box = cutter_box();
+  const geom::Result<geom::Brep> result =
+      boolean(prism, box, geom::SolidBooleanOp::intersection, kTolerance);
+  REQUIRE(result.has_value());
+  REQUIRE(geom::validate_topology(result.value()).ok());
+  const double area = geom::curved_profile_area(teardrop());
+  CHECK(result.value().face_count() == 6u);
+  CHECK(relative_gap(volume_of(result.value()), area * 1.5) <= kVolumeGap);
+  CHECK(result.value().edge_count() <= 64u);
+}
+
+TEST_CASE("nurbs boolean: the difference keeps the upper half") {
+  const geom::Brep prism = section_prism(3.0, kTolerance);
+  const geom::Brep box = cutter_box();
+  const geom::Result<geom::Brep> result =
+      boolean(prism, box, geom::SolidBooleanOp::difference, kTolerance);
+  REQUIRE(result.has_value());
+  REQUIRE(geom::validate_topology(result.value()).ok());
+  const double area = geom::curved_profile_area(teardrop());
+  CHECK(relative_gap(volume_of(result.value()), area * 1.5) <= kVolumeGap);
+}
+
+TEST_CASE("nurbs boolean: the union adds the box volume") {
+  const geom::Brep prism = section_prism(3.0, kTolerance);
+  const geom::Brep box = cutter_box();
+  const geom::Result<geom::Brep> result =
+      boolean(prism, box, geom::SolidBooleanOp::union_, kTolerance);
+  REQUIRE(result.has_value());
+  REQUIRE(geom::validate_topology(result.value()).ok());
+  const double area = geom::curved_profile_area(teardrop());
+  CHECK(relative_gap(volume_of(result.value()), area * 3.0 + 40.0 - area * 1.5) <= kVolumeGap);
+}
+
+TEST_CASE("nurbs boolean: is deterministic") {
+  const geom::Brep prism = section_prism(3.0, kTolerance);
+  const geom::Brep box = cutter_box();
+  const geom::Result<geom::Brep> first =
+      boolean(prism, box, geom::SolidBooleanOp::intersection, kTolerance);
+  const geom::Result<geom::Brep> second =
+      boolean(prism, box, geom::SolidBooleanOp::intersection, kTolerance);
+  REQUIRE(first.has_value());
+  REQUIRE(second.has_value());
+  CHECK(first.value().face_count() == second.value().face_count());
+  CHECK(first.value().edge_count() == second.value().edge_count());
+  CHECK(first.value().vertex_count() == second.value().vertex_count());
+  CHECK(volume_of(first.value()) == volume_of(second.value()));
+}
+
+TEST_CASE("nurbs boolean: survives every tolerance") {
+  const geom::Brep prism = section_prism(3.0, kTolerance);
+  const geom::Brep box = cutter_box();
+  const double area = geom::curved_profile_area(teardrop());
+  for (const double tolerance : {1e-3, 1e-4, 1e-5}) {
+    const geom::Result<geom::Brep> result =
+        boolean(prism, box, geom::SolidBooleanOp::intersection, tolerance);
+    REQUIRE(result.has_value());
+    REQUIRE(geom::validate_topology(result.value()).ok());
+    const double reference = std::max(1e-6, tolerance);
+    const geom::Result<double> volume = geom::detail::curved_solid_volume(
+        result.value(), result.value().solid_ids().front(), reference);
+    REQUIRE(volume.has_value());
+    CHECK(relative_gap(volume.value(), area * 1.5) <= std::max(2e-6, 20.0 * tolerance));
+  }
+}
+
+TEST_CASE("nurbs boolean: a cylinder cutter is refused") {
+  const geom::Brep prism = section_prism(3.0, kTolerance);
+  const geom::Result<geom::Brep> cylinder =
+      geom::make_cylinder({0.0, 0.0, -2.0}, {0.0, 0.0, 1.0}, 0.5, 4.0, 1e-9);
+  REQUIRE(cylinder.has_value());
+  const geom::Result<geom::Brep> result =
+      boolean(prism, cylinder.value(), geom::SolidBooleanOp::intersection, kTolerance);
+  REQUIRE(!result.has_value());
+  CHECK(result.error().code == geom::Errc::unsupported);
+  CHECK(std::string_view(result.error().message) ==
+        "boolean_solid_curved: NURBS operands need a plane operand");
+}
+
+TEST_CASE("nurbs boolean: a closed cut chain is refused") {
+  const geom::Brep prism = section_prism(3.0, kTolerance);
+  const geom::Result<geom::Brep> inner =
+      geom::make_box({-0.25, -0.25, 1.0}, {0.25, 0.25, 2.0}, 1e-9);
+  REQUIRE(inner.has_value());
+  const geom::Result<geom::Brep> result =
+      boolean(prism, inner.value(), geom::SolidBooleanOp::intersection, kTolerance);
+  REQUIRE(!result.has_value());
+  CHECK(std::string_view(result.error().message) ==
+        "boolean_solid_curved: closed NURBS cut chains are not supported yet");
+}
