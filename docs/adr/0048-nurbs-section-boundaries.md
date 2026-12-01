@@ -170,12 +170,13 @@ NURBS curve splitter).
   than approximated.
 - The simplicity certificate is sampled (16 points per segment), not a proof:
   a loop that only self-intersects between samples passes.
-- The generated solids cannot be tessellated or measured by `mass_properties`
-  yet: both paths still require line, circle or degree-1 polyline edges, and
-  `tessellate` additionally requires a rectilinear trimmed `uv` boundary, which a
-  spline section never has. Volume is measured by
-  `detail::curved_solid_volume`, which integrates NURBS walls over the trimmed uv
-  domain.
+- The generated solids are tessellated and measured through the M4d-4.5 sampler:
+  `tessellate` shares the chord bisection for degree-2-and-higher NURBS edges and
+  snaps each projected trimmed-ring point onto the ring's own rectilinear `uv`
+  box lines within `curved_sampling_deflection`, so `mass_properties` accepts the
+  same solid that `detail::curved_solid_volume` measures. Arbitrarily trimmed
+  NURBS faces (a trim curve that is neither a parameter line nor a rectilinear
+  ring) still return `unsupported`.
 - No boolean, healing or offset operator accepts these solids as operands yet.
   That is M4d-5 work.
 
@@ -185,9 +186,9 @@ Measured on this machine (Release, `/O2`, `GEOM_WERROR=ON`), `bench_m4d4`:
 spline teardrop prism, height 3, tolerance `1e-7`, volume tolerance `1e-6`,
 five samples, min/median/max:
 
-| Workload | Assemble (ms) | Volume (ms) |
-| --- | --- | --- |
-| Spline teardrop prism (6 faces, 12 edges) | 496.688 / 517.247 / 675.160 | 1,425.958 / 1,477.206 / 1,868.691 |
+| Workload | Assemble (ms) | Volume (ms) | Tessellate (ms) |
+| --- | --- | --- | --- |
+| Spline teardrop prism (6 faces, 12 edges) | 365.110 / 398.070 / 454.827 | 1,228.953 / 1,402.972 / 1,557.172 | 35.490 / 47.554 / 52.034 |
 
 Volume against the closed form `(pi/2 + 2.662) * 3 = 12.698388980385` measured
 `12.698388638812`, relative error `2.7e-8`. That residual is the pcurve chord
@@ -207,5 +208,7 @@ tests and the benchmark use `1e-7` and assert `1e-6`.
 - The prism/loft volume assertions are `1e-6` relative at a `1e-7` assembly
   tolerance; the spec's `1e-9` figure stays aspirational until the volume
   integrator stops paying a fixed `4^6` panel cost per wall triangle.
-- Tessellation and mass properties of spline-bounded solids are the next
-  consumer gap; they are recorded here rather than silently approximated.
+- Tessellation and mass properties of spline-bounded solids were the next
+  consumer gap; M4d-4.5 closed it with the shared chord sampler and ring
+  snapping, so a spline-bounded prism now tessellates watertight and measures
+  within `1e-7` of `detail::curved_solid_volume`.

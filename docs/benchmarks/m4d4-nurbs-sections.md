@@ -1,10 +1,12 @@
 # M4d-4 — NURBS-curve section boundaries
 
-- **Date**: 2026-11-30
+- **Date**: 2026-11-30 (M4d-4); M4d-4.5 update 2026-12-01
 - **Commit**: `sdd/m4d4` (`e924880` … this commit)
 - **Compiler**: MSVC 19.44.35217 /std:c++20 /O2 GEOM_WERROR=ON
 - **Machine**: Windows 10 Enterprise 22H2 / Intel i7-8550U 4C/8T
 - **Benchmark**: `bench/bench_m4d4.cpp`, `geom_bench_m4d4.exe`
+- **M4d-4.5 update**: 2026-12-01, `sdd/m4d4.5` (`8d5f995`): the same solid now
+  tessellates (`deflection = 1e-3`) and measures through `mass_properties`.
 
 ## Workload
 
@@ -26,20 +28,23 @@ NURBS curve edges, the walls are tensor-product NURBS patches.
 
 ## Results
 
-| Workload | Assemble (ms) | Volume (ms) |
-| --- | --- | --- |
-| Spline teardrop prism, h 3, tol `1e-7` | 496.688 / 517.247 / 675.160 | 1,425.958 / 1,477.206 / 1,868.691 |
+| Workload | Assemble (ms) | Volume (ms) | Tessellate (ms) |
+| --- | --- | --- | --- |
+| Spline teardrop prism, h 3, tol `1e-7`, deflection `1e-3` | 365.110 / 398.070 / 454.827 | 1,228.953 / 1,402.972 / 1,557.172 | 35.490 / 47.554 / 52.034 |
 
 Volume: measured `12.698388638812`, expected `12.698388980385`, relative error
-`2.7e-8`.
+`2.7e-8`. Tessellation produces 508 triangles over 256 vertices, and the
+benchmark asserts that every mesh edge is used by exactly two triangles, so the
+mesh is watertight before the timings are printed.
 
-There is no tessellation column: `tessellate` rejects the solid with
-`unsupported "tessellate: only line and circle edges are supported"`, because
-the edge sampler only consumes lines, circles and degree-1 polyline NURBS, and
-the NURBS walls go through the trimmed path, which requires a rectilinear `uv`
-boundary that a spline cap never has. `mass_properties` fails with the same
-message for the same reason. Volume is the only closed-form measurement that
-works on this shape; that gap is recorded in ADR-0048 as follow-up work.
+Tessellation shares the M4d-4 chord bisection (`detail/nurbs_chord_sampling.hpp`,
+`max_samples = 4096` for tessellation, `16384` for pcurves), and it snaps each
+projected trimmed-ring point onto the ring's own rectilinear box lines before the
+rectilinearity gate, so the strip decomposition never sees a curved trim as
+zero-height sliver rows. `mass_properties` accepts the solid through the same
+snapping and agrees with `detail::curved_solid_volume` to `1.1e-8` relative with
+a centroid `z` of `1.5`. Arbitrarily trimmed NURBS faces remain `unsupported`;
+that gap is recorded in ADR-0048 as follow-up work.
 
 The `2.7e-8` residual is the pcurve chord error, not a quadrature error: the cap
 boundary is stored as sampled chords, so the measured cap area is short by about
@@ -65,6 +70,13 @@ sampling rather than to the generator or the integrator.
 - Full Release (the gate): 1,296 cases / 686,369 assertions, 0 failed, 0 skipped,
   exit 0 (827.7 s).
 
+M4d-4.5 additions:
+
+- `nurbs chord sampling:*`: 3 cases / 8 assertions, exit 0.
+- `*nurbs*,*tessellate*,*curved_profile*`: 106 cases / 9,266 assertions, exit 0.
+- `*nurbs*,*curved_profile*,*volume*,*tessellate*,*mass*`: 156 cases / 10,276
+  assertions, exit 0.
+
 ## Scope
 
 M4d-4 lets a section segment be an exact NURBS curve: `curved_profile_area`
@@ -73,9 +85,14 @@ payloads with a fixed `v0 -> v1` orientation and matching in either direction,
 the pcurve sampler refines every failing interval per round, and
 `extrude_curved_profile` / `loft_curved_sections` build solids from such sections
 with a closed rejection contract. Out of scope: booleans on these solids
-(M4d-5), tessellation and mass properties of degree-2-or-higher NURBS edges,
-single closed NURBS curve sections, unequal-weight lofts and periodic sections.
-See [ADR-0048](../adr/0048-nurbs-section-boundaries.md).
+(M4d-5), single closed NURBS curve sections, unequal-weight lofts and periodic
+sections. See [ADR-0048](../adr/0048-nurbs-section-boundaries.md).
+
+M4d-4.5 closes the measurement gap: degree-2-and-higher NURBS edges are sampled
+by the shared chord bisection and tessellated, trimmed rings are snapped onto
+their rectilinear box lines, and `mass_properties` now measures these solids.
+Arbitrarily trimmed NURBS faces, booleans and single closed NURBS curve sections
+remain out of scope.
 
 ## Reproduce
 
