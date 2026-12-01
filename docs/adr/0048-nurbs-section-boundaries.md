@@ -183,7 +183,12 @@ NURBS curve splitter).
   quadrature. Arbitrarily trimmed NURBS faces (a trim curve that is neither a
   parameter line nor a rectilinear ring) still return `unsupported`.
 - No boolean, healing or offset operator accepts these solids as operands yet.
-  That is M4d-5 work.
+  That is M4d-5 work. M4d-5a has since landed the first half: a NURBS operand
+  may be cut by a plane-only operand, because each plane cut becomes one
+  degree-one NURBS chain carried on both neighbouring fragments, so the shared
+  edge keeps a single curve and the analytic operands keep their exact circle
+  healing. Curved cutters (cylinder, cone, sphere, torus) are still refused
+  against a NURBS operand, and so are closed NURBS cut chains; both are M4d-5b.
 
 ## Cost
 
@@ -217,3 +222,8 @@ tests and the benchmark use `1e-7` and assert `1e-6`.
   consumer gap; M4d-4.5 closed it with the shared chord sampler and ring
   snapping, so a spline-bounded prism now tessellates watertight and measures
   within `1e-7` of `detail::curved_solid_volume`.
+- M4d-5a closed the first boolean gap: such a prism now intersects a plane box,
+  measures within `7e-7` relative of the closed form (`bench_m4d5`: boolean
+  `2,869.749 / 3,098.937 / 3,447.730` ms, volume
+  `1,680.507 / 1,787.143 / 1,877.014` ms on six faces and twelve edges), and the
+  cut curve survives as one degree-one NURBS edge shared by both fragments.

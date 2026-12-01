@@ -42,7 +42,7 @@
 - Consumes: `geom::extrude_curved_profile(const Plane3&, const CurvedProfile2d&, double, double)`, `geom::make_box(Point3d, Point3d, double)`, `geom::boolean_solid_curved(const Brep&, SolidId, const Brep&, SolidId, SolidBooleanOp, const CurvedBooleanOptions&)`, `geom::detail::curved_solid_volume(const Brep&, SolidId, double)`, `geom::curved_profile_area`, `geom::validate_topology`, `geom::SolidBooleanOp::{intersection, difference, union_}`.
 - Produces: the seven test cases Task 2-4 must make green, and the local helpers `teardrop()`, `make_section_prism()`, `boolean_volume(const Brep&)`.
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 ```cpp
 #include <doctest/doctest.h>
@@ -115,14 +115,14 @@ Cases (each `TEST_CASE("nurbs boolean: ...")`):
 6. `a cylinder cutter is refused` — intersect the prism with `make_cylinder({0,0,-2}, {0,0,1}, 0.5, 4.0, 1e-9)`: `REQUIRE(!result.has_value())`; `CHECK(result.error().code == geom::Errc::unsupported)`; message equals `boolean_solid_curved: NURBS operands need a plane operand`.
 7. `a closed cut chain is refused` — intersection of the prism with a box that is strictly inside the prism's cross-section over a z-slab, e.g. `make_box({-0.25,-0.25,1.0}, {0.25,0.25,2.0}, 1e-9)`: `REQUIRE(!result.has_value())`; message equals `boolean_solid_curved: closed NURBS cut chains are not supported yet`.
 
-- [ ] **Step 2: Register the file and run it to verify it fails**
+- [x] **Step 2: Register the file and run it to verify it fails**
 
 Add `  unit/boolean_nurbs_plane_test.cpp` to `GEOM_TEST_SOURCES` after `  unit/nurbs_measure_test.cpp`; run
 `cmake --build build --config Debug --target geom_tests` then
 `.\build\tests\Debug\geom_tests.exe --test-case="nurbs boolean:*"`.
 Expected: all seven fail; cases 1-5 with `boolean_solid_curved: NURBS operands are not supported`, cases 6-7 on the message check.
 
-- [ ] **Step 3: Commit**
+- [x] **Step 3: Commit**
 
 ```bash
 git add tests/unit/boolean_nurbs_plane_test.cpp tests/CMakeLists.txt
@@ -138,24 +138,24 @@ git commit -m "test(brep): pin NURBS operands against plane cutters"
 - Consumes: `curved_boolean_operand_faces(const Brep&, SolidId) -> Result<std::vector<FaceId>>` (`:1648`), `Brep::face(FaceId)`.
 - Produces: `inline bool curved_boolean_operand_is_planar(const Brep& brep, SolidId solid)` — true when every face of `solid` stores a `Plane3`.
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 Already in Task 1 case 6; run only it:
 `.\build\tests\Debug\geom_tests.exe --test-case="nurbs boolean: a cylinder cutter is refused"`.
 Expected: FAIL (message is the old `NURBS operands are not supported`).
 
-- [ ] **Step 2: Implement the gate**
+- [x] **Step 2: Implement the gate**
 
 In `curved_boolean_surface_gate`, drop the `NurbsSurface` rejection (`NurbsSurface` becomes `{true, nullptr}`).
 Add `curved_boolean_operand_is_planar`: look up the operand's faces and return false on a non-`Plane3` surface. In `boolean_solid_curved`, right after both operands' `curved_boolean_operand_faces` results are available, when operand A has any `NurbsSurface` face and operand B is not planar (or vice versa) return
 `Error{Errc::unsupported, "boolean_solid_curved: NURBS operands need a plane operand", ...}`.
 
-- [ ] **Step 3: Run the gate test**
+- [x] **Step 3: Run the gate test**
 
 `.\build\tests\Debug\geom_tests.exe --test-case="nurbs boolean: a cylinder cutter is refused"` → PASS.
 Run case 1 too; expect a *different* failure (pcurve continuity or volume), proving the gate is no longer the blocker.
 
-- [ ] **Step 4: Commit**
+- [x] **Step 4: Commit**
 
 ```bash
 git add include/geom/brep/boolean_solid_curved.hpp
@@ -175,13 +175,13 @@ git commit -m "feat(brep): allow NURBS operands against plane cutters"
   - `curved_boolean_reverse_rings(loops, loops_uv, arc_spans, curve_spans)` (new parameter).
 - Consumes: `assemble_curved_solid` already consumes `CurvedAssembledFace::curve_spans`.
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 Task 1 case 1 doubles as this test (edge count ≤ 64 and volume gap). Run:
 `.\build\tests\Debug\geom_tests.exe --test-case="nurbs boolean: a plane box cuts the teardrop prism"`.
 Expected: FAIL with either `face_loops_uv: coedge chain is not continuous` or `edge_count` ~1124.
 
-- [ ] **Step 2: Carry the curve payload**
+- [x] **Step 2: Carry the curve payload**
 
 - `CurvedFragment::curve_spans`; size it in `split_face_curved` exactly like `arc_spans` (empty is legal; `assemble_curved_solid` requires a payload vector sized to the loop when non-empty — fill `nullopt` per loop point).
 - `curved_boolean_cut_curve` builds one curve per **open** `SsiCurve`; closed curves are skipped here (Task 4 rejects the case).
@@ -194,12 +194,12 @@ Expected: FAIL with either `face_loops_uv: coedge chain is not continuous` or `e
 - Flipped NURBS fragment: in the `flip` branch, when the surface is `NurbsSurface`, reverse rings (including curve spans) and set `assembled.reversed = true`, matching the sphere branch.
 - Harvest copies `fragment.curve_spans` into `CurvedAssembledFace::curve_spans`.
 
-- [ ] **Step 3: Run the case**
+- [x] **Step 3: Run the case**
 
 `.\build\tests\Debug\geom_tests.exe --test-case="nurbs boolean: a plane box cuts the teardrop prism"` → PASS (faces 6, edges ≤ 64, volume within `2e-6`).
 Then `--test-case="nurbs boolean:*"`: cases 1-3 pass, 4-5 may still fail (Task 4).
 
-- [ ] **Step 4: Commit**
+- [x] **Step 4: Commit**
 
 ```bash
 git add include/geom/brep/trim_face.hpp include/geom/brep/split_solid.hpp include/geom/brep/boolean_solid_curved.hpp
@@ -216,23 +216,23 @@ git commit -m "feat(brep): carry one NURBS curve per plane-cut chain"
 - Consumes: `point_in_tessellation`, `curved_boolean_solid_mesh`, `curved_boolean_representative`.
 - Produces: the tolerance-sweep behaviour and the closed-chain message.
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 Task 1 cases 5 and 7 plus the determinism case 4:
 `.\build\tests\Debug\geom_tests.exe --test-case="nurbs boolean: survives every tolerance"` → expect FAIL at `1e-3` (`representative lies on the other solid`) or a timeout at tight tolerance.
 `.\build\tests\Debug\geom_tests.exe --test-case="nurbs boolean: a closed cut chain is refused"` → expect FAIL (wrong message or a corrupt solid).
 
-- [ ] **Step 2: Implement**
+- [x] **Step 2: Implement**
 
 - Closed chains: when a face pair's `SsiCurve` has `closed == true`, return `Error{Errc::unsupported, "boolean_solid_curved: closed NURBS cut chains are not supported yet", ...}` — but only when both operands are in the plane-cutter scope, so existing curved-cutter behaviour does not change.
 - Representative: when `point_in_tessellation` returns `Errc::numeric_failure`, recompute the representative as `curved_boolean_representative` moved toward the uv centroid of the fragment by `8 * tolerance` and retry once; only then report `fragment representative lies on the other solid`.
 - Classification cost: call `curved_boolean_solid_mesh` with a deflection `max(tolerance, 1e-5 * diagonal_of_operand_bounds)` instead of the boolean tolerance; keep the exact split at the requested tolerance.
 
-- [ ] **Step 3: Run the lane**
+- [x] **Step 3: Run the lane**
 
 `.\build\tests\Debug\geom_tests.exe --test-case="nurbs boolean:*"` → 7 cases, 0 failed, and the whole lane finishes in well under 2 minutes at `1e-5`.
 
-- [ ] **Step 4: Commit**
+- [x] **Step 4: Commit**
 
 ```bash
 git add include/geom/brep/boolean_solid_curved.hpp include/geom/brep/split_solid.hpp
@@ -250,26 +250,26 @@ git commit -m "fix(brep): stabilise NURBS plane cuts at coarse tolerances"
 **Interfaces:**
 - Consumes: Task 1-4 behaviour; `bench/bench_m4d4.cpp` as the timing/print template.
 
-- [ ] **Step 1: Write the bench**
+- [x] **Step 1: Write the bench**
 
 `bench/bench_m4d5.cpp`: build the teardrop prism (height 3, tolerance `1e-5`) and the box as in Task 1; run the intersection five times; time `boolean_solid_curved` and `curved_solid_volume`; print `%-24s boolean min/med/max ms  volume min/med/max ms  (%u faces, %u edges)` then `volume %f (expected %f)`; exit 2 when any run fails, when `validate_topology` fails, or when the relative volume error exceeds `2e-6`.
 
-- [ ] **Step 2: Build and run the bench**
+- [x] **Step 2: Build and run the bench**
 
 `cmake --build build-bench --config Release --target geom_bench_m4d5` then `.\build-bench\Release\geom_bench_m4d5.exe` (the existing `build-bench` directory is configured with `-DGEOM_BUILD_BENCH=ON`); record the printed lines.
 
-- [ ] **Step 3: Write the docs and fill the Results table**
+- [x] **Step 3: Write the docs and fill the Results table**
 
 `docs/benchmarks/m4d5-nurbs-booleans.md`: header bullets (date `2026-12-01`, branch `sdd/m4d5a`, machine, compiler, tolerance), workload, table with the recorded numbers, volume check, Debug lane evidence, reproduce commands, and the known limit that `tessellate` of a curved-trim result is still `unsupported`.
 ADR-0048: add a Consequences bullet for M4d-5a and adjust the known limits (NURBS × plane supported; curved cutters still out).
 Architecture §8.7: append a Chinese `**M4d-5a 已实现（NURBS 操作数 × 平面刀具）**` paragraph; §16.4: append a `**M4d-5a（2026-12-01）**` paragraph with commits, lanes, bench and the full Release numbers.
 Fill this plan's Results table and append `### M4d-5a complete (2026-12-01)` to the ledger.
 
-- [ ] **Step 4: Full Release gate**
+- [x] **Step 4: Full Release gate**
 
 `cmake --build build --config Release --target geom_tests` then `.\build\tests\Release\geom_tests.exe`; record `[doctest] test cases:` and `assertions:` lines verbatim in the plan and ledger. Expected: 0 failed, 0 skipped.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add bench/bench_m4d5.cpp CMakeLists.txt .github/workflows/ci.yml docs/benchmarks/m4d5-nurbs-booleans.md docs/adr/0048-nurbs-section-boundaries.md docs/architecture/geometry-library-architecture.md docs/superpowers/plans/2026-12-01-m4d5a-nurbs-plane-cuts.md
@@ -280,11 +280,11 @@ git commit -m "docs(brep): record NURBS plane-cut booleans"
 
 | Task | Commit | Evidence |
 | --- | --- | --- |
-| 1 | | |
-| 2 | | |
-| 3 | | |
-| 4 | | |
-| 5 | | |
+| 1 | `cdc7f1e` | `nurbs boolean:*` 7 cases / 24 assertions RED (old gate message), CMake registered |
+| 2 | `1ac0659` | cylinder-cutter rejection case green; 7 cases / 1 passed |
+| 3 | `329d2a9` | intersection assembles `faces=6 edges=12 verts=8 valid=1`, volume `6.349190188867` vs `6.349194490192` (`rel=6.8e-7`) |
+| 4 | `ae6b2fd` | `nurbs boolean:*` 7 cases / 51 assertions green; `curved boolean: torus*` and the NURBS gate test 11 / 244 green |
+| 5 | this commit | bench `boolean 2,869.749/3,098.937/3,447.730 ms`, `volume 1,680.507/1,787.143/1,877.014 ms`, six faces / twelve edges; Release gate `1,314 cases / 687,864 assertions, 0 failed, 0 skipped, exit 0` |
 
 ## Self-Review
 
