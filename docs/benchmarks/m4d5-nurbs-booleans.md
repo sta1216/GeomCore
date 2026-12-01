@@ -67,7 +67,7 @@ magnitude below the tolerance rather than proportional to it.
 
 ## Test evidence
 
-- `--test-case="nurbs boolean:*"` → 7 cases / 51 assertions, 0 failed.
+- `--test-case="nurbs boolean:*"` → 8 cases / 62 assertions, 0 failed.
 - `--test-case="curved boolean: torus*,brep: boolean_solid_curved refuses a curved partner*"`
   → 11 cases / 244 assertions, 0 failed (analytic booleans keep their exact
   circle healing because the curve payload is only built for NURBS operands).

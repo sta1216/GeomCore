@@ -283,8 +283,8 @@ git commit -m "docs(brep): record NURBS plane-cut booleans"
 | 1 | `cdc7f1e` | `nurbs boolean:*` 7 cases / 24 assertions RED (old gate message), CMake registered |
 | 2 | `1ac0659` | cylinder-cutter rejection case green; 7 cases / 1 passed |
 | 3 | `329d2a9` | intersection assembles `faces=6 edges=12 verts=8 valid=1`, volume `6.349190188867` vs `6.349194490192` (`rel=6.8e-7`) |
-| 4 | `ae6b2fd` | `nurbs boolean:*` 7 cases / 51 assertions green; `curved boolean: torus*` and the NURBS gate test 11 / 244 green |
-| 5 | this commit | bench `boolean 2,869.749/3,098.937/3,447.730 ms`, `volume 1,680.507/1,787.143/1,877.014 ms`, six faces / twelve edges; Release gate `1,314 cases / 687,864 assertions, 0 failed, 0 skipped, exit 0` |
+| 4 | `ae6b2fd` | `nurbs boolean:*` 8 cases / 62 assertions green; `curved boolean: torus*` and the NURBS gate test 11 / 244 green |
+| 5 | this commit | bench `boolean 2,869.749/3,098.937/3,447.730 ms`, `volume 1,680.507/1,787.143/1,877.014 ms`, six faces / twelve edges; Release gate `1,315 cases / 687,875 assertions, 0 failed, 0 skipped, exit 0` |
 
 ## Implementation deviations (recorded after review)
 
