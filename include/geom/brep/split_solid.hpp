@@ -337,6 +337,17 @@ inline Result<void> split_solid_heal_fragment(CurvedFragment& fragment,
     fragment.arc_spans.resize(fragment.loops.size());
   }
   for (std::size_t l = 0; l < fragment.loops.size(); ++l) {
+    // A loop segment already engaged as an exact NURBS curve is not a chord of
+    // a circle run the healing pass should rewrite: mix the two and the
+    // assembler would see one edge with two payload kinds.
+    if (l < fragment.curve_spans.size()) {
+      const bool engaged = std::any_of(fragment.curve_spans[l].begin(),
+                                       fragment.curve_spans[l].end(),
+                                       [](const std::optional<NurbsCurve>& span) {
+                                         return span.has_value();
+                                       });
+      if (engaged) continue;
+    }
     SplitSolidLoop loop;
     loop.points = fragment.loops[l];
     loop.uv = fragment.loops_uv[l];
@@ -354,6 +365,207 @@ inline Result<void> split_solid_heal_fragment(CurvedFragment& fragment,
     fragment.loops[l] = std::move(loop.points);
     fragment.loops_uv[l] = std::move(loop.uv);
     fragment.arc_spans[l] = std::move(loop.spans);
+  }
+  return Result<void>{};
+}
+
+// Distance from `point` to a NURBS curve. The cut curves the boolean driver
+// builds are degree 1 with one control point per chain sample, so their control
+// polygon is the curve and the nearest segment gives the distance exactly. A
+// degree-2 or higher curve (a section edge the fragment keeps) is projected
+// numerically: sample the domain, then refine around the best sample.
+inline double split_solid_curve_distance(const NurbsCurve& curve, const Point3d& point) {
+  const std::vector<Point3d>& controls = curve.control_points();
+  if (!curve.is_valid() || controls.empty()) return std::numeric_limits<double>::infinity();
+  if (curve.degree() == 1) {
+    if (controls.size() == 1) return norm2(point - controls.front());
+    double best = std::numeric_limits<double>::infinity();
+    for (std::size_t i = 0; i + 1 < controls.size(); ++i) {
+      const Vec3d edge = controls[i + 1] - controls[i];
+      const double length2 = dot(edge, edge);
+      double parameter = 0.0;
+      if (length2 > 0.0) {
+        parameter = dot(point - controls[i], edge) / length2;
+        parameter = std::max(0.0, std::min(1.0, parameter));
+      }
+      const Point3d nearest = controls[i] + edge * parameter;
+      best = std::min(best, norm2(point - nearest));
+    }
+    return best;
+  }
+  const std::pair<double, double> domain = curve.domain();
+  constexpr std::size_t kCoarseSamples = 128;
+  double best_distance = std::numeric_limits<double>::infinity();
+  double best_parameter = domain.first;
+  for (std::size_t i = 0; i <= kCoarseSamples; ++i) {
+    const double parameter = domain.first +
+                             (domain.second - domain.first) *
+                                 (static_cast<double>(i) / static_cast<double>(kCoarseSamples));
+    const double distance = norm2(point - curve.eval(parameter));
+    if (distance < best_distance) {
+      best_distance = distance;
+      best_parameter = parameter;
+    }
+  }
+  double step = (domain.second - domain.first) / static_cast<double>(kCoarseSamples);
+  for (int round = 0; round < 8; ++round) {
+    step *= 0.5;
+    const double left = std::max(domain.first, best_parameter - step);
+    const double right = std::min(domain.second, best_parameter + step);
+    const double left_distance = norm2(point - curve.eval(left));
+    if (left_distance < best_distance) {
+      best_distance = left_distance;
+      best_parameter = left;
+    }
+    const double right_distance = norm2(point - curve.eval(right));
+    if (right_distance < best_distance) {
+      best_distance = right_distance;
+      best_parameter = right;
+    }
+  }
+  return best_distance;
+}
+
+// Reverses a curve-span ring in place. Reversing a loop maps segment i to old
+// segment (n - 2 - i) mod n walked backwards, so the payload is the partner's
+// curve traversed the other way. This mirrors `split_solid_reversed_spans`.
+inline std::vector<std::optional<NurbsCurve>> split_solid_reversed_curve_spans(
+    const std::vector<std::optional<NurbsCurve>>& spans) {
+  const std::size_t count = spans.size();
+  std::vector<std::optional<NurbsCurve>> reversed(count);
+  if (count < 2) return reversed;
+  for (std::size_t i = 0; i < count; ++i) {
+    const std::optional<NurbsCurve>& source = spans[(2 * count - 2 - i) % count];
+    if (source.has_value()) reversed[i] = source->reversed();
+  }
+  return reversed;
+}
+
+// Collapses every run of a fragment loop that lies on one of `curves` into two
+// endpoints plus an exact curve span, exactly as `split_solid_heal_fragment`
+// collapses a run on a circle. A run that does not cover the whole curve is left
+// alone: the driver passes one curve per cut chain (and the face's own NURBS
+// edges), so a partial match means the loop was trimmed inside the curve and the
+// polyline has to stay. The payload stored for segment `i` is the curve that the
+// segment from point i to point (i+1)%size follows, reversed when the loop walks
+// the run backwards, so both faces of a shared edge carry the same curve.
+inline Result<void> split_solid_heal_fragment_curves(CurvedFragment& fragment,
+                                                     const std::vector<NurbsCurve>& curves,
+                                                     double tolerance) {
+  if (curves.empty()) return Result<void>{};
+  if (fragment.loops_uv.size() != fragment.loops.size()) return Result<void>{};
+  if (fragment.curve_spans.size() != fragment.loops.size()) {
+    fragment.curve_spans.resize(fragment.loops.size());
+  }
+  const double slack = std::max(8.0 * tolerance, 1e-12);
+  for (const NurbsCurve& source : curves) {
+    if (!source.is_valid()) continue;
+    const std::pair<double, double> domain = source.domain();
+    const Point3d first = source.eval(domain.first);
+    const Point3d last = source.eval(domain.second);
+    for (std::size_t l = 0; l < fragment.loops.size(); ++l) {
+      std::vector<Point3d>& points = fragment.loops[l];
+      std::vector<Point2d>& uv = fragment.loops_uv[l];
+      const std::size_t count = points.size();
+      if (count < 4 || uv.size() != count) continue;
+      std::vector<std::optional<NurbsCurve>> spans = fragment.curve_spans[l];
+      if (spans.size() != count) spans.assign(count, std::nullopt);
+      const std::vector<std::optional<CurvedArcSpan>>& arcs =
+          l < fragment.arc_spans.size() ? fragment.arc_spans[l]
+                                        : std::vector<std::optional<CurvedArcSpan>>{};
+      bool healed = false;
+      for (std::size_t i = 0; i < count && !healed; ++i) {
+        if (spans[i].has_value()) continue;
+        if (i < arcs.size() && arcs[i].has_value()) continue;
+        // The loop may walk the chain forwards or backwards; the payload is the
+        // curve that the collapsed segment follows, so the run's own direction
+        // decides whether the stored span is `source` or `source.reversed()`.
+        const bool starts_at_first = norm2(points[i] - first) <= slack;
+        if (!starts_at_first && norm2(points[i] - last) > slack) continue;
+        const std::size_t next_forward = (i + 1) % count;
+        const std::size_t next_backward = (i + count - 1) % count;
+        int direction = 0;
+        if (!spans[next_forward].has_value() &&
+            split_solid_curve_distance(source, points[next_forward]) <= slack) {
+          direction = 1;
+        } else if (!spans[next_backward].has_value() &&
+                   split_solid_curve_distance(source, points[next_backward]) <= slack) {
+          direction = -1;
+        }
+        if (direction == 0) continue;
+        const auto advance = [count, direction](std::size_t index) {
+          return direction > 0 ? (index + 1) % count : (index + count - 1) % count;
+        };
+        std::size_t j = i;
+        std::size_t steps = 0;
+        const Point3d expected_end = starts_at_first ? last : first;
+        while (steps + 2 < count) {
+          const std::size_t next = advance(j);
+          if (spans[next].has_value() || (next < arcs.size() && arcs[next].has_value())) {
+            // The run may end on a point that already belongs to the next curve's
+            // span (the shared corner); accept it when it is the expected end.
+            if (norm2(points[next] - expected_end) <= slack) {
+              j = next;
+              ++steps;
+            }
+            break;
+          }
+          if (split_solid_curve_distance(source, points[next]) > slack) {
+            if (norm2(points[next] - expected_end) <= slack) {
+              j = next;
+              ++steps;
+            }
+            break;
+          }
+          j = next;
+          ++steps;
+        }
+        if (steps == 0) continue;
+        if (norm2(points[j] - expected_end) > slack) {
+          continue;
+        }
+        const std::size_t keep = count - steps + 1;
+        std::vector<Point3d> kept_points(keep);
+        std::vector<Point2d> kept_uv(keep);
+        std::vector<std::optional<NurbsCurve>> kept_spans(keep);
+        std::vector<std::optional<CurvedArcSpan>> kept_arcs;
+        if (arcs.size() == count) kept_arcs.assign(keep, std::nullopt);
+        // Collapse the run in the ring's own order. A ring that walks the chain
+        // backwards enters the run at its last curve end and leaves at the first,
+        // so the run's ring-order start is `j` (the far end of the walk), not `i`:
+        // rebuilding from `i` would reverse the ring and rotate the payload onto
+        // the wrong segments.
+        const std::size_t a = direction > 0 ? i : j;
+        const std::size_t b = direction > 0 ? j : i;
+        const bool a_is_first = norm2(points[a] - first) <= slack;
+        // Snap the collapsed endpoints onto the curve's own endpoints so both
+        // faces of the shared edge carry bit-identical corner points.
+        kept_points[0] = a_is_first ? first : last;
+        kept_uv[0] = uv[a];
+        kept_points[1] = a_is_first ? last : first;
+        kept_uv[1] = uv[b];
+        kept_spans[0] = a_is_first ? source : source.reversed();
+        if (!kept_arcs.empty()) kept_arcs[0] = arcs[a];
+        for (std::size_t m = 1; m < keep; ++m) {
+          const std::size_t tail = (b + (m - 1)) % count;
+          if (m >= 2) {
+            kept_points[m] = points[tail];
+            kept_uv[m] = uv[tail];
+          }
+          kept_spans[m] = spans[tail];
+          if (!kept_arcs.empty()) kept_arcs[m] = arcs[tail];
+        }
+        points = std::move(kept_points);
+        uv = std::move(kept_uv);
+        spans = std::move(kept_spans);
+        if (!kept_arcs.empty()) fragment.arc_spans[l] = std::move(kept_arcs);
+        fragment.curve_spans[l] = spans;
+        healed = true;
+      }
+      if (!healed && fragment.curve_spans[l].size() != points.size()) {
+        fragment.curve_spans[l] = spans;
+      }
+    }
   }
   return Result<void>{};
 }
@@ -419,6 +631,18 @@ inline void split_solid_canonicalize_all_arc_loop(std::vector<Point3d>& points,
 inline void split_solid_canonicalize_face(CurvedAssembledFace& face, double tolerance) {
   for (std::size_t l = 0; l < face.loops.size(); ++l) {
     if (l >= face.arc_spans.size() || l >= face.loops_uv.size()) continue;
+    // A rotated loop would slide an exact curve payload off its endpoints, so a
+    // loop that carries one keeps its caller order.
+    bool carries_curve = false;
+    if (l < face.curve_spans.size()) {
+      for (const std::optional<NurbsCurve>& span : face.curve_spans[l]) {
+        if (span.has_value()) {
+          carries_curve = true;
+          break;
+        }
+      }
+    }
+    if (carries_curve) continue;
     split_solid_canonicalize_all_arc_loop(face.loops[l], face.loops_uv[l], face.arc_spans[l],
                                           tolerance);
   }

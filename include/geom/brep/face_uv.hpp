@@ -559,6 +559,23 @@ inline bool face_uv_period_shift(double delta, double tolerance) {
   return std::fabs(turns - std::round(turns)) * turn <= tolerance;
 }
 
+// True when `edge` is carried by a NURBS curve. Such an edge is sampled from
+// the curve itself, so its first and last samples can sit within the welding
+// tolerance of the loop vertex without being bit-identical: the two adjacent
+// coedges then meet at one vertex but at two chart points. A curve whose
+// samples agree with the vertex within `tolerance` is a continuous chain even
+// when the chart coordinates differ by that much.
+inline bool face_uv_edge_is_nurbs(const Brep& brep, EdgeId edge) noexcept {
+  if (edge.is_null() || !brep.edge_alive(edge)) return false;
+  const Edge& record = brep.edge(edge);
+  if (record.curve == kNoGeometry ||
+      static_cast<std::size_t>(record.curve) >= brep.geometry().curves.size()) {
+    return false;
+  }
+  const NurbsCurve* nurbs = std::get_if<NurbsCurve>(&brep.geometry().curves[record.curve]);
+  return nurbs != nullptr && nurbs->is_valid();
+}
+
 inline Result<FaceUvLoop> face_uv_read_loop(const Brep& brep, FaceId face_id, LoopId loop_id,
                                             const Loop& loop, const FaceUvProjection& projection,
                                             double tolerance) {
@@ -654,7 +671,8 @@ inline Result<FaceUvLoop> face_uv_read_loop(const Brep& brep, FaceId face_id, Lo
                       face_uv_period_shift(raw[1] - previous_raw[1], kFaceUvAngleTolerance)) ||
                      (std::fabs(raw[0] - previous_raw[0]) <= kFaceUvAngleTolerance &&
                       std::fabs(raw[1] - previous_raw[1]) <= kFaceUvAngleTolerance) ||
-                     (projection.is_nurbs && position_junction)) {
+                     (projection.is_nurbs && position_junction) ||
+                     (position_junction && face_uv_edge_is_nurbs(brep, coedge.edge))) {
             continue;
           } else {
             return Error{Errc::invalid_topology, "face_loops_uv: coedge chain is not continuous",
@@ -706,7 +724,10 @@ inline Result<FaceUvLoop> face_uv_read_loop(const Brep& brep, FaceId face_id, Lo
   // Closure is judged in 3D: parameter periods are angles, not lengths, so a
   // uv comparison against `tolerance` would be meaningless on a cylinder and
   // would reject the torus seam, where u wraps by one full turn.
-  const double closure = std::max(tolerance, 1e-12 * extent);
+  // A cut chain that ends on this face closes to within the trace tolerance,
+  // not to floating point, so the closure bound is the same multiple of the
+  // welding tolerance the bounding-box sanity check uses.
+  const double closure = std::max(4.0 * tolerance, 1e-12 * extent);
   if (face_uv_distance(last_position, first_position) > closure) {
     return Error{Errc::numeric_failure, "face_loops_uv: loop is not closed", loop_id.index(), 0u};
   }

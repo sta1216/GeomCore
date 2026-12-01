@@ -110,7 +110,7 @@ jobs:
       - name: Configure
         run: cmake -S . -B build-bench -DGEOM_BUILD_BENCH=ON -DCMAKE_BUILD_TYPE=Release
       - name: Build benchmarks
-        run: cmake --build build-bench -j 4 --target geom_bench_m2 geom_bench_m1b geom_bench_m3c2 geom_bench_m3c3 geom_bench_m3c3b geom_bench_ssi geom_bench_m4c1 geom_bench_m4c3 geom_bench_m4c3b geom_bench_m4c3c geom_bench_m4d1 geom_bench_m4d2 geom_bench_m4d3 geom_bench_m4d4
+        run: cmake --build build-bench -j 4 --target geom_bench_m2 geom_bench_m1b geom_bench_m3c2 geom_bench_m3c3 geom_bench_m3c3b geom_bench_ssi geom_bench_m4c1 geom_bench_m4c3 geom_bench_m4c3b geom_bench_m4c3c geom_bench_m4d1 geom_bench_m4d2 geom_bench_m4d3 geom_bench_m4d4 geom_bench_m4d5
       - name: Run M2 benchmarks (QA-10, QA-11)
         run: ./build-bench/geom_bench_m2 | tee bench-m2.txt
       - name: Run M1b benchmarks (QA-1, QA-4)
@@ -135,6 +135,8 @@ jobs:
         run: set -o pipefail; ./build-bench/geom_bench_m4d3 | tee bench-m4d3.txt
       - name: Run M4d-4 NURBS section benchmark
         run: set -o pipefail; ./build-bench/geom_bench_m4d4 | tee bench-m4d4.txt
+      - name: Run M4d-5a NURBS plane-cut benchmark
+        run: set -o pipefail; ./build-bench/geom_bench_m4d5 | tee bench-m4d5.txt
       - name: Upload benchmark output
         if: always()
         uses: actions/upload-artifact@v4
@@ -153,3 +155,4 @@ jobs:
             bench-m4d2.txt
             bench-m4d3.txt
             bench-m4d4.txt
+            bench-m4d5.txt

@@ -183,7 +183,24 @@ NURBS curve splitter).
   quadrature. Arbitrarily trimmed NURBS faces (a trim curve that is neither a
   parameter line nor a rectilinear ring) still return `unsupported`.
 - No boolean, healing or offset operator accepts these solids as operands yet.
-  That is M4d-5 work.
+  That is M4d-5 work. M4d-5a has since landed the first half: a NURBS operand
+  may be cut by a plane-only operand, because each plane cut becomes one
+  degree-one NURBS chain carried on both neighbouring fragments, so the shared
+  edge keeps a single curve and the analytic operands keep their exact circle
+  healing. Curved cutters (cylinder, cone, sphere, torus) are still refused
+  against a NURBS operand, and so are closed NURBS cut chains; both are M4d-5b.
+
+M4d-5a residuals: a NURBS operand is cut only by plane operands (curved cutters
+are M4d-5b); the two faces of a cut build their chains from their own projection
+and are then matched by endpoint within `4*tolerance`, so a chain that clips
+differently on each side degrades to a polyline and the result can be refused by
+the assembler rather than silently kept; a loop mixing an exact arc span with a
+cut curve is healed by whichever span is engaged first; and the closed-chain
+guard is a safety net for M4d-5b because planar cutters never produce one. The
+supported tolerance window is `1e-4` to `1e-5`; at `1e-3` a clip against the
+spline wall can leave a fragment thinner than the membership band, and the
+boolean refuses with `fragment representative lies on the other solid` instead of
+guessing the sliver's body.
 
 ## Cost
 
@@ -217,3 +234,8 @@ tests and the benchmark use `1e-7` and assert `1e-6`.
   consumer gap; M4d-4.5 closed it with the shared chord sampler and ring
   snapping, so a spline-bounded prism now tessellates watertight and measures
   within `1e-7` of `detail::curved_solid_volume`.
+- M4d-5a closed the first boolean gap: such a prism now intersects a plane box,
+  measures within `7e-7` relative of the closed form (`bench_m4d5`: boolean
+  `2,869.749 / 3,098.937 / 3,447.730` ms, volume
+  `1,680.507 / 1,787.143 / 1,877.014` ms on six faces and twelve edges), and the
+  cut curve survives as one degree-one NURBS edge shared by both fragments.
