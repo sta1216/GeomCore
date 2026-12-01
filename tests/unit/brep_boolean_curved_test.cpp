@@ -2670,7 +2670,7 @@ TEST_CASE("brep: boolean_solid_curved QA corpus") {
   // Diagnosed rejections. The expected messages are the ones the driver
   // documents:
   //   cone     "boolean_solid_curved: cone operands only support plane cutters"
-  //   NURBS    "boolean_solid_curved: NURBS operands are not supported"
+  //   NURBS    "boolean_solid_curved: NURBS operands need a plane operand"
   //   tangent  "boolean_solid_curved: tangent face contact is not supported yet"
   //   coplanar "boolean_solid_curved: coplanar face contact is not supported yet"
   const geom::Brep cone =
@@ -2679,9 +2679,6 @@ TEST_CASE("brep: boolean_solid_curved QA corpus") {
           .value();
   const geom::Brep nurbs = make_nurbs_box(geom::Point3d{0.0, 0.0, 0.0},
                                           geom::Point3d{1.0, 1.0, 1.0}, tolerance);
-  const geom::Brep wide_box =
-      geom::make_box(geom::Point3d{-5.0, -5.0, -5.0}, geom::Point3d{5.0, 5.0, 5.0}, tolerance)
-          .value();
   // The box faces x = +-1 and y = +-1 are tangent to the unit cylinder.
   const geom::Brep tangent_box =
       geom::make_box(geom::Point3d{-1.0, -1.0, -1.0}, geom::Point3d{1.0, 1.0, 1.0}, tolerance)
@@ -2701,8 +2698,8 @@ TEST_CASE("brep: boolean_solid_curved QA corpus") {
   const std::array<RejectionCase, 4> rejections{{
       {"cone cylinder", &cone, &cylinder, geom::SolidBooleanOp::union_,
        "boolean_solid_curved: cone operands only support plane cutters"},
-      {"NURBS box", &nurbs, &wide_box, geom::SolidBooleanOp::union_,
-       "boolean_solid_curved: NURBS operands are not supported"},
+      {"NURBS box", &nurbs, &cylinder, geom::SolidBooleanOp::union_,
+       "boolean_solid_curved: NURBS operands need a plane operand"},
       {"tangent box", &tangent_box, &cylinder, geom::SolidBooleanOp::union_,
        "boolean_solid_curved: tangent face contact is not supported yet"},
       {"coplanar cap", &cylinder, &resting_box, geom::SolidBooleanOp::union_,

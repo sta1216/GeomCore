@@ -672,9 +672,7 @@ inline Result<FaceUvLoop> face_uv_read_loop(const Brep& brep, FaceId face_id, Lo
                      (std::fabs(raw[0] - previous_raw[0]) <= kFaceUvAngleTolerance &&
                       std::fabs(raw[1] - previous_raw[1]) <= kFaceUvAngleTolerance) ||
                      (projection.is_nurbs && position_junction) ||
-                     (position_junction && face_uv_edge_is_nurbs(brep, coedge.edge)) ||
-                     (std::fabs(raw[0] - previous_raw[0]) <= tolerance &&
-                      std::fabs(raw[1] - previous_raw[1]) <= tolerance)) {
+                     (position_junction && face_uv_edge_is_nurbs(brep, coedge.edge))) {
             continue;
           } else {
             return Error{Errc::invalid_topology, "face_loops_uv: coedge chain is not continuous",
