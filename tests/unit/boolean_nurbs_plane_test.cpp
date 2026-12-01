@@ -98,6 +98,7 @@ TEST_CASE("nurbs boolean: a plane box cuts the teardrop prism") {
   const geom::Result<geom::Brep> result =
       boolean(prism, box, geom::SolidBooleanOp::intersection, kTolerance);
   REQUIRE(result.has_value());
+
   REQUIRE(geom::validate_topology(result.value()).ok());
   const double area = geom::curved_profile_area(teardrop());
   CHECK(result.value().face_count() == 6u);

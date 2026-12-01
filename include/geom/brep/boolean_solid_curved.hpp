@@ -183,8 +183,9 @@ inline CurvedBooleanSurfaceGate curved_boolean_surface_gate(
     return CurvedBooleanSurfaceGate{true, nullptr};
   }
   if (std::holds_alternative<NurbsSurface>(surface)) {
-    return CurvedBooleanSurfaceGate{
-        false, "boolean_solid_curved: NURBS operands are not supported"};
+    // A NURBS patch enters the boolean only as the operand side: the driver
+    // pairs it with a plane-only partner (see the plane-operand gate below).
+    return CurvedBooleanSurfaceGate{true, nullptr};
   }
   if (std::get_if<Sphere3>(&surface) != nullptr) {
     return CurvedBooleanSurfaceGate{true, nullptr};
@@ -1681,6 +1682,21 @@ inline Result<std::vector<FaceId>> curved_boolean_operand_faces(const Brep& brep
   return faces;
 }
 
+// True when every face of `solid` stores a plane. A NURBS-walled operand is cut
+// by plane operands only in this slice (the cut curve is carried as one NURBS
+// curve per open chain on both fragments), so a curved partner is refused before
+// any cut work by `boolean_solid_curved`.
+inline bool curved_boolean_operand_is_planar(const Brep& brep, SolidId solid) {
+  for (const ShellId shell : brep.solid_shells(solid)) {
+    for (const FaceId id : brep.shell_faces(shell)) {
+      const Face& entity = brep.face(id);
+      if (entity.surface == kNoGeometry) return false;
+      if (std::get_if<Plane3>(&brep.geometry().surfaces[entity.surface]) == nullptr) return false;
+    }
+  }
+  return true;
+}
+
 // A whole-sphere operand rebuilt on the shared frame: `a` and `b` are new
 // single-solid documents and `a_solid` / `b_solid` name their solids.
 struct CurvedBooleanRebasedSpheres {
@@ -2104,6 +2120,26 @@ inline Result<CurvedBooleanResult> boolean_solid_curved(const Brep& a, SolidId a
       record_failure();
       return Error{Errc::unsupported,
                    "boolean_solid_curved: cone operands only support plane cutters", 0u, 0u};
+    }
+  }
+
+  // A NURBS-walled operand is cut by plane operands only in this slice. The cut
+  // curve is carried as one NURBS curve per open chain on both faces, which needs
+  // the partner's parameter rectangle to be a plane; a curved partner is deferred
+  // to M4d-5b. The test is on the operand faces, not on a particular overlapping
+  // pair, so a disjoint NURBS/cylinder boolean is refused too.
+  {
+    const auto has_nurbs = [](const std::vector<detail::CurvedBooleanFaceInfo>& infos) {
+      return std::any_of(infos.begin(), infos.end(),
+                         [](const detail::CurvedBooleanFaceInfo& info) {
+                           return std::get_if<NurbsSurface>(info.surface) != nullptr;
+                         });
+    };
+    if ((has_nurbs(infos_a) && !detail::curved_boolean_operand_is_planar(b, b_solid)) ||
+        (has_nurbs(infos_b) && !detail::curved_boolean_operand_is_planar(a, a_solid))) {
+      record_failure();
+      return Error{Errc::unsupported,
+                   "boolean_solid_curved: NURBS operands need a plane operand", 0u, 0u};
     }
   }
 
