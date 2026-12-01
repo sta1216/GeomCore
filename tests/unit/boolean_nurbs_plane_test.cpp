@@ -103,7 +103,7 @@ TEST_CASE("nurbs boolean: a plane box cuts the teardrop prism") {
   const double area = geom::curved_profile_area(teardrop());
   CHECK(result.value().face_count() == 6u);
   CHECK(relative_gap(volume_of(result.value()), area * 1.5) <= kVolumeGap);
-  CHECK(result.value().edge_count() <= 64u);
+  CHECK(result.value().edge_count() == 12u);
 }
 
 TEST_CASE("nurbs boolean: the difference keeps the upper half") {
@@ -198,4 +198,47 @@ TEST_CASE("nurbs boolean: a plane cutter never closes a cut chain") {
   // so the bound grows with the assembly tolerance just as the sweep case does.
   CHECK(relative_gap(volume.value(), area * 3.0 - 0.5) <=
         std::max(kVolumeGap, 20.0 * kTolerance));
+}
+
+TEST_CASE("nurbs boolean: a backwards-walked cut heals in ring order") {
+  // The healer collapses a loop run that follows one curve. A loop can enter the
+  // run at the curve's last point and walk it backwards; the collapsed ring must
+  // keep the loop's own winding, and the payload must be the curve in that
+  // direction. Rebuilding from the walk's start point reverses the ring, which
+  // silently flips a cap's area sign.
+  const geom::NurbsCurve chain(
+      1, {0.0, 0.0, 1.0, 2.0, 2.0},
+      {{0.0, 0.0, 0.0}, {1.0, 0.0, 0.0}, {2.0, 0.0, 0.0}}, {1.0, 1.0, 1.0});
+  REQUIRE(chain.is_valid());
+  geom::CurvedFragment fragment;
+  fragment.loops = {{{2.0, 0.0, 0.0}, {1.0, 0.0, 0.0}, {0.0, 0.0, 0.0}, {0.0, 1.0, 0.0}, {2.0, 1.0, 0.0}}};
+  fragment.loops_uv = {{{2.0, 0.0}, {1.0, 0.0}, {0.0, 0.0}, {0.0, 1.0}, {2.0, 1.0}}};
+
+  const auto area2 = [](const std::vector<geom::Point2d>& ring) {
+    double total = 0.0;
+    for (std::size_t i = 0; i < ring.size(); ++i) {
+      const geom::Point2d& a = ring[i];
+      const geom::Point2d& b = ring[(i + 1) % ring.size()];
+      total += a[0] * b[1] - b[0] * a[1];
+    }
+    return total;
+  };
+  const double before = area2(fragment.loops_uv[0]);
+
+  const geom::Result<void> healed =
+      geom::detail::split_solid_heal_fragment_curves(fragment, {chain}, 1e-9);
+  REQUIRE(healed.has_value());
+  REQUIRE(fragment.loops[0].size() == 4u);
+  REQUIRE(fragment.loops_uv[0].size() == 4u);
+  // The collapsed run is (2,0,0) -> (0,0,0) in ring order, i.e. the curve
+  // traversed backwards, so the collapsed corner is the curve's last point.
+  CHECK(fragment.loops[0][0][0] == doctest::Approx(2.0));
+  CHECK(fragment.loops[0][1][0] == doctest::Approx(0.0));
+  REQUIRE(fragment.curve_spans[0].size() == 4u);
+  REQUIRE(fragment.curve_spans[0][0].has_value());
+  const std::pair<double, double> domain = fragment.curve_spans[0][0]->domain();
+  CHECK(fragment.curve_spans[0][0]->eval(domain.first)[0] == doctest::Approx(2.0));
+  CHECK(fragment.curve_spans[0][0]->eval(domain.second)[0] == doctest::Approx(0.0));
+  // Winding is preserved: the healed ring must keep the sign of the original.
+  CHECK(area2(fragment.loops_uv[0]) * before > 0.0);
 }

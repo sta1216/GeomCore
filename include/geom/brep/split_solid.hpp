@@ -530,18 +530,25 @@ inline Result<void> split_solid_heal_fragment_curves(CurvedFragment& fragment,
         std::vector<std::optional<NurbsCurve>> kept_spans(keep);
         std::vector<std::optional<CurvedArcSpan>> kept_arcs;
         if (arcs.size() == count) kept_arcs.assign(keep, std::nullopt);
+        // Collapse the run in the ring's own order. A ring that walks the chain
+        // backwards enters the run at its last curve end and leaves at the first,
+        // so the run's ring-order start is `j` (the far end of the walk), not `i`:
+        // rebuilding from `i` would reverse the ring and rotate the payload onto
+        // the wrong segments.
+        const std::size_t a = direction > 0 ? i : j;
+        const std::size_t b = direction > 0 ? j : i;
+        const bool a_is_first = norm2(points[a] - first) <= slack;
         // Snap the collapsed endpoints onto the curve's own endpoints so both
         // faces of the shared edge carry bit-identical corner points.
-        kept_points[0] = starts_at_first ? first : last;
-        kept_uv[0] = uv[i];
-        kept_points[1] = starts_at_first ? last : first;
-        kept_uv[1] = uv[j];
-        kept_spans[0] = starts_at_first ? source : source.reversed();
-        if (!kept_arcs.empty()) kept_arcs[0] = arcs[i];
-        std::size_t tail = j;
+        kept_points[0] = a_is_first ? first : last;
+        kept_uv[0] = uv[a];
+        kept_points[1] = a_is_first ? last : first;
+        kept_uv[1] = uv[b];
+        kept_spans[0] = a_is_first ? source : source.reversed();
+        if (!kept_arcs.empty()) kept_arcs[0] = arcs[a];
         for (std::size_t m = 1; m < keep; ++m) {
+          const std::size_t tail = (b + (m - 1)) % count;
           if (m >= 2) {
-            tail = advance(tail);
             kept_points[m] = points[tail];
             kept_uv[m] = uv[tail];
           }

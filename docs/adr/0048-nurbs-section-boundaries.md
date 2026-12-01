@@ -190,6 +190,18 @@ NURBS curve splitter).
   healing. Curved cutters (cylinder, cone, sphere, torus) are still refused
   against a NURBS operand, and so are closed NURBS cut chains; both are M4d-5b.
 
+M4d-5a residuals: a NURBS operand is cut only by plane operands (curved cutters
+are M4d-5b); the two faces of a cut build their chains from their own projection
+and are then matched by endpoint within `4*tolerance`, so a chain that clips
+differently on each side degrades to a polyline and the result can be refused by
+the assembler rather than silently kept; a loop mixing an exact arc span with a
+cut curve is healed by whichever span is engaged first; and the closed-chain
+guard is a safety net for M4d-5b because planar cutters never produce one. The
+supported tolerance window is `1e-4` to `1e-5`; at `1e-3` a clip against the
+spline wall can leave a fragment thinner than the membership band, and the
+boolean refuses with `fragment representative lies on the other solid` instead of
+guessing the sliver's body.
+
 ## Cost
 
 Measured on this machine (Release, `/O2`, `GEOM_WERROR=ON`), `bench_m4d4`:

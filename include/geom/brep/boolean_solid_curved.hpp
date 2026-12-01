@@ -1390,10 +1390,9 @@ inline Result<NurbsCurve> curved_boolean_chain_curve(const CurvedBooleanFaceInfo
       Point2d clamped{uv[0], uv[1]};
       clamped[0] = std::max(face.u[0], std::min(face.u[1], clamped[0]));
       clamped[1] = std::max(face.v[0], std::min(face.v[1], clamped[1]));
-      const Result<Point3d> point = face_uv_eval(face.projection, clamped);
-      if (!point.has_value()) return point.error();
-      if (!points.empty() && norm2(points.back() - point.value()) <= tolerance) continue;
-      points.push_back(point.value());
+      const Point3d point = face_uv_eval(face.projection, clamped);
+      if (!points.empty() && norm2(points.back() - point) <= tolerance) continue;
+      points.push_back(point);
     }
   }
   if (points.size() < 2) {
@@ -1479,11 +1478,6 @@ inline std::vector<Point2d> curved_boolean_representatives(
     candidates.push_back(average);
   }
   return candidates;
-}
-
-inline Point2d curved_boolean_representative(const std::vector<std::vector<Point2d>>& loops) {
-  const std::vector<Point2d> candidates = curved_boolean_representatives(loops);
-  return candidates.empty() ? Point2d{0.0, 0.0} : candidates.front();
 }
 
 // Signed area of a loop's parameter polygon. Split fragments are produced in the
@@ -2281,15 +2275,23 @@ inline Result<CurvedBooleanResult> boolean_solid_curved(const Brep& a, SolidId a
   // the partner's parameter rectangle to be a plane; a curved partner is deferred
   // to M4d-5b. The test is on the operand faces, not on a particular overlapping
   // pair, so a disjoint NURBS/cylinder boolean is refused too.
+  //
+  // Supported tolerance window: the NURBS path is exercised at 1e-4 and 1e-5 in
+  // tests/unit/boolean_nurbs_plane_test.cpp and by bench_m4d5. Coarser tolerances
+  // are not supported: a clip against a spline wall can leave a fragment thinner
+  // than the membership band, and the boolean then refuses with "fragment
+  // representative lies on the other solid" rather than guessing its body.
+  //
+  // Known residuals of this slice (see ADR-0048): the two faces of a cut build
+  // their chains through their own projections and are matched by endpoint within
+  // 4*tolerance, so a chain that clips differently on each side falls back to a
+  // polyline and the assembler can refuse the result; a loop that mixes an exact
+  // arc span with a cut curve is healed by whichever span is engaged first.
   {
-    const auto has_nurbs = [](const std::vector<detail::CurvedBooleanFaceInfo>& infos) {
-      return std::any_of(infos.begin(), infos.end(),
-                         [](const detail::CurvedBooleanFaceInfo& info) {
-                           return std::get_if<NurbsSurface>(info.surface) != nullptr;
-                         });
-    };
-    if ((has_nurbs(infos_a) && !detail::curved_boolean_operand_is_planar(b, b_solid)) ||
-        (has_nurbs(infos_b) && !detail::curved_boolean_operand_is_planar(a, a_solid))) {
+    if ((detail::curved_boolean_has_nurbs(infos_a) &&
+         !detail::curved_boolean_operand_is_planar(b, b_solid)) ||
+        (detail::curved_boolean_has_nurbs(infos_b) &&
+         !detail::curved_boolean_operand_is_planar(a, a_solid))) {
       record_failure();
       return Error{Errc::unsupported,
                    "boolean_solid_curved: NURBS operands need a plane operand", 0u, 0u};
@@ -2664,7 +2666,11 @@ inline Result<CurvedBooleanResult> boolean_solid_curved(const Brep& a, SolidId a
               if (nurbs_chains) {
                 const Result<NurbsCurve> span =
                     detail::curved_boolean_chain_curve(face_a, kept, tolerance);
-                if (span.has_value()) cut_curves_a[ia].push_back(span.value());
+                if (!span.has_value()) {
+                  record_failure();
+                  return span.error();
+                }
+                cut_curves_a[ia].push_back(span.value());
               }
             }
           }
@@ -2685,7 +2691,11 @@ inline Result<CurvedBooleanResult> boolean_solid_curved(const Brep& a, SolidId a
               if (nurbs_chains) {
                 const Result<NurbsCurve> span =
                     detail::curved_boolean_chain_curve(face_b, kept, tolerance);
-                if (span.has_value()) cut_curves_b[ib].push_back(span.value());
+                if (!span.has_value()) {
+                  record_failure();
+                  return span.error();
+                }
+                cut_curves_b[ib].push_back(span.value());
               }
             }
           }
