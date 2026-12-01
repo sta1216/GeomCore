@@ -1,14 +1,9 @@
 // M4d-4 benchmark: curved-section extrusion end to end.
 //
-// Measures assembly and measurement of a prism whose section is a spline
-// teardrop (two quarter arcs and two cubic Bezier segments), checks the volume
-// against the closed-form value, and fails with exit code 2 when the geometry is
-// wrong.
-//
-// Tessellation is not measured: the tessellator still rejects NURBS edges that
-// are not degree-1 polylines and trimmed uv boundaries that are not rectilinear,
-// which is exactly what a NURBS-section solid has. That limitation is recorded in
-// docs/adr/0048-nurbs-section-boundaries.md.
+// Measures assembly, measurement and tessellation of a prism whose section is a
+// spline teardrop (two quarter arcs and two cubic Bezier segments), checks the
+// volume against the closed-form value and the mesh against the closed-surface
+// edge-use count, and fails with exit code 2 when the geometry is wrong.
 //
 // Build:  cmake -S . -B build-bench -DGEOM_BUILD_BENCH=ON -DGEOM_BUILD_TESTS=OFF \
 //              -DGEOM_WERROR=ON && cmake --build build-bench --config Release --target geom_bench_m4d4
@@ -18,11 +13,15 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
+#include <map>
+#include <utility>
 #include <vector>
 
 #include <geom/brep/curved_section.hpp>
 #include <geom/brep/detail/curved_volume.hpp>
+#include <geom/brep/tessellate.hpp>
 #include <geom/brep/topology.hpp>
 #include <geom/brep/validate.hpp>
 #include <geom/cgeom/curved_profile2.hpp>
@@ -38,6 +37,7 @@ constexpr int kSamples = 5;
 constexpr double kTolerance = 1e-7;
 constexpr double kVolumeTolerance = 1e-6;
 constexpr double kVolumeGap = 1e-6;
+constexpr double kTessellationDeflection = 1e-3;
 
 constexpr double kHalfPi = 1.5707963267948966192313216916398;
 
@@ -63,6 +63,24 @@ struct Stats {
 Stats summarize(std::array<double, kSamples> samples) {
   std::sort(samples.begin(), samples.end());
   return Stats{samples[0], samples[kSamples / 2], samples[kSamples - 1]};
+}
+
+// Every undirected mesh edge must be used by exactly two triangles.
+bool watertight(const TriMesh& mesh) {
+  std::map<std::pair<std::uint32_t, std::uint32_t>, int> uses;
+  for (const auto& triangle : mesh.triangles) {
+    for (int k = 0; k < 3; ++k) {
+      const std::uint32_t a = triangle[static_cast<std::size_t>(k)];
+      const std::uint32_t b = triangle[static_cast<std::size_t>((k + 1) % 3)];
+      if (a >= mesh.positions.size() || b >= mesh.positions.size()) return false;
+      uses[{std::min(a, b), std::max(a, b)}] += 1;
+    }
+  }
+  if (uses.empty()) return false;
+  for (const auto& [edge, count] : uses) {
+    if (count != 2) return false;
+  }
+  return true;
 }
 
 ProfileSegment arc_segment(const Point2d& start, const Point2d& end, const Point2d& center,
@@ -123,9 +141,12 @@ int run_workload(const char* name, double height) {
   const double expected = kSectionArea * height;
   std::array<double, kSamples> assemble{};
   std::array<double, kSamples> volume_samples{};
+  std::array<double, kSamples> tessellate_samples{};
   double measured = 0.0;
   std::size_t faces = 0;
   std::size_t edges = 0;
+  std::size_t triangle_count = 0;
+  std::size_t vertex_count = 0;
   for (int sample = 0; sample < kSamples; ++sample) {
     const auto start = Clock::now();
     const Result<Brep> solid =
@@ -156,12 +177,30 @@ int run_workload(const char* name, double height) {
       std::fprintf(stderr, "%s: volume %.12f, expected %.12f\n", name, measured, expected);
       return 2;
     }
+    TessellationOptions options;
+    options.deflection = kTessellationDeflection;
+    const auto tessellate_start = Clock::now();
+    const Result<TriMesh> mesh = tessellate(solid.value(), options);
+    tessellate_samples[sample] = seconds_since(tessellate_start);
+    if (!mesh) {
+      std::fprintf(stderr, "%s: tessellation failed: %s\n", name, mesh.error().message);
+      return 2;
+    }
+    if (mesh.value().triangles.empty() || !watertight(mesh.value())) {
+      std::fprintf(stderr, "%s: tessellation is not a watertight mesh\n", name);
+      return 2;
+    }
+    triangle_count = mesh.value().triangles.size();
+    vertex_count = mesh.value().positions.size();
   }
   const Stats a = summarize(assemble);
   const Stats v = summarize(volume_samples);
-  std::printf("%-22s assemble %.3f/%.3f/%.3f ms  volume %.3f/%.3f/%.3f ms  (%zu faces, %zu edges)\n",
-              name, a.min * 1e3, a.median * 1e3, a.max * 1e3, v.min * 1e3, v.median * 1e3,
-              v.max * 1e3, faces, edges);
+  const Stats t = summarize(tessellate_samples);
+  std::printf(
+      "%-22s assemble %.3f/%.3f/%.3f ms  volume %.3f/%.3f/%.3f ms  "
+      "tessellate %.3f/%.3f/%.3f ms  (%zu faces, %zu edges, %zu triangles, %zu vertices)\n",
+      name, a.min * 1e3, a.median * 1e3, a.max * 1e3, v.min * 1e3, v.median * 1e3, v.max * 1e3,
+      t.min * 1e3, t.median * 1e3, t.max * 1e3, faces, edges, triangle_count, vertex_count);
   std::printf("%-22s volume %.12f (expected %.12f)\n", name, measured, expected);
   return 0;
 }

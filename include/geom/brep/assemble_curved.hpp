@@ -14,6 +14,7 @@
 #include <vector>
 
 #include <geom/brep/detail/curve_polyline.hpp>
+#include <geom/brep/detail/nurbs_chord_sampling.hpp>
 #include <geom/brep/face_uv.hpp>
 #include <geom/brep/solid_editor.hpp>
 #include <geom/brep/topology.hpp>
@@ -462,10 +463,10 @@ inline bool assemble_curved_same_curve(const NurbsCurve& lhs, const NurbsCurve& 
 }
 
 // Samples a NURBS edge so that consecutive chords stay within `tolerance` of
-// the curve. Every knot inside the range is a sample; the deviating intervals
-// are then bisected in rounds so the density stays uniform, capped at 16384
-// samples in total. A round that would not fit the cap is skipped as a whole,
-// which keeps the coarse intervals evenly spread instead of spending the whole
+// the curve, through the shared chord sampler so tessellation and assembly
+// agree on the rule. The sample cap matches the sampler used by the curved
+// generators; a round that would not fit the cap is skipped as a whole, which
+// keeps the coarse intervals evenly spread instead of spending the whole
 // budget on the start of the curve.
 inline std::vector<Point3d> assemble_curved_sample_curve(const NurbsCurve& curve, double t0,
                                                          double t1, double tolerance) {
@@ -479,36 +480,8 @@ inline std::vector<Point3d> assemble_curved_sample_curve(const NurbsCurve& curve
     return samples;
   }
   constexpr std::size_t kMaxSamples = 16384u;
-  std::vector<double> parameters{t0};
-  for (double knot : curve.knots()) {
-    if (knot > t0 && knot < t1) parameters.push_back(knot);
-  }
-  parameters.push_back(t1);
-
-  const auto chord_deviates = [&curve, tolerance](double a, double b) {
-    const Point3d first = curve.eval(a);
-    const Point3d last = curve.eval(b);
-    const Point3d middle = curve.eval(0.5 * (a + b));
-    const Point3d chord_middle{0.5 * (first[0] + last[0]), 0.5 * (first[1] + last[1]),
-                               0.5 * (first[2] + last[2])};
-    const Vec3d deviation{middle[0] - chord_middle[0], middle[1] - chord_middle[1],
-                          middle[2] - chord_middle[2]};
-    return norm2(deviation) > tolerance && (b - a) > 1e-12;
-  };
-  for (;;) {
-    std::vector<std::size_t> failing;
-    for (std::size_t i = 0; i + 1u < parameters.size(); ++i) {
-      if (chord_deviates(parameters[i], parameters[i + 1u])) failing.push_back(i);
-    }
-    if (failing.empty() || parameters.size() + failing.size() > kMaxSamples) break;
-    for (auto it = failing.rbegin(); it != failing.rend(); ++it) {
-      const double a = parameters[*it];
-      const double b = parameters[*it + 1u];
-      parameters.insert(parameters.begin() + static_cast<std::ptrdiff_t>(*it) + 1,
-                        0.5 * (a + b));
-    }
-  }
-
+  const std::vector<double> parameters =
+      nurbs_chord_parameters(curve, t0, t1, tolerance, kMaxSamples);
   samples.reserve(parameters.size());
   for (double parameter : parameters) samples.push_back(curve.eval(parameter));
   return samples;

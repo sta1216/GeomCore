@@ -429,6 +429,45 @@ inline std::vector<Point2d> mass_simplify_rectilinear_ring(const std::vector<Poi
   return result.size() >= 3u ? result : points;
 }
 
+// Snaps the ring samples of a rectilinear trimmed boundary onto the ring's own
+// bounding box lines. A curved trim edge lifts onto a line of constant u or v
+// only up to the projection tolerance, so its samples can miss the box line by
+// more than the exact collinearity test used below. The snap moves a coordinate
+// only when it is within `tolerance` of one of that axis' box lines and the box
+// is wider than the tolerance; a ring thinner than the projection tolerance is
+// left alone rather than being collapsed onto one line. `tolerance` is a
+// parameter-space bound: a trim that is only approximately rectilinear within it
+// is squared off instead of refused, so the measured volume can carry the surface
+// sag over that parameter offset. That sag is part of the trimmed-quadrature
+// error the deflection already budgets, not an extra source of it.
+inline void mass_snap_rectilinear_ring(std::vector<Point2d>& points, double tolerance) {
+  if (points.size() < 3u || !(tolerance > 0.0)) return;
+  double u_min = points.front()[0];
+  double u_max = u_min;
+  double v_min = points.front()[1];
+  double v_max = v_min;
+  for (const Point2d& point : points) {
+    u_min = std::min(u_min, point[0]);
+    u_max = std::max(u_max, point[0]);
+    v_min = std::min(v_min, point[1]);
+    v_max = std::max(v_max, point[1]);
+  }
+  const bool snap_u = (u_max - u_min) > tolerance;
+  const bool snap_v = (v_max - v_min) > tolerance;
+  for (Point2d& point : points) {
+    if (snap_u && std::fabs(point[0] - u_min) <= tolerance) {
+      point[0] = u_min;
+    } else if (snap_u && std::fabs(point[0] - u_max) <= tolerance) {
+      point[0] = u_max;
+    }
+    if (snap_v && std::fabs(point[1] - v_min) <= tolerance) {
+      point[1] = v_min;
+    } else if (snap_v && std::fabs(point[1] - v_max) <= tolerance) {
+      point[1] = v_max;
+    }
+  }
+}
+
 template <class Surface>
 inline Result<void> mass_add_trimmed_face(const Brep& brep, FaceId id, const Surface& surface,
                                           const MassPropertiesOptions& options,
@@ -450,12 +489,13 @@ inline Result<void> mass_add_trimmed_face(const Brep& brep, FaceId id, const Sur
   std::vector<TrimmedBoundary> simplified;
   simplified.reserve(boundaries.value().size());
   for (const TrimmedBoundary& boundary : boundaries.value()) {
-    if (!tessellate_ring_rectilinear(boundary.points)) {
+    TrimmedBoundary domain = boundary;
+    mass_snap_rectilinear_ring(domain.points, options.curved_sampling_deflection);
+    if (!tessellate_ring_rectilinear(domain.points)) {
       return Error{Errc::unsupported,
                    "mass_properties: trimmed curved face boundary is not rectilinear", id.index(),
                    0u};
     }
-    TrimmedBoundary domain = boundary;
     domain.points = mass_simplify_rectilinear_ring(domain.points);
     domain.arcs.assign(domain.points.size(), std::nullopt);
     simplified.push_back(std::move(domain));
@@ -779,7 +819,7 @@ inline Result<void> mass_add_planar_face(const Brep& brep, FaceId id, const Plan
       moment_bb /= 12.0;
       moment_ab /= 24.0;
 
-      // ∫ x dA and ∫ x⊗x dA in the local accumulation frame.
+      // ∮ x dA and ∮ x⊗x dA in the local accumulation frame.
       Vec3d first_moment =
           u_axis * moment_a + v_axis * moment_b + outward * (local_distance * area);
       double second_moment[3][3]{};

@@ -280,18 +280,35 @@ inline Result<curved_section_shape> curved_section_build(const PlaneFrame& frame
   return shape;
 }
 
-// One planar cap: the loop runs counter-clockwise for the caller's winding, and
-// `reversed` tells the assembler to flip the plane normal for the far cap. Every
-// loop point carries the curve of the segment that leaves it, so a reversed loop
-// pairs point j with curve (count - 1 - j).
+// The plane that faces the other way out of the solid: the base cap of an
+// extrusion and the lower cap of a loft store this plane so that every cap keeps
+// its stored surface normal pointing out of the solid.
+inline Plane3 curved_section_opposite_plane(const Plane3& plane) noexcept {
+  return Plane3{Vec3d{-plane.normal[0], -plane.normal[1], -plane.normal[2]}, -plane.offset};
+}
+
+inline std::vector<Point2d> curved_section_cap_uv(const PlaneFrame& frame,
+                                                  const std::vector<Point3d>& points) {
+  std::vector<Point2d> uv;
+  uv.reserve(points.size());
+  for (const Point3d& point : points) uv.push_back(plane_frame_to_2d(frame, point));
+  return uv;
+}
+
+// One planar cap: the loop runs counter-clockwise about the stored plane normal,
+// which is the cap's outward direction, and the base cap walks the section
+// backwards (`backwards`) so that neighbouring faces share every edge in
+// opposite directions. The loop is never marked reversed: the mass and volume
+// integrators read a cap's signed loop area in the stored plane's frame, so the
+// stored plane must already be the outward one.
 inline CurvedAssembledFace curved_section_cap_face(const std::vector<Point3d>& points,
                                                    const std::vector<Point2d>& uv,
                                                    const std::vector<NurbsCurve>& curves,
-                                                   const Plane3& plane, bool reversed) {
+                                                   const Plane3& plane, bool backwards) {
   const std::size_t count = points.size();
   CurvedAssembledFace face;
   face.surface = plane;
-  face.reversed = reversed;
+  face.reversed = false;
   face.loops.resize(1);
   face.loops_uv.resize(1);
   face.curve_spans.resize(1);
@@ -299,8 +316,8 @@ inline CurvedAssembledFace curved_section_cap_face(const std::vector<Point3d>& p
   face.loops_uv[0].reserve(count);
   face.curve_spans[0].resize(count);
   for (std::size_t j = 0; j < count; ++j) {
-    const std::size_t p = reversed ? (count - j) % count : j;
-    const std::size_t q = reversed ? count - 1 - j : j;
+    const std::size_t p = backwards ? (count - j) % count : j;
+    const std::size_t q = backwards ? count - 1 - j : j;
     face.loops[0].push_back(points[p]);
     face.loops_uv[0].push_back(uv[p]);
     face.curve_spans[0][j] = curves[q];
@@ -407,9 +424,10 @@ inline bool curved_section_same_structure(const NurbsCurve& lhs, const NurbsCurv
 }  // namespace detail
 
 // Extrudes a closed curved section along its plane normal. The section is
-// normalised to counter-clockwise winding first; the base cap carries the
-// caller's curve direction and is marked reversed so its outward normal is
-// -normal, the top cap runs the lifted curves in their natural direction.
+// normalised to counter-clockwise winding first; the base cap stores the
+// opposite plane (its outward normal), walks the section backwards and is never
+// marked reversed, the top cap runs the lifted curves in their natural direction
+// on the section plane.
 inline Result<Brep> extrude_curved_profile(const Plane3& plane, const CurvedProfile2d& profile,
                                            double height, double tolerance) {
   if (!(tolerance > 0.0) || !std::isfinite(tolerance)) {
@@ -447,10 +465,14 @@ inline Result<Brep> extrude_curved_profile(const Plane3& plane, const CurvedProf
 
   const Plane3 base_plane = plane_frame_plane(frame.value());
   const Plane3 top_plane{frame.value().normal, base_plane.offset + height};
+  const Plane3 back_plane = detail::curved_section_opposite_plane(base_plane);
+  const Result<PlaneFrame> back_frame = make_plane_frame(back_plane);
+  if (!back_frame.has_value()) return back_frame.error();
   std::vector<CurvedAssembledFace> faces;
   faces.reserve(2 + section.curves.size());
-  faces.push_back(detail::curved_section_cap_face(section.points3, section.points, section.curves,
-                                                  base_plane, true));
+  faces.push_back(detail::curved_section_cap_face(
+      section.points3, detail::curved_section_cap_uv(back_frame.value(), section.points3),
+      section.curves, back_plane, true));
   faces.push_back(detail::curved_section_cap_face(top_points, section.points, top_curves, top_plane,
                                                   false));
   for (std::size_t i = 0; i < section.curves.size(); ++i) {
@@ -516,14 +538,18 @@ inline Result<Brep> loft_curved_sections(const Plane3& start_plane,
     }
   }
 
+  const Plane3 lower_plane = plane_frame_plane(*lower_frame);
+  const Plane3 upper_plane = plane_frame_plane(*upper_frame);
+  const Plane3 back_plane = detail::curved_section_opposite_plane(lower_plane);
+  const Result<PlaneFrame> back_frame = make_plane_frame(back_plane);
+  if (!back_frame.has_value()) return back_frame.error();
   std::vector<CurvedAssembledFace> faces;
   faces.reserve(2 + lower.value().curves.size());
-  faces.push_back(detail::curved_section_cap_face(lower.value().points3, lower.value().points,
-                                                  lower.value().curves,
-                                                  plane_frame_plane(*lower_frame), true));
+  faces.push_back(detail::curved_section_cap_face(
+      lower.value().points3, detail::curved_section_cap_uv(back_frame.value(), lower.value().points3),
+      lower.value().curves, back_plane, true));
   faces.push_back(detail::curved_section_cap_face(upper.value().points3, upper.value().points,
-                                                  upper.value().curves,
-                                                  plane_frame_plane(*upper_frame), false));
+                                                  upper.value().curves, upper_plane, false));
   for (std::size_t i = 0; i < lower.value().curves.size(); ++i) {
     faces.push_back(detail::curved_section_wall_face(
         lower.value().curves[i], upper.value().curves[i],
