@@ -672,7 +672,9 @@ inline Result<FaceUvLoop> face_uv_read_loop(const Brep& brep, FaceId face_id, Lo
                      (std::fabs(raw[0] - previous_raw[0]) <= kFaceUvAngleTolerance &&
                       std::fabs(raw[1] - previous_raw[1]) <= kFaceUvAngleTolerance) ||
                      (projection.is_nurbs && position_junction) ||
-                     (position_junction && face_uv_edge_is_nurbs(brep, coedge.edge))) {
+                     (position_junction && face_uv_edge_is_nurbs(brep, coedge.edge)) ||
+                     (std::fabs(raw[0] - previous_raw[0]) <= tolerance &&
+                      std::fabs(raw[1] - previous_raw[1]) <= tolerance)) {
             continue;
           } else {
             return Error{Errc::invalid_topology, "face_loops_uv: coedge chain is not continuous",
@@ -724,7 +726,10 @@ inline Result<FaceUvLoop> face_uv_read_loop(const Brep& brep, FaceId face_id, Lo
   // Closure is judged in 3D: parameter periods are angles, not lengths, so a
   // uv comparison against `tolerance` would be meaningless on a cylinder and
   // would reject the torus seam, where u wraps by one full turn.
-  const double closure = std::max(tolerance, 1e-12 * extent);
+  // A cut chain that ends on this face closes to within the trace tolerance,
+  // not to floating point, so the closure bound is the same multiple of the
+  // welding tolerance the bounding-box sanity check uses.
+  const double closure = std::max(4.0 * tolerance, 1e-12 * extent);
   if (face_uv_distance(last_position, first_position) > closure) {
     return Error{Errc::numeric_failure, "face_loops_uv: loop is not closed", loop_id.index(), 0u};
   }

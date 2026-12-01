@@ -1343,6 +1343,27 @@ inline void curved_boolean_unify_cut_curves(std::vector<std::vector<NurbsCurve>>
   }
 }
 
+// True when any face of the operand is a NURBS patch, i.e. when the cut chains of
+// this pair have to be carried as NURBS edges instead of plain polylines.
+inline bool curved_boolean_has_nurbs(const std::vector<CurvedBooleanFaceInfo>& infos) noexcept {
+  return std::any_of(infos.begin(), infos.end(), [](const CurvedBooleanFaceInfo& info) {
+    return info.surface != nullptr && std::get_if<NurbsSurface>(info.surface) != nullptr;
+  });
+}
+
+// True when a clipped chain starts and ends on the same point, i.e. when the cut
+// is a closed loop. Such a loop is refused: the payload would need a closed curve
+// and a seam vertex that neither operand owns.
+inline bool curved_boolean_chain_is_closed(const CurvedBooleanFaceInfo& face,
+                                           const std::vector<Point2d>& chain,
+                                           double tolerance) noexcept {
+  if (chain.size() < 4u) return false;
+  const Point3d first = face_uv_eval(face.projection, chain.front());
+  const Point3d last = face_uv_eval(face.projection, chain.back());
+  const double slack = std::max(8.0 * tolerance, 1e-12);
+  return norm2(first - last) <= slack;
+}
+
 inline Result<NurbsCurve> curved_boolean_chain_curve(const CurvedBooleanFaceInfo& face,
                                                      const std::vector<Point2d>& chain,
                                                      double tolerance) {
@@ -1361,7 +1382,15 @@ inline Result<NurbsCurve> curved_boolean_chain_curve(const CurvedBooleanFaceInfo
     for (std::size_t step = 0; step < steps; ++step) {
       const double t = static_cast<double>(step) / static_cast<double>(steps);
       const Point2d uv{from[0] + (to[0] - from[0]) * t, from[1] + (to[1] - from[1]) * t};
-      const Result<Point3d> point = face_uv_eval(face.projection, uv);
+      // A clipped chain can end a chord error outside this face's chart: the
+      // trace stops where the other surface ends, not exactly on this face's
+      // boundary. Clamping back into the chart puts such an endpoint on the
+      // boundary edge, so the fragment loop that closes through that edge stays
+      // closed instead of missing by the chord error.
+      Point2d clamped{uv[0], uv[1]};
+      clamped[0] = std::max(face.u[0], std::min(face.u[1], clamped[0]));
+      clamped[1] = std::max(face.v[0], std::min(face.v[1], clamped[1]));
+      const Result<Point3d> point = face_uv_eval(face.projection, clamped);
       if (!point.has_value()) return point.error();
       if (!points.empty() && norm2(points.back() - point.value()) <= tolerance) continue;
       points.push_back(point.value());
@@ -1381,16 +1410,18 @@ inline Result<NurbsCurve> curved_boolean_chain_curve(const CurvedBooleanFaceInfo
   return NurbsCurve(1, std::move(knots), std::move(points), std::move(weights));
 }
 
-// A representative point of a fragment, in the face's parameter domain.
-// The centroid of the largest triangulation triangle is used rather than the
-// first ear: a near-degenerate first ear (three nearly collinear ring vertices,
-// common where a healed cut arc runs into a fragment) has its centroid on the
-// fragment's border, which would classify the fragment by the surface it lies on
-// instead of by its body. The whole fragment is triangulated, holes included, so
-// a ring-shaped fragment is represented by a point in its band rather than by a
-// point of the hole. `split_solid_by_plane` documents the same failure mode and
-// makes the same choice.
-inline Point2d curved_boolean_representative(const std::vector<std::vector<Point2d>>& loops) {
+// Candidate representative points of a fragment, in the face's parameter domain,
+// ordered by how far inside the fragment they sit. The incenters of the
+// triangulation triangles are ranked by inradius rather than by area: a thin ear
+// (three nearly collinear ring vertices, common where a healed cut arc runs into
+// a fragment) has an area centroid on the fragment's border, and a point that
+// close to the border is classified by the surface it touches instead of by the
+// body it belongs to. A ring-shaped fragment is represented by a point in its
+// band because the whole fragment is triangulated, holes included.
+// The first candidate that classifies cleanly is used; `split_solid_by_plane`
+// documents the same failure mode and makes a similar choice.
+inline std::vector<Point2d> curved_boolean_representatives(
+    const std::vector<std::vector<Point2d>>& loops) {
   Polygon2d polygon;
   polygon.ring_starts.push_back(0u);
   for (const std::vector<Point2d>& loop : loops) {
@@ -1399,39 +1430,60 @@ inline Point2d curved_boolean_representative(const std::vector<std::vector<Point
   }
   const std::vector<Point2d>& ring = polygon.vertices;
   const Triangulation2 triangulation = triangulate_polygon2(polygon);
-  Point2d representative{0.0, 0.0};
-  bool have = false;
+  struct CurvedBooleanProbe {
+    double inradius = 0.0;
+    Point2d point{};
+  };
+  std::vector<CurvedBooleanProbe> probes;
   if (triangulation.ok && !triangulation.triangles.empty()) {
-    double best_area = -1.0;
+    probes.reserve(triangulation.triangles.size());
     for (const std::array<std::uint32_t, 3>& triangle : triangulation.triangles) {
       const Point2d& a = ring[triangle[0]];
       const Point2d& b = ring[triangle[1]];
       const Point2d& c = ring[triangle[2]];
-      const double area = std::abs((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]));
-      if (area <= best_area) continue;
-      best_area = area;
-      representative = Point2d{0.0, 0.0};
-      for (const std::uint32_t index : triangle) {
-        representative[0] += ring[index][0];
-        representative[1] += ring[index][1];
-      }
-      representative[0] *= (1.0 / 3.0);
-      representative[1] *= (1.0 / 3.0);
-      have = true;
+      const double area2 =
+          std::abs((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]));
+      const double side_a = std::hypot(c[0] - b[0], c[1] - b[1]);
+      const double side_b = std::hypot(a[0] - c[0], a[1] - c[1]);
+      const double side_c = std::hypot(b[0] - a[0], b[1] - a[1]);
+      const double perimeter = side_a + side_b + side_c;
+      if (!(perimeter > 0.0)) continue;
+      CurvedBooleanProbe probe;
+      probe.inradius = area2 / perimeter;
+      probe.point = Point2d{(side_a * a[0] + side_b * b[0] + side_c * c[0]) / perimeter,
+                            (side_a * a[1] + side_b * b[1] + side_c * c[1]) / perimeter};
+      probes.push_back(probe);
     }
   }
-  if (!have && !loops.empty()) {
+  std::stable_sort(probes.begin(), probes.end(),
+                   [](const CurvedBooleanProbe& left, const CurvedBooleanProbe& right) {
+                     return left.inradius > right.inradius;
+                   });
+  std::vector<Point2d> candidates;
+  constexpr std::size_t kMaxCandidates = 16u;
+  for (const CurvedBooleanProbe& probe : probes) {
+    if (candidates.size() >= kMaxCandidates) break;
+    candidates.push_back(probe.point);
+  }
+  if (candidates.empty() && !loops.empty()) {
+    Point2d average{0.0, 0.0};
     for (const Point2d& point : loops.front()) {
-      representative[0] += point[0];
-      representative[1] += point[1];
+      average[0] += point[0];
+      average[1] += point[1];
     }
     if (!loops.front().empty()) {
       const double inverse = 1.0 / static_cast<double>(loops.front().size());
-      representative[0] *= inverse;
-      representative[1] *= inverse;
+      average[0] *= inverse;
+      average[1] *= inverse;
     }
+    candidates.push_back(average);
   }
-  return representative;
+  return candidates;
+}
+
+inline Point2d curved_boolean_representative(const std::vector<std::vector<Point2d>>& loops) {
+  const std::vector<Point2d> candidates = curved_boolean_representatives(loops);
+  return candidates.empty() ? Point2d{0.0, 0.0} : candidates.front();
 }
 
 // Signed area of a loop's parameter polygon. Split fragments are produced in the
@@ -2463,6 +2515,10 @@ inline Result<CurvedBooleanResult> boolean_solid_curved(const Brep& a, SolidId a
   // SSI sample.
   std::vector<std::vector<NurbsCurve>> cut_curves_a(infos_a.size());
   std::vector<std::vector<NurbsCurve>> cut_curves_b(infos_b.size());
+  // Closed cut chains are refused below: carrying one would need a closed NURBS
+  // payload plus a seam vertex that neither operand owns.
+  const bool nurbs_chains =
+      detail::curved_boolean_has_nurbs(infos_a) || detail::curved_boolean_has_nurbs(infos_b);
 
 
   for (std::size_t ia = 0; ia < infos_a.size(); ++ia) {
@@ -2593,11 +2649,23 @@ inline Result<CurvedBooleanResult> boolean_solid_curved(const Brep& a, SolidId a
           for (std::vector<Point2d>& piece : detail::curved_boolean_clip_pair(
                    face_a, chain, face_b, snap_circle, tolerance)) {
             const std::vector<Point2d> kept = piece;
+            if (nurbs_chains &&
+                detail::curved_boolean_chain_is_closed(face_a, kept, tolerance)) {
+              record_failure();
+              return Error{Errc::unsupported,
+                           "boolean_solid_curved: closed NURBS cut chains are not supported yet",
+                           face_a.id.index(), 0u};
+            }
             if (detail::curved_boolean_push_cut(cuts_a[ia], std::move(piece), tolerance)) {
               ++report.cuts;
-              const Result<NurbsCurve> span =
-                  detail::curved_boolean_chain_curve(face_a, kept, tolerance);
-              if (span.has_value()) cut_curves_a[ia].push_back(span.value());
+              // Only a NURBS operand needs the curve payload: the analytic
+              // operands keep their exact circle healing, which a degree-one
+              // chain would replace with a polyline.
+              if (nurbs_chains) {
+                const Result<NurbsCurve> span =
+                    detail::curved_boolean_chain_curve(face_a, kept, tolerance);
+                if (span.has_value()) cut_curves_a[ia].push_back(span.value());
+              }
             }
           }
         }
@@ -2605,11 +2673,20 @@ inline Result<CurvedBooleanResult> boolean_solid_curved(const Brep& a, SolidId a
           for (std::vector<Point2d>& piece : detail::curved_boolean_clip_pair(
                    face_b, chain, face_a, snap_circle, tolerance)) {
             const std::vector<Point2d> kept = piece;
+            if (nurbs_chains &&
+                detail::curved_boolean_chain_is_closed(face_b, kept, tolerance)) {
+              record_failure();
+              return Error{Errc::unsupported,
+                           "boolean_solid_curved: closed NURBS cut chains are not supported yet",
+                           face_b.id.index(), 0u};
+            }
             if (detail::curved_boolean_push_cut(cuts_b[ib], std::move(piece), tolerance)) {
               ++report.cuts;
-              const Result<NurbsCurve> span =
-                  detail::curved_boolean_chain_curve(face_b, kept, tolerance);
-              if (span.has_value()) cut_curves_b[ib].push_back(span.value());
+              if (nurbs_chains) {
+                const Result<NurbsCurve> span =
+                    detail::curved_boolean_chain_curve(face_b, kept, tolerance);
+                if (span.has_value()) cut_curves_b[ib].push_back(span.value());
+              }
             }
           }
         }
@@ -2682,21 +2759,41 @@ inline Result<CurvedBooleanResult> boolean_solid_curved(const Brep& a, SolidId a
           return healed.error();
         }
 
-        const Point2d representative =
-            detail::curved_boolean_representative(fragment.loops_uv);
-        const Point3d point = detail::face_uv_eval(info.projection, representative);
-        const Result<bool> inside = point_in_tessellation(other, point, tolerance);
-        if (!inside.has_value()) {
-          if (inside.error().code == Errc::numeric_failure) {
-            record_failure();
-            return Error{Errc::numeric_failure,
-                         "boolean_solid_curved: fragment representative lies on the other solid",
-                         info.id.index(), 0u};
+        // Classification is a numeric membership test, so a probe point that
+        // lands on the other body's shell is ambiguous. Walk the fragment's
+        // candidates from the deepest inradius inward and take the first answer.
+        bool classified = false;
+        bool other_in = false;
+        for (const Point2d& candidate : detail::curved_boolean_representatives(fragment.loops_uv)) {
+          // The probe is a numeric membership test with an on-surface band. A
+          // fragment that grazes the other body starts out entirely inside that
+          // band, so the band is narrowed until the point falls clearly to one
+          // side; the geometry does not change, only the question gets sharper.
+          bool done = false;
+          for (const double band : {tolerance, 0.25 * tolerance, 0.0625 * tolerance}) {
+            const Result<bool> probe = point_in_tessellation(
+                other, detail::face_uv_eval(info.projection, candidate), band);
+            if (probe.has_value()) {
+              classified = true;
+              other_in = probe.value();
+              done = true;
+              break;
+            }
+            if (probe.error().code != Errc::numeric_failure) {
+              record_failure();
+              return probe.error();
+            }
           }
-          record_failure();
-          return inside.error();
+          if (done) {
+            break;
+          }
         }
-        const bool other_in = inside.value();
+        if (!classified) {
+          record_failure();
+          return Error{Errc::numeric_failure,
+                       "boolean_solid_curved: fragment representative lies on the other solid",
+                       info.id.index(), 0u};
+        }
         const bool keep_plus =
             from_a ? detail::solid_boolean_member(false, other_in, op)
                    : detail::solid_boolean_member(other_in, false, op);
