@@ -286,6 +286,13 @@ git commit -m "docs(brep): record NURBS plane-cut booleans"
 | 4 | `ae6b2fd` | `nurbs boolean:*` 7 cases / 51 assertions green; `curved boolean: torus*` and the NURBS gate test 11 / 244 green |
 | 5 | this commit | bench `boolean 2,869.749/3,098.937/3,447.730 ms`, `volume 1,680.507/1,787.143/1,877.014 ms`, six faces / twelve edges; Release gate `1,314 cases / 687,864 assertions, 0 failed, 0 skipped, exit 0` |
 
+## Implementation deviations (recorded after review)
+
+- Closed chains are detected on each *clipped* chain piece (`curved_boolean_chain_is_closed`, first/last 3D points within `max(8*tolerance, 1e-12)`), not on a raw `SsiCurve::closed`. Planar cutters meet a cap in open segments, so the guard cannot be reached through the public API; it is a safety net for the curved cutters of M4d-5b and is documented as such.
+- The coarse-tolerance representative is not a centroid inset: candidates are triangulation incenters ranked by inradius, and each is retried with the membership band narrowed to `tolerance`, `tolerance/4`, `tolerance/16`.
+- No classification-deflection cap was added. At `1e-5` the bench completes in seconds, so the cap has no consumer yet.
+- Review follow-up: the healer rebuilt a backwards-walked run from the walk's start, which reversed the ring and moved the payload onto the wrong segments; `cad2279` rebuilds the collapsed edge from the run's ring-order start and adds `nurbs boolean: a backwards-walked cut heals in ring order`.
+- Supported tolerance window is `1e-4` to `1e-5`; `1e-3` is refused rather than guessed (documented in the header and ADR-0048).
 ## Self-Review
 
 - Spec coverage: operand gate (Task 2), degree-1 cut curve payload (Task 3), healing skip (Task 3), closed chains (Task 4), flipped NURBS fragments (Task 3), representative robustness and classification cost (Task 4), bench/docs/gate (Task 5). Non-goals stay out.
