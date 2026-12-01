@@ -29,10 +29,10 @@ inline namespace v1 {
 //
 // The volume, centroid and inertia tensor are surface integrals obtained from the
 // divergence theorem:
-//   V   = (1/3)  ∮ x·n dA
-//   C   = (1/(4V)) ∮ x (x·n) dA
-//   I_O = ∮ (|x|² 1 - x⊗x) (x·n) / 5 dA,  I_C = I_O - V (|C|² 1 - C⊗C)
-// The (x·n) factor is folded into the element area, so the integrals are
+//   V   = (1/3)  鈭?x路n dA
+//   C   = (1/(4V)) 鈭?x (x路n) dA
+//   I_O = 鈭?(|x|虏 1 - x鈯梮) (x路n) / 5 dA,  I_C = I_O - V (|C|虏 1 - C鈯桟)
+// The (x路n) factor is folded into the element area, so the integrals are
 // orientation-sensitive: reversed faces flip the sign of dA.
 //
 // Every shell must be flagged closed (otherwise Errc::not_closed), and the
@@ -95,8 +95,8 @@ namespace detail {
 
 struct MassIntegrals {
   double volume = 0.0;
-  Vec3d first{};  // ∮ x (x·n) dA
-  double second[3][3]{};  // I_O = ∮ (|x|² 1 - x⊗x) (x·n) dA
+  Vec3d first{};  // 鈭?x (x路n) dA
+  double second[3][3]{};  // I_O = 鈭?(|x|虏 1 - x鈯梮) (x路n) dA
 };
 
 struct MassUvDomain {
@@ -429,6 +429,41 @@ inline std::vector<Point2d> mass_simplify_rectilinear_ring(const std::vector<Poi
   return result.size() >= 3u ? result : points;
 }
 
+// Snaps the ring samples of a rectilinear trimmed boundary onto the ring's own
+// bounding box lines. A curved trim edge lifts onto a line of constant u or v
+// only up to the projection tolerance, so its samples can miss the box line by
+// more than the exact collinearity test used below. The snap moves a coordinate
+// only when it is within `tolerance` of one of that axis' box lines and the box
+// is wider than the tolerance; a ring thinner than the projection tolerance is
+// left alone rather than being collapsed onto one line.
+inline void mass_snap_rectilinear_ring(std::vector<Point2d>& points, double tolerance) {
+  if (points.size() < 3u || !(tolerance > 0.0)) return;
+  double u_min = points.front()[0];
+  double u_max = u_min;
+  double v_min = points.front()[1];
+  double v_max = v_min;
+  for (const Point2d& point : points) {
+    u_min = std::min(u_min, point[0]);
+    u_max = std::max(u_max, point[0]);
+    v_min = std::min(v_min, point[1]);
+    v_max = std::max(v_max, point[1]);
+  }
+  const bool snap_u = (u_max - u_min) > tolerance;
+  const bool snap_v = (v_max - v_min) > tolerance;
+  for (Point2d& point : points) {
+    if (snap_u && std::fabs(point[0] - u_min) <= tolerance) {
+      point[0] = u_min;
+    } else if (snap_u && std::fabs(point[0] - u_max) <= tolerance) {
+      point[0] = u_max;
+    }
+    if (snap_v && std::fabs(point[1] - v_min) <= tolerance) {
+      point[1] = v_min;
+    } else if (snap_v && std::fabs(point[1] - v_max) <= tolerance) {
+      point[1] = v_max;
+    }
+  }
+}
+
 template <class Surface>
 inline Result<void> mass_add_trimmed_face(const Brep& brep, FaceId id, const Surface& surface,
                                           const MassPropertiesOptions& options,
@@ -450,12 +485,13 @@ inline Result<void> mass_add_trimmed_face(const Brep& brep, FaceId id, const Sur
   std::vector<TrimmedBoundary> simplified;
   simplified.reserve(boundaries.value().size());
   for (const TrimmedBoundary& boundary : boundaries.value()) {
-    if (!tessellate_ring_rectilinear(boundary.points)) {
+    TrimmedBoundary domain = boundary;
+    mass_snap_rectilinear_ring(domain.points, options.curved_sampling_deflection);
+    if (!tessellate_ring_rectilinear(domain.points)) {
       return Error{Errc::unsupported,
                    "mass_properties: trimmed curved face boundary is not rectilinear", id.index(),
                    0u};
     }
-    TrimmedBoundary domain = boundary;
     domain.points = mass_simplify_rectilinear_ring(domain.points);
     domain.arcs.assign(domain.points.size(), std::nullopt);
     simplified.push_back(std::move(domain));
@@ -715,7 +751,7 @@ inline Result<void> mass_add_planar_face(const Brep& brep, FaceId id, const Plan
   }
   const Vec3d normal = plane.normal * (1.0 / normal_length);
   const double offset = plane.offset / normal_length;
-  // x·n is constant on the plane: the signed plane distance, flipped when the
+  // x路n is constant on the plane: the signed plane distance, flipped when the
   // face normal is opposite the stored plane normal.
   const double distance = brep.face(id).reversed ? -offset : offset;
   const bool reversed = brep.face(id).reversed;
@@ -779,7 +815,7 @@ inline Result<void> mass_add_planar_face(const Brep& brep, FaceId id, const Plan
       moment_bb /= 12.0;
       moment_ab /= 24.0;
 
-      // ∫ x dA and ∫ x⊗x dA in the local accumulation frame.
+      // 鈭?x dA and 鈭?x鈯梮 dA in the local accumulation frame.
       Vec3d first_moment =
           u_axis * moment_a + v_axis * moment_b + outward * (local_distance * area);
       double second_moment[3][3]{};
