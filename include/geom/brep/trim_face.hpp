@@ -18,6 +18,7 @@
 #include <geom/cgeom/triangulate2.hpp>
 #include <geom/core/error.hpp>
 #include <geom/core/result.hpp>
+#include <geom/curves/nurbs_curve.hpp>
 #include <geom/primitives/point.hpp>
 #include <geom/primitives/vec.hpp>
 
@@ -50,11 +51,16 @@ struct CurvedArcSpan {
 // `arc_spans[l][i]` describes the segment from point i to point (i+1)%size of
 // loop l. It is empty by default and, after split_face_curved, is sized exactly
 // like `loops`, with a value only on segments that follow an arc.
+// `curve_spans[l][i]` is the NURBS analogue: a value means the segment from
+// point i to point (i+1)%size follows that exact curve, so the boolean driver
+// can collapse a whole cut chain into one edge. It is empty until
+// `split_solid_heal_fragment_curves` engages a run.
 struct CurvedFragment {
   std::vector<std::vector<Point3d>> loops;
   std::vector<std::vector<Point2d>> loops_uv;
   bool reversed = false;
   std::vector<std::vector<std::optional<CurvedArcSpan>>> arc_spans;
+  std::vector<std::vector<std::optional<NurbsCurve>>> curve_spans;
 };
 
 namespace detail {

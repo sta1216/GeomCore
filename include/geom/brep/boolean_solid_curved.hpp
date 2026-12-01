@@ -1293,8 +1293,95 @@ inline bool curved_boolean_push_cut(std::vector<FaceCut>& cuts, std::vector<Poin
   return true;
 }
 
+// One degree-1 NURBS curve through a cut chain's samples on `face`. The curve is
+// the payload the fragment healing pass collapses the chain run onto, so a cut
+// chain becomes one edge instead of one edge per intersector sample. The control
+// points are the chain's 3D surface points in order; consecutive duplicates
+// within the tolerance are dropped. Invalid when the chain is degenerate.
+// Makes every cut curve on the second operand identical to the matching curve on
+// the first operand. The same 3D chain is projected into two different faces, so
+// its two copies differ by the projection error; healing each face with its own
+// copy would leave the shared edge with two curves that are not bit-identical and
+// the pcurves either side of the edge would not join. The chains are matched by
+// their endpoints (either orientation) and the second operand adopts the first
+// operand's curve.
+inline void curved_boolean_unify_cut_curves(std::vector<std::vector<NurbsCurve>>& target,
+                                            const std::vector<std::vector<NurbsCurve>>& source,
+                                            double tolerance) {
+  const double slack = std::max(4.0 * tolerance, 1e-12);
+  for (std::vector<NurbsCurve>& face_curves : target) {
+    for (NurbsCurve& curve : face_curves) {
+      if (!curve.is_valid()) continue;
+      const std::pair<double, double> domain = curve.domain();
+      const Point3d first = curve.eval(domain.first);
+      const Point3d last = curve.eval(domain.second);
+      const NurbsCurve reversed = curve.reversed();
+      const std::pair<double, double> reversed_domain = reversed.domain();
+      const Point3d reversed_first = reversed.eval(reversed_domain.first);
+      const Point3d reversed_last = reversed.eval(reversed_domain.second);
+      for (const std::vector<NurbsCurve>& others : source) {
+        for (const NurbsCurve& candidate : others) {
+          if (!candidate.is_valid()) continue;
+          if (candidate.degree() != curve.degree()) continue;
+          if (candidate.control_points().size() != curve.control_points().size()) continue;
+          const std::pair<double, double> candidate_domain = candidate.domain();
+          const Point3d candidate_first = candidate.eval(candidate_domain.first);
+          const Point3d candidate_last = candidate.eval(candidate_domain.second);
+          if (norm2(first - candidate_first) <= slack && norm2(last - candidate_last) <= slack) {
+            curve = candidate;
+            break;
+          }
+          if (norm2(first - candidate_last) <= slack && norm2(last - candidate_first) <= slack) {
+            (void)reversed_first;
+            (void)reversed_last;
+            curve = candidate.reversed();
+            break;
+          }
+        }
+      }
+    }
+  }
+}
+
+inline Result<NurbsCurve> curved_boolean_chain_curve(const CurvedBooleanFaceInfo& face,
+                                                     const std::vector<Point2d>& chain,
+                                                     double tolerance) {
+  // The traced chain is a polyline through the SSI segments, whose chord error
+  // is far above the cut tolerance. Subdividing each segment in the face's own
+  // chart follows the face exactly (the chart is affine on the wall patches and
+  // the plane), which keeps the payload curve dense enough that a measured
+  // volume does not inherit the traced chord error.
+  constexpr std::size_t kCutChainSubdivision = 32u;
+  std::vector<Point3d> points;
+  points.reserve(chain.size() * kCutChainSubdivision);
+  for (std::size_t i = 0; i < chain.size(); ++i) {
+    const Point2d& from = chain[i];
+    const Point2d& to = chain[(i + 1u) % chain.size()];
+    const std::size_t steps = (i + 1u == chain.size()) ? 1u : kCutChainSubdivision;
+    for (std::size_t step = 0; step < steps; ++step) {
+      const double t = static_cast<double>(step) / static_cast<double>(steps);
+      const Point2d uv{from[0] + (to[0] - from[0]) * t, from[1] + (to[1] - from[1]) * t};
+      const Result<Point3d> point = face_uv_eval(face.projection, uv);
+      if (!point.has_value()) return point.error();
+      if (!points.empty() && norm2(points.back() - point.value()) <= tolerance) continue;
+      points.push_back(point.value());
+    }
+  }
+  if (points.size() < 2) {
+    return Error{Errc::degenerate, "boolean_solid_curved: cut chain is degenerate",
+                 face.id.index(), 0u};
+  }
+  std::vector<double> knots(points.size() + 2u, 0.0);
+  for (std::size_t i = 0; i < points.size(); ++i) {
+    knots[i + 1u] = static_cast<double>(i);
+    knots[i + 2u] = static_cast<double>(i);
+  }
+  knots.front() = 0.0;
+  std::vector<double> weights(points.size(), 1.0);
+  return NurbsCurve(1, std::move(knots), std::move(points), std::move(weights));
+}
+
 // A representative point of a fragment, in the face's parameter domain.
-//
 // The centroid of the largest triangulation triangle is used rather than the
 // first ear: a near-degenerate first ear (three nearly collinear ring vertices,
 // common where a healed cut arc runs into a fragment) has its centroid on the
@@ -1367,13 +1454,27 @@ inline double curved_boolean_uv_area(const std::vector<Point2d>& ring) noexcept 
 inline void curved_boolean_reverse_rings(std::vector<std::vector<Point3d>>& loops,
                                          std::vector<std::vector<Point2d>>& loops_uv,
                                          std::vector<std::vector<std::optional<CurvedArcSpan>>>&
-                                             arc_spans) {
+                                             arc_spans,
+                                         std::vector<std::vector<std::optional<NurbsCurve>>>&
+                                             curve_spans) {
   const std::size_t loop_count = loops.size();
   if (loops_uv.size() != loop_count) loops_uv.resize(loop_count);
   if (arc_spans.size() != loop_count) arc_spans.resize(loop_count);
+  if (curve_spans.size() != loop_count) curve_spans.resize(loop_count);
   for (std::size_t loop = 0; loop < loop_count; ++loop) {
     split_solid_reverse_loop(loops[loop], loops_uv[loop], arc_spans[loop]);
+    if (curve_spans[loop].size() == loops[loop].size()) {
+      curve_spans[loop] = split_solid_reversed_curve_spans(curve_spans[loop]);
+    }
   }
+}
+
+inline void curved_boolean_reverse_rings(std::vector<std::vector<Point3d>>& loops,
+                                         std::vector<std::vector<Point2d>>& loops_uv,
+                                         std::vector<std::vector<std::optional<CurvedArcSpan>>>&
+                                             arc_spans) {
+  std::vector<std::vector<std::optional<NurbsCurve>>> curve_spans;
+  curved_boolean_reverse_rings(loops, loops_uv, arc_spans, curve_spans);
 }
 
 // A torus is only cuttable by planes whose cut loops the periodic charts can
@@ -2357,6 +2458,11 @@ inline Result<CurvedBooleanResult> boolean_solid_curved(const Brep& a, SolidId a
   std::vector<std::vector<FaceCut>> cuts_b(infos_b.size());
   std::vector<std::vector<CircleCurve3>> circles_a(infos_a.size());
   std::vector<std::vector<CircleCurve3>> circles_b(infos_b.size());
+  // One exact degree-1 curve per accepted cut piece, handed to the fragment
+  // healing pass so a whole cut chain becomes one edge instead of one edge per
+  // SSI sample.
+  std::vector<std::vector<NurbsCurve>> cut_curves_a(infos_a.size());
+  std::vector<std::vector<NurbsCurve>> cut_curves_b(infos_b.size());
 
 
   for (std::size_t ia = 0; ia < infos_a.size(); ++ia) {
@@ -2486,16 +2592,24 @@ inline Result<CurvedBooleanResult> boolean_solid_curved(const Brep& a, SolidId a
         for (std::vector<Point2d>& chain : chains_a) {
           for (std::vector<Point2d>& piece : detail::curved_boolean_clip_pair(
                    face_a, chain, face_b, snap_circle, tolerance)) {
+            const std::vector<Point2d> kept = piece;
             if (detail::curved_boolean_push_cut(cuts_a[ia], std::move(piece), tolerance)) {
               ++report.cuts;
+              const Result<NurbsCurve> span =
+                  detail::curved_boolean_chain_curve(face_a, kept, tolerance);
+              if (span.has_value()) cut_curves_a[ia].push_back(span.value());
             }
           }
         }
         for (std::vector<Point2d>& chain : chains_b) {
           for (std::vector<Point2d>& piece : detail::curved_boolean_clip_pair(
                    face_b, chain, face_a, snap_circle, tolerance)) {
+            const std::vector<Point2d> kept = piece;
             if (detail::curved_boolean_push_cut(cuts_b[ib], std::move(piece), tolerance)) {
               ++report.cuts;
+              const Result<NurbsCurve> span =
+                  detail::curved_boolean_chain_curve(face_b, kept, tolerance);
+              if (span.has_value()) cut_curves_b[ib].push_back(span.value());
             }
           }
         }
@@ -2512,9 +2626,13 @@ inline Result<CurvedBooleanResult> boolean_solid_curved(const Brep& a, SolidId a
 
   // Splits every face, heals its circular cut chains and keeps the fragments the
   // membership rule puts on the result boundary.
+  detail::curved_boolean_unify_cut_curves(cut_curves_b, cut_curves_a, tolerance);
+  detail::curved_boolean_unify_cut_curves(cut_curves_a, cut_curves_b, tolerance);
+
   auto harvest = [&](const Brep& brep, const std::vector<detail::CurvedBooleanFaceInfo>& infos,
                      const std::vector<std::vector<FaceCut>>& cuts,
-                     const std::vector<std::vector<CircleCurve3>>& circles, const TriMesh& other,
+                     const std::vector<std::vector<CircleCurve3>>& circles,
+                     const std::vector<std::vector<NurbsCurve>>& cut_curves, const TriMesh& other,
                      bool from_a) -> Result<void> {
     for (std::size_t index = 0; index < infos.size(); ++index) {
       const detail::CurvedBooleanFaceInfo& info = infos[index];
@@ -2530,6 +2648,18 @@ inline Result<CurvedBooleanResult> boolean_solid_curved(const Brep& a, SolidId a
         heal_circles.push_back(CircleCurve3{cone->origin, cone->x_axis,
                                             cross(cone->axis, cone->x_axis), cone->radius});
       }
+      std::vector<NurbsCurve> heal_curves = cut_curves[index];
+      for (const CoedgeId coedge_id : brep.coedge_ids()) {
+        const Coedge& coedge = brep.coedge(coedge_id);
+        if (coedge.face != info.id) continue;
+        const Edge& edge = brep.edge(coedge.edge);
+        if (edge.curve == kNoGeometry) continue;
+        const auto& curves = brep.geometry().curves;
+        if (edge.curve >= curves.size()) continue;
+        const NurbsCurve* nurbs = std::get_if<NurbsCurve>(&curves[edge.curve]);
+        if (nurbs == nullptr || !nurbs->is_valid() || nurbs->degree() < 2) continue;
+        heal_curves.push_back(*nurbs);
+      }
       const Result<std::vector<CurvedFragment>> split =
           split_face_curved(brep, info.id, cuts[index], tolerance);
       if (!split.has_value()) {
@@ -2539,6 +2669,12 @@ inline Result<CurvedBooleanResult> boolean_solid_curved(const Brep& a, SolidId a
       for (CurvedFragment fragment : split.value()) {
         if (fragment.loops.empty()) continue;
         ++report.fragments;
+        const Result<void> healed_curves =
+            detail::split_solid_heal_fragment_curves(fragment, heal_curves, tolerance);
+        if (!healed_curves.has_value()) {
+          record_failure();
+          return healed_curves.error();
+        }
         const Result<void> healed =
             detail::split_solid_heal_fragment(fragment, heal_circles, tolerance);
         if (!healed.has_value()) {
@@ -2577,7 +2713,17 @@ inline Result<CurvedBooleanResult> boolean_solid_curved(const Brep& a, SolidId a
         assembled.loops = std::move(fragment.loops);
         assembled.loops_uv = std::move(fragment.loops_uv);
         assembled.arc_spans = std::move(fragment.arc_spans);
+        assembled.curve_spans = std::move(fragment.curve_spans);
         assembled.reversed = false;
+        if (!assembled.curve_spans.empty() &&
+            assembled.curve_spans.size() != assembled.loops.size()) {
+          assembled.curve_spans.resize(assembled.loops.size());
+        }
+        for (std::size_t loop = 0; loop < assembled.curve_spans.size(); ++loop) {
+          if (assembled.curve_spans[loop].size() != assembled.loops[loop].size()) {
+            assembled.curve_spans[loop].assign(assembled.loops[loop].size(), std::nullopt);
+          }
+        }
         // The synthetic-domain splitter emits no arc provenance at all; an
         // empty vector means "no arcs", while one ring per loop with empty
         // rings would mean "arcs are missing" to the assembler. Resize only a
@@ -2598,7 +2744,7 @@ inline Result<CurvedBooleanResult> boolean_solid_curved(const Brep& a, SolidId a
         if (!assembled.loops_uv.empty() &&
             detail::curved_boolean_uv_area(assembled.loops_uv.front()) < 0.0) {
           detail::curved_boolean_reverse_rings(assembled.loops, assembled.loops_uv,
-                                               assembled.arc_spans);
+                                               assembled.arc_spans, assembled.curve_spans);
         }
         // A fragment whose result interior lies on the side its own surface
         // normal points to needs that normal flipped, exactly as
@@ -2614,7 +2760,8 @@ inline Result<CurvedBooleanResult> boolean_solid_curved(const Brep& a, SolidId a
         // deferred instead of being emitted with an orientation the volume
         // integral would misread.
         const bool flip = brep.face(info.id).reversed != keep_plus;
-        if (flip && std::holds_alternative<Sphere3>(assembled.surface)) {
+        if (flip && (std::holds_alternative<Sphere3>(assembled.surface) ||
+                     std::holds_alternative<NurbsSurface>(assembled.surface))) {
           // A reversed spherical cap keeps its surface and sets the face flag:
           // `reversed` carries the orientation and therefore the sign of the
           // volume contribution, exactly as the flipped plane bakes its flipped
@@ -2623,7 +2770,7 @@ inline Result<CurvedBooleanResult> boolean_solid_curved(const Brep& a, SolidId a
           // plane there is no plane-style reparameterization to bake the flip
           // into, so the flag is the invariant, not the ring winding.
           detail::curved_boolean_reverse_rings(assembled.loops, assembled.loops_uv,
-                                               assembled.arc_spans);
+                                               assembled.arc_spans, assembled.curve_spans);
           assembled.reversed = true;
         } else if (flip) {
           const Plane3* plane = std::get_if<Plane3>(&assembled.surface);
@@ -2634,7 +2781,7 @@ inline Result<CurvedBooleanResult> boolean_solid_curved(const Brep& a, SolidId a
                          info.id.index(), 0u};
           }
           detail::curved_boolean_reverse_rings(assembled.loops, assembled.loops_uv,
-                                               assembled.arc_spans);
+                                               assembled.arc_spans, assembled.curve_spans);
           const Plane3 flipped{
               Vec3d{-plane->normal[0], -plane->normal[1], -plane->normal[2]}, -plane->offset};
           assembled.surface = SurfaceGeometry{flipped};
@@ -2675,13 +2822,13 @@ inline Result<CurvedBooleanResult> boolean_solid_curved(const Brep& a, SolidId a
   };
 
   const Result<void> harvested_a =
-      harvest(a, infos_a, cuts_a, circles_a, mesh_b.value(), true);
+      harvest(a, infos_a, cuts_a, circles_a, cut_curves_a, mesh_b.value(), true);
   if (!harvested_a.has_value()) {
     record_failure();
     return harvested_a.error();
   }
   const Result<void> harvested_b =
-      harvest(b, infos_b, cuts_b, circles_b, mesh_a.value(), false);
+      harvest(b, infos_b, cuts_b, circles_b, cut_curves_b, mesh_a.value(), false);
   if (!harvested_b.has_value()) {
     record_failure();
     return harvested_b.error();
