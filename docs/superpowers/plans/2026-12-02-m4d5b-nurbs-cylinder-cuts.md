@@ -23,7 +23,7 @@ Ledger: `.superpowers/sdd/m4d5b-nurbs-cylinder-cuts/progress.md`.
 Purpose: the design ranks "cut chains ending on a curved boundary edge are not
 split into the adjacent loop" first, but that is a hypothesis. Prove it first.
 
-- [ ] **Step 1: reproduce**
+- [x] **Step 1: reproduce**
 
   `.\build\tests\Debug\geom_tests.exe --test-case="nurbs boolean:*"` must still be
   green (M4d-5a baseline). Then rebuild the probe
@@ -31,7 +31,7 @@ split into the adjacent loop" first, but that is a hypothesis. Prove it first.
   `.\probe.exe 1e-5 cylinder nurbs`; expect
   `boolean_solid_curved: result touches itself along an edge`.
 
-- [ ] **Step 2: instrument**
+- [x] **Step 2: instrument**
 
   Temporary prints only, all removed before the task ends:
   - in `curved_boolean_boundary_crossing` (`include/geom/brep/boolean_solid_curved.hpp:985`):
@@ -43,7 +43,7 @@ split into the adjacent loop" first, but that is a hypothesis. Prove it first.
     (`include/geom/brep/assemble_curved.hpp:808`): print the edge's `v0`/`v1`,
     `has_nurbs`, and the two faces that use it (if any).
 
-- [ ] **Step 3: record findings**
+- [x] **Step 3: record findings**
 
   Append a `Task 1: diagnostic` section to the ledger with: the unpaired edge's
   3D endpoints, the faces that should have used it, whether each crossing point
@@ -51,7 +51,7 @@ split into the adjacent loop" first, but that is a hypothesis. Prove it first.
   point counts of the two chains. State whether H1 holds. If it does not, stop
   and revise the design before Task 4.
 
-- [ ] **Step 4: revert the prints**
+- [x] **Step 4: revert the prints**
 
   `git diff` must be empty at the end of this task. No commit.
 
@@ -141,74 +141,66 @@ multiply by cell volume), and `relative_gap`.
   cases 1-5 still failing on the geometry. Commit
   `feat(brep): accept cylinder cutters for NURBS operands`.
 
-## Task 4: curved-edge boundary crossings (the H1 fix)
+## Task 4: shared 3D cut chains (D1 - confirmed primary)
 
-- [ ] **Step 1: failing case first**
-
-  Case 1 of the new lane must fail because of a crossing, not because of the
-  gate, before this task starts. Run it and record the message in the ledger.
-
-- [ ] **Step 2: crossing on a NURBS boundary edge**
-
-  `curved_boolean_boundary_crossing` currently handles arc spans (circle hits)
-  and straight boundary chords. Add a third branch: when the boundary segment
-  `loop.points[i] -> loop.points[next]` belongs to a NURBS edge (the face's
-  coedge carries a `NurbsCurve`, detected once per face and passed in as a
-  `std::vector<bool>` per loop/segment, or resolved through the face's coedge
-  list), solve the point-to-curve minimum numerically:
-  sample the edge curve at 64 parameters, keep the best, then 8 rounds of
-  bisection around it; accept when the distance to the cut segment is within
-  `tolerance` and the parameter is not at a vertex.
-  Insert the resulting point as the crossing (and, when the crossing is used to
-  split the loop, pass it through the same path the chord case uses).
-
-- [ ] **Step 3: share the crossing vertex**
-
-  The crossing point must be bit-identical on both faces of the edge. Build it
-  from the *edge curve* (evaluate the edge's `NurbsCurve` at the found
-  parameter) rather than from the cut chain interpolation, so the cap and the
-  wall produce the same coordinates.
-
-- [ ] **Step 4: verify**
-
-  `.\build\tests\Debug\geom_tests.exe --test-case="nurbs cylinder boolean: intersects the prism"`
-  -> `validate_topology` ok and a volume within `1e-3` of the lattice estimate.
-
-- [ ] **Step 5: commit**
-
-  `git commit -m "feat(brep): close cylinder cuts on NURBS boundary edges"`.
-
-## Task 5: shared 3D cut chains
+Evidence: the Task 1 diagnostic found the whole z = 2.4 arc used once, because the
+wall and the cylinder's top disk build that chain independently. Sharing one
+degree-one curve per traced cut fixes the pairing.
 
 - [ ] **Step 1: fail first**
 
-  With Task 4 in, run cases 2 (difference) and 5 (sweep). Record which one still
-  fails with a shared-edge error (`assemble_curved_solid: edge is used once` or
-  `shared edge curve mismatch`).
+  Run cases 1 (intersection), 2 (difference) and 5 (sweep) and record the current
+  message (`boolean_solid_curved: result touches itself along an edge` or
+  `assemble_curved_solid: edge is used once`).
 
 - [ ] **Step 2: tag each cut with its SSI curve**
 
   Add `std::size_t chain = 0;` to `FaceCut` (`include/geom/brep/trim_domain.hpp:24`).
-  In `boolean_solid_curved`, `curved_boolean_push_cut` gains a `chain` argument
-  (the index of the `SsiCurve` in the pair's curve list) and both clip loops pass
-  it. `split_face_curved` copies the tag onto each fragment's cut run so the
-  harvest can map a run back to its chain.
+  `curved_boolean_push_cut` gains a `std::size_t chain` argument and both clip
+  loops pass the index of the `SsiCurve` currently being cut (the per-pair loop
+  variable). `split_face_curved` copies the tag onto each fragment's cut run -
+  add `std::vector<std::vector<std::size_t>> cut_chains;` to `CurvedFragment`
+  (per loop, per loop point, sentinel `kNoChain`), filled wherever `arc_spans`
+  is filled.
 
 - [ ] **Step 3: build the payload from the trace**
 
-  Keep one `std::vector<NurbsCurve> pair_chains` per face pair: for every
-  `SsiCurve`, build a degree-1 `NurbsCurve` from the trace's segment endpoints
-  (`segments[0].a`, then `segments[i].b`), and use *that* curve as the heal
-  payload for the matching run on both faces. The per-face uv chain then only
-  positions the fragment loop; the payload is shared by construction, so
-  `same_curve` holds without endpoint matching.
+  Keep `std::vector<NurbsCurve> pair_chains` per face pair: for every `SsiCurve`,
+  build one degree-one curve from the trace endpoints
+  (`segments[0].a`, then every `segments[i].b`), clamped knots
+  `{0,0,1,1,...,n-1,n-1}`, weights 1. Replace the per-face
+  `curved_boolean_chain_curve` result for these runs with `pair_chains[chain]`, so
+  both faces heal against the same curve object. Keep the per-face uv chain only
+  for placing the fragment loop.
 
 - [ ] **Step 4: verify and commit**
 
-  Cases 1-5 green; analytic subset
+  Cases 1-5 green; the analytic subset
   `--test-case="curved boolean: torus*,brep: boolean_solid_curved*"` still green.
   Commit `feat(brep): carry one traced cut curve across both faces`.
 
+## Task 5: curved-edge boundary crossings (D2 - only if still needed)
+
+- [ ] **Step 1: decide from evidence**
+
+  With Task 4 in, rerun the diagnostic print for the remaining failures. If every
+  unpaired edge now pairs, mark this task skipped in the ledger with the evidence
+  (`no case ends on a curved boundary edge after shared chains`) and continue.
+  If a cut still ends on a NURBS boundary edge, implement the step below.
+
+- [ ] **Step 2: crossing on a NURBS boundary edge**
+
+  In `curved_boolean_boundary_crossing` (`boolean_solid_curved.hpp:985`) add the
+  NURBS boundary branch: sample the boundary edge's `NurbsCurve` at 64
+  parameters, refine the best by 8 bisection rounds, accept when the point is
+  within `tolerance` of the cut segment, and build the crossing by evaluating the
+  edge curve at that parameter so both adjacent faces get bit-identical
+  coordinates.
+
+- [ ] **Step 3: verify and commit**
+
+  The remaining cases green; commit
+  `feat(brep): close cylinder cuts on NURBS boundary edges`.
 ## Task 6: sliver policy and sweep
 
 - [ ] **Step 1: failing sweep**

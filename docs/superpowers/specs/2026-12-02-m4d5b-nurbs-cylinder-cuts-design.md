@@ -49,6 +49,19 @@ cubics to (0,1.6) and back), height 3.
    fragments whose vertices sit at z = 0.800008652 - i.e. 8.6e-6 off the wall's
    own band, inside the 1e-5 welding tolerance but not bit-identical.
 
+## Diagnostic result (2026-12-02, Task 1)
+
+The plan's Task 1 instrumented the assembler's unpaired-edge branch and printed
+every edge used once. The unpaired edges form a **single contiguous chain at
+z = 2.4** (the cylinder's top plane): `(-0.038232, -0.999269, 2.399991) ->
+(-0.062541, -0.998042, 2.400000)`, then `(-0.132541, -0.991177, 2.400000) ->
+(-0.202541, -0.979274, 2.400000)`, and so on around the arc; every one has
+`has_nurbs = 0` and `uses = 1`. The wall fragment carries that arc as many chord
+points, the cylinder's top disk carries its own version built from the disk's
+chart crossing the wall's projected boundary, and the two runs never collapse to
+the same two vertices. **H2 (per-face chains) is confirmed; H1 (curved boundary
+crossings) is not.** D1 is therefore the primary fix and moves ahead of D2.
+
 ## Root-cause analysis (ordered hypotheses)
 
 H1 (most likely): **cut chains that terminate on a curved boundary edge are not
@@ -67,13 +80,13 @@ either way.
 
 ## Decisions
 
-D1 - **One 3D cut chain per SSI curve.** Build each cut chain once per
+D1 (confirmed primary) - **One 3D cut chain per SSI curve.** Build each cut chain once per
 `SsiCurve` in 3D from the trace segments, then project it into each face's chart
 for that face's fragment loop. Both faces carry one identical payload (clamped
 degree-one NURBS, knots {0,0,1,1,...}), which removes H2 for new cuts and
 replaces the `4*tolerance` endpoint matching. Interior loop sampling stays in the
 face chart as today.
-D2 - **Boundary crossings on curved edges.** Generalize crossing insertion: for
+D2 (only if a case still ends on a curved edge after D1) - **Boundary crossings on curved edges.** Generalize crossing insertion: for
 each cut-chain endpoint that lands on a face boundary, locate the boundary edge
 parameter (NURBS: 1D minimization of the point-to-curve distance along the edge
 curve; circles: the existing hits) and split that edge, inserting the same 3D
