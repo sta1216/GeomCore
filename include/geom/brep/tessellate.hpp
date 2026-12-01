@@ -13,6 +13,7 @@
 #include <variant>
 #include <vector>
 
+#include <geom/brep/detail/nurbs_chord_sampling.hpp>
 #include <geom/brep/face_uv.hpp>
 #include <geom/brep/topology.hpp>
 #include <geom/cgeom/polygon2.hpp>
@@ -183,14 +184,30 @@ inline Result<std::uint32_t> tessellate_circle_segments(const CircleCurve3& circ
 
 // A degree-1 NURBS edge whose control polygon starts and ends exactly on the edge
 // vertices is the polyline the curved boolean writes for a split: it can be
-// sampled and welded. Degree >= 2 trim edges are a documented limitation: they are
-// unsupported. Any other NURBS edge keeps the historical unsupported result, so the
-// trimmed-path gate and the sampler agree on what is usable.
+// sampled and welded. This gate stays degree-1-only, so the trimmed-path
+// fallback keeps rejecting shapes the analytic builders deliberately rejected.
 inline bool tessellate_polyline_edge_supported(const Brep& brep, const Edge& edge) {
   if (edge.curve == kNoGeometry || edge.curve >= brep.geometry().curves.size()) return false;
   const CurveGeometry& curve = brep.geometry().curves[edge.curve];
   const NurbsCurve* nurbs = std::get_if<NurbsCurve>(&curve);
   if (nurbs == nullptr || nurbs->degree() != 1 || !nurbs->is_valid() ||
+      !std::isfinite(edge.t0) || !std::isfinite(edge.t1) || !(edge.t1 > edge.t0)) {
+    return false;
+  }
+  return tessellate_point_close(nurbs->eval(edge.t0), brep.vertex(edge.v0).point) &&
+         tessellate_point_close(nurbs->eval(edge.t1), brep.vertex(edge.v1).point);
+}
+
+// A NURBS edge the chord sampler can sample: a valid curve of degree two or more
+// with a non-degenerate parameter range whose endpoints weld to the edge
+// vertices. Degree 1 keeps its control-polygon branch (bit-for-bit, because the
+// curved boolean relies on it); degree 2 and above take the shared chord sampler
+// at the requested deflection.
+inline bool tessellate_nurbs_edge_supported(const Brep& brep, const Edge& edge) {
+  if (edge.curve == kNoGeometry || edge.curve >= brep.geometry().curves.size()) return false;
+  const CurveGeometry& curve = brep.geometry().curves[edge.curve];
+  const NurbsCurve* nurbs = std::get_if<NurbsCurve>(&curve);
+  if (nurbs == nullptr || nurbs->degree() < 2 || !nurbs->is_valid() ||
       !std::isfinite(edge.t0) || !std::isfinite(edge.t1) || !(edge.t1 > edge.t0)) {
     return false;
   }
@@ -227,28 +244,58 @@ inline Result<std::vector<Point3d>> tessellate_sample_edge(const Brep& brep, Edg
   if (circle == nullptr) {
     // The curved boolean stores every split as a degree-1 polyline, so sampling
     // at the uniform control parameters reproduces the control polygon exactly.
-    // A curve whose endpoints disagree with the edge vertices cannot be welded
-    // and keeps the historical unsupported result.
-    if (!tessellate_polyline_edge_supported(brep, edge)) {
+    // This branch is unchanged bit-for-bit: split solids depend on it.
+    if (tessellate_polyline_edge_supported(brep, edge)) {
+      const NurbsCurve* nurbs = std::get_if<NurbsCurve>(&curve);
+      const std::size_t count = std::max<std::size_t>(2, nurbs->control_count());
+      const std::size_t sample_count = closed ? count - 1 : count;
+      samples.reserve(sample_count);
+      for (std::size_t k = 0; k < sample_count; ++k) {
+        if (k == 0) {
+          samples.push_back(start);
+          continue;
+        }
+        if (!closed && k + 1 == count) {
+          samples.push_back(end);
+          continue;
+        }
+        const double fraction = static_cast<double>(k) / static_cast<double>(count - 1);
+        samples.push_back(nurbs->eval(edge.t0 + (edge.t1 - edge.t0) * fraction));
+      }
+      return samples;
+    }
+    // A degree-2-or-higher NURBS edge is sampled by the shared chord bisection at
+    // the requested deflection; its endpoints are the exact vertex positions so
+    // neighboring faces weld, and a closed edge drops the repeated seam sample.
+    if (!tessellate_nurbs_edge_supported(brep, edge)) {
       return Error{Errc::unsupported, "tessellate: only line and circle edges are supported",
                    id.index(), 0u};
     }
     const NurbsCurve* nurbs = std::get_if<NurbsCurve>(&curve);
-    const std::size_t count = std::max<std::size_t>(2, nurbs->control_count());
-    const std::size_t sample_count = closed ? count - 1 : count;
-    samples.reserve(sample_count);
-    for (std::size_t k = 0; k < sample_count; ++k) {
-      if (k == 0) {
-        samples.push_back(start);
-        continue;
+    constexpr std::size_t kMaxSamples = 4096u;
+    std::vector<double> parameters =
+        detail::nurbs_chord_parameters(*nurbs, edge.t0, edge.t1, deflection, kMaxSamples);
+    if (closed) {
+      // The seam sample is dropped below, so a closed ring needs at least four
+      // parameters to keep three ring vertices: a two- or three-parameter loop
+      // would collapse into a line, which the mass path would integrate as zero
+      // area. Fall back to an even seed set when the tolerance was coarse enough
+      // that the sampler returned fewer.
+      constexpr std::size_t kClosedMinimum = 4u;
+      if (parameters.size() < kClosedMinimum) {
+        parameters.clear();
+        for (std::size_t k = 0; k < kClosedMinimum; ++k) {
+          const double fraction =
+              static_cast<double>(k) / static_cast<double>(kClosedMinimum - 1u);
+          parameters.push_back(edge.t0 + (edge.t1 - edge.t0) * fraction);
+        }
       }
-      if (!closed && k + 1 == count) {
-        samples.push_back(end);
-        continue;
-      }
-      const double fraction = static_cast<double>(k) / static_cast<double>(count - 1);
-      samples.push_back(nurbs->eval(edge.t0 + (edge.t1 - edge.t0) * fraction));
     }
+    const std::size_t count = parameters.size();
+    samples.reserve(closed ? count - 1u : count);
+    samples.push_back(start);
+    for (std::size_t k = 1; k + 1u < count; ++k) samples.push_back(nurbs->eval(parameters[k]));
+    if (!closed) samples.push_back(end);
     return samples;
   }
 
@@ -1406,6 +1453,47 @@ inline bool tessellate_ring_rectilinear(const std::vector<Point2d>& points) {
   return true;
 }
 
+// Snaps the boundary samples of a rectilinear ring onto the ring's own bounding
+// box lines. A curved trim edge projects to a line of constant u or v only up to
+// the projection tolerance, so its samples can miss the box line by an ulp or
+// two. The strip decomposition groups rows by exact v (and columns by exact u),
+// so such a sample would become its own zero-height row and split the face into
+// slivers whose long chords span the curvature and can never be refined. A
+// coordinate moves only when it is within the ring-scale tolerance of that
+// axis' box line and the box is wider than the tolerance, so a legitimately thin
+// ring is left alone instead of being collapsed onto one line; an interior
+// sample is never within tolerance of a box line on a ring wider than it.
+inline void tessellate_snap_rectilinear_ring(std::vector<Point2d>& points) {
+  if (points.size() < 3) return;
+  double u_min = points[0][0];
+  double u_max = u_min;
+  double v_min = points[0][1];
+  double v_max = v_min;
+  for (const Point2d& point : points) {
+    u_min = std::min(u_min, point[0]);
+    u_max = std::max(u_max, point[0]);
+    v_min = std::min(v_min, point[1]);
+    v_max = std::max(v_max, point[1]);
+  }
+  const double scale =
+      1.0 + std::max({std::fabs(u_min), std::fabs(u_max), std::fabs(v_min), std::fabs(v_max)});
+  const double tolerance = 1e-9 * scale;
+  const bool snap_u = (u_max - u_min) > tolerance;
+  const bool snap_v = (v_max - v_min) > tolerance;
+  for (Point2d& point : points) {
+    if (snap_u && std::fabs(point[0] - u_min) <= tolerance) {
+      point[0] = u_min;
+    } else if (snap_u && std::fabs(point[0] - u_max) <= tolerance) {
+      point[0] = u_max;
+    }
+    if (snap_v && std::fabs(point[1] - v_min) <= tolerance) {
+      point[1] = v_min;
+    } else if (snap_v && std::fabs(point[1] - v_max) <= tolerance) {
+      point[1] = v_max;
+    }
+  }
+}
+
 inline constexpr double kStripEps = 1e-12;
 
 inline Result<bool> tessellate_trimmed_strip_triangles_impl(
@@ -2082,12 +2170,14 @@ inline Result<void> tessellate_trimmed_face(TessellateState& state, const Brep& 
     return Error{Errc::unsupported,
                  "tessellate: trimmed curved face boundary is not rectilinear", id.index(), 0u};
   }
-  for (const TessellateTrimmedRing& hole : holes) {
+  tessellate_snap_rectilinear_ring(outer.front().points);
+  for (TessellateTrimmedRing& hole : holes) {
     if (!tessellate_ring_rectilinear(hole.points)) {
       return Error{Errc::unsupported,
                    "tessellate: trimmed curved face hole boundary is not rectilinear", id.index(),
                    0u};
     }
+    tessellate_snap_rectilinear_ring(hole.points);
   }
 
   // A cheap upper bound on the triangles the generic path can emit is checked

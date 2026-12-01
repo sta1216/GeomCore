@@ -14,6 +14,9 @@
 
 #include <doctest/doctest.h>
 
+#include <cmath>
+
+#include <geom/brep/curved_section.hpp>
 #include <geom/brep/detail/curved_volume.hpp>
 #include <geom/brep/mass_properties.hpp>
 #include <geom/brep/topology.hpp>
@@ -116,4 +119,23 @@ TEST_CASE("nurbs measure: a concave hexagon prism keeps its exact volume") {
       geom::detail::curved_solid_volume(solid.value(), solid_id, 1e-9);
   REQUIRE(volume.has_value());
   CHECK(volume.value() == doctest::Approx(expected).epsilon(1e-10));
+}
+
+// A fully curved section: two quarter arcs and two cubic splines. The walls are
+// NURBS tensor patches whose ring samples land on the parameter box only up to
+// the projection tolerance; the trimmed mass path therefore needs the snapping
+// the tessellator already does.
+TEST_CASE("nurbs measure: a spline teardrop prism has mass properties") {
+  const geom::Result<geom::Brep> prism = geom::extrude_curved_profile(
+      geom::Plane3{geom::Vec3d{0.0, 0.0, 1.0}, 0.0}, nurbs_fixtures::spline_teardrop_profile(),
+      3.0, 1e-7);
+  REQUIRE(prism.has_value());
+  const geom::Brep& brep = prism.value();
+  const geom::Result<double> reference =
+      geom::detail::curved_solid_volume(brep, brep.solid_ids().front(), 1e-7);
+  REQUIRE(reference.has_value());
+  const geom::Result<geom::MassProperties> properties = geom::mass_properties(brep);
+  REQUIRE(properties.has_value());
+  CHECK(std::fabs(properties.value().volume - reference.value()) <= 1e-7 * reference.value());
+  CHECK(std::fabs(properties.value().centroid[2] - 1.5) <= 1e-6);
 }
