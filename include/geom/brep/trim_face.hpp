@@ -3018,11 +3018,10 @@ inline Result<std::vector<CurvedFragment>> split_face_curved(
       segments.push_back(ArrangementSegment{a, b,
                                             static_cast<std::uint32_t>(1u + c)});
     }
-    if (used == 0) {
-      return Error{Errc::degenerate,
-                   "split_face_curved: cut collapses to a point", face.index(),
-                   static_cast<std::uint32_t>(c)};
-    }
+    // A chain folded entirely onto one point by the endpoint snapping above is a
+    // no-op cut, not a failure: it carries no segment and the arrangement does
+    // not see it.
+    if (used == 0) continue;
   }
 
   const detail::SplitResult split = detail::split_segments(segments);

@@ -237,8 +237,74 @@ struct CurvedBooleanFaceInfo {
   CurvedBooleanBounds bounds{};
 };
 
+// Defined below; forward-declared so the rim normalisation can use it.
+inline std::vector<Point3d> curved_boolean_rim_samples(const CircleCurve3& circle, double t0,
+                                                       double t1, double deflection);
+
+// Expands every engaged circular boundary segment into the shared rim samples of
+// its own circle, then clears the arcs. Both faces of a rim project the same 3D
+// samples, so their chains carry identical vertices and weld without healing;
+// the loop itself becomes a plain polyline, so a fragment can never mix an exact
+// arc span with a cut-curve span.
+inline Result<std::vector<FaceUvLoop>> curved_boolean_normalize_rims(
+    const std::vector<FaceUvLoop>& loops, const FaceUvProjection& projection,
+    double tolerance) {
+  std::vector<FaceUvLoop> result;
+  result.reserve(loops.size());
+  for (const FaceUvLoop& loop : loops) {
+    FaceUvLoop normalized;
+    normalized.outer = loop.outer;
+    const std::size_t count = loop.points.size();
+    normalized.points.reserve(count * 4u);
+    for (std::size_t i = 0; i < count; ++i) {
+      const std::optional<FaceUvArcRef>* arc = i < loop.arcs.size() ? &loop.arcs[i] : nullptr;
+      if (arc == nullptr || !arc->has_value()) {
+        normalized.points.push_back(loop.points[i]);
+        continue;
+      }
+      const FaceUvArcRef& span = arc->value();
+      std::vector<Point3d> samples;
+      if (span.t1 > span.t0) {
+        samples = curved_boolean_rim_samples(span.circle, span.t0, span.t1, tolerance);
+      } else {
+        samples = curved_boolean_rim_samples(span.circle, span.t1, span.t0, tolerance);
+        std::reverse(samples.begin(), samples.end());
+      }
+      if (samples.size() < 2u) {
+        normalized.points.push_back(loop.points[i]);
+        continue;
+      }
+      // Keep every sample but the last: the next segment supplies the shared
+      // segment end, either as its own first sample or as the stored vertex.
+      // Hint the projection with the stored segment start so the samples land
+      // on the same 2*pi branch as the loop, then fold the run back onto it:
+      // an unmatched branch would widen the ring past one period and the
+      // region test would then reject genuine interior points.
+      const double start_u = loop.points[i][0];
+      std::vector<Point2d> run;
+      run.reserve(samples.size());
+      double hint_u = start_u;
+      for (std::size_t k = 0; k + 1u < samples.size(); ++k) {
+        const Result<Point2d> uv = face_uv_project(projection, samples[k], hint_u, true);
+        if (!uv.has_value()) return uv.error();
+        run.push_back(uv.value());
+        hint_u = uv.value()[0];
+      }
+      const double fold = kCurvedBooleanTwoPi *
+                          std::floor((run.front()[0] - start_u) / kCurvedBooleanTwoPi + 0.5);
+      for (Point2d& point : run) {
+        point[0] -= fold;
+        normalized.points.push_back(point);
+      }
+    }
+    result.push_back(std::move(normalized));
+  }
+  return result;
+}
+
 inline Result<CurvedBooleanFaceInfo> curved_boolean_face_info(const Brep& brep, FaceId id,
-                                                              double tolerance) {
+                                                              double tolerance,
+                                                              bool normalize_rims = false) {
   Result<std::vector<FaceUvLoop>> loops = face_loops_uv(brep, id, tolerance);
   if (!loops.has_value()) return loops.error();
   Result<FaceUvProjection> projection =
@@ -334,6 +400,12 @@ inline Result<CurvedBooleanFaceInfo> curved_boolean_face_info(const Brep& brep, 
   }
   info.u = {u_lo, u_hi};
   info.v = {v_lo, v_hi};
+  if (normalize_rims) {
+    Result<std::vector<FaceUvLoop>> normalized =
+        curved_boolean_normalize_rims(info.loops, info.projection, tolerance);
+    if (!normalized.has_value()) return normalized.error();
+    info.loops = std::move(normalized.value());
+  }
 
   bool have_bounds = false;
   for (int i = 0; i < 5; ++i) {
@@ -1162,6 +1234,7 @@ inline std::vector<std::vector<Point2d>> curved_boolean_clip_pair(
     points.push_back(point.value());
   }
   std::vector<bool> inside(count, false);
+  std::vector<bool> own_flags(count, false);
   bool all_inside = true;
   double other_u_hint = chain.front()[0];
   for (std::size_t i = 0; i < count; ++i) {
@@ -1182,9 +1255,15 @@ inline std::vector<std::vector<Point2d>> curved_boolean_clip_pair(
       }
       foreign = trim_face_uv_inside(other_loops, foreign_uv, tolerance);
     }
+    own_flags[i] = own;
     inside[i] = own && foreign;
     if (!inside[i]) all_inside = false;
   }
+  const double diagonal_u = face.u[1] - face.u[0];
+  const double diagonal_v = face.v[1] - face.v[0];
+  const double junction_tol =
+      std::max(64.0 * tolerance,
+               1e-5 * std::sqrt(diagonal_u * diagonal_u + diagonal_v * diagonal_v));
   std::vector<std::vector<Point2d>> pieces;
   if (all_inside) {
     pieces.push_back(chain);
@@ -1202,21 +1281,41 @@ inline std::vector<std::vector<Point2d>> curved_boolean_clip_pair(
     }
     clipped.push_back(point);
   };
+  // The outside end left the region through one of the two boundaries, and
+  // the flag that rejected it names the boundary the cut really crosses.
+  // Trying the face's own boundary first answers with its parameter corner
+  // whenever the chain starts exactly on that boundary.
   const auto crossing = [&](std::size_t from, std::size_t to) {
-    const Result<Point3d> hit =
-        curved_boolean_boundary_crossing(face, points[from], points[to], curve, nullptr, tolerance);
-    if (hit.has_value()) {
+    const std::size_t outside = inside[from] ? to : from;
+    const Result<Point3d> own_cross = curved_boolean_boundary_crossing(
+        face, points[from], points[to], curve, nullptr, tolerance);
+    const Result<Point3d> other_cross = curved_boolean_boundary_crossing(
+        other, points[from], points[to], curve, nullptr, tolerance);
+    const Result<Point3d>& preferred = own_flags[outside] ? other_cross : own_cross;
+    const Result<Point3d>& fallback = own_flags[outside] ? own_cross : other_cross;
+    for (const Result<Point3d>* candidate : {&preferred, &fallback}) {
+      if (!candidate->has_value()) continue;
       const Result<Point2d> uv =
-          face_uv_project(face.projection, hit.value(), chain[from][0], true);
+          face_uv_project(face.projection, candidate->value(), chain[from][0], true);
       if (uv.has_value()) return uv.value();
-    }
-    const Result<Point3d> other_hit =
-        curved_boolean_boundary_crossing(other, points[from], points[to], curve,
-                                         nullptr, tolerance);
-    if (other_hit.has_value()) {
-      const Result<Point2d> uv =
-          face_uv_project(face.projection, other_hit.value(), chain[from][0], true);
-      if (uv.has_value()) return uv.value();
+      // A crossing on the other face's boundary can sit a chord deviation off
+      // this surface, too far for the exact projection to accept. The closest
+      // point on this face is what the cut has to meet, so retry with the slack
+      // the junction snapping below already allows: the crossing is a legitimate
+      // boundary point of the other face, and the residual is the traced chain's
+      // chord error, not a projection disagreement.
+      FaceUvProjection lax = face.projection;
+      lax.tolerance = junction_tol;
+      const Result<Point2d> closest =
+          face_uv_project(lax, candidate->value(), chain[from][0], true);
+      if (closest.has_value()) return closest.value();
+      const Vec3d edge = points[to] - points[from];
+      const double length2 = dot(edge, edge);
+      if (!(length2 > 0.0)) continue;
+      const double along = dot(candidate->value() - points[from], edge) / length2;
+      const double t = std::min(std::max(along, 0.0), 1.0);
+      return Point2d{chain[from][0] + t * (chain[to][0] - chain[from][0]),
+                     chain[from][1] + t * (chain[to][1] - chain[from][1])};
     }
     return Point2d{(chain[from][0] + chain[to][0]) * 0.5, (chain[from][1] + chain[to][1]) * 0.5};
   };
@@ -1251,11 +1350,6 @@ inline std::vector<std::vector<Point2d>> curved_boolean_clip_pair(
   // ends onto the exact circle-boundary crossing: otherwise one face heals its
   // rim into an arc while the other keeps a chord, and the assembler cannot pair
   // the two subdivisions.
-  const double diagonal_u = face.u[1] - face.u[0];
-  const double diagonal_v = face.v[1] - face.v[0];
-  const double junction_tol =
-      std::max(64.0 * tolerance,
-               1e-5 * std::sqrt(diagonal_u * diagonal_u + diagonal_v * diagonal_v));
   for (std::vector<Point2d>& piece : pieces) {
     if (piece.size() < 2) continue;
     for (const int end : {0, 1}) {
@@ -1330,23 +1424,23 @@ inline bool curved_boolean_push_cut(std::vector<FaceCut>& cuts, std::vector<Poin
 // the first operand. The same 3D chain is projected into two different faces, so
 // its two copies differ by the projection error; healing each face with its own
 // copy would leave the shared edge with two curves that are not bit-identical and
-// the pcurves either side of the edge would not join. The chains are matched by
+// the vertices either side of the edge would not weld. The chains are matched by
 // their endpoints (either orientation) and the second operand adopts the first
 // operand's curve.
 inline void curved_boolean_unify_cut_curves(std::vector<std::vector<NurbsCurve>>& target,
                                             const std::vector<std::vector<NurbsCurve>>& source,
                                             double tolerance) {
-  const double slack = std::max(4.0 * tolerance, 1e-12);
+  // The two copies of one chain end on the two faces' own boundary crossings,
+  // which can differ by the junction slack the driver snaps endpoints with.
+  // Requiring less than that would make the pairing impossible by construction.
+  const double slack = std::max(64.0 * tolerance, 1e-12);
   for (std::vector<NurbsCurve>& face_curves : target) {
     for (NurbsCurve& curve : face_curves) {
       if (!curve.is_valid()) continue;
+      bool adopted = false;
       const std::pair<double, double> domain = curve.domain();
       const Point3d first = curve.eval(domain.first);
       const Point3d last = curve.eval(domain.second);
-      const NurbsCurve reversed = curve.reversed();
-      const std::pair<double, double> reversed_domain = reversed.domain();
-      const Point3d reversed_first = reversed.eval(reversed_domain.first);
-      const Point3d reversed_last = reversed.eval(reversed_domain.second);
       for (const std::vector<NurbsCurve>& others : source) {
         for (const NurbsCurve& candidate : others) {
           if (!candidate.is_valid()) continue;
@@ -1357,15 +1451,16 @@ inline void curved_boolean_unify_cut_curves(std::vector<std::vector<NurbsCurve>>
           const Point3d candidate_last = candidate.eval(candidate_domain.second);
           if (norm2(first - candidate_first) <= slack && norm2(last - candidate_last) <= slack) {
             curve = candidate;
+            adopted = true;
             break;
           }
           if (norm2(first - candidate_last) <= slack && norm2(last - candidate_first) <= slack) {
-            (void)reversed_first;
-            (void)reversed_last;
             curve = candidate.reversed();
+            adopted = true;
             break;
           }
         }
+        if (adopted) break;
       }
     }
   }
@@ -2279,7 +2374,7 @@ inline Result<CurvedBooleanResult> boolean_solid_curved(const Brep& a, SolidId a
   infos_a.reserve(faces_a.value().size());
   for (const FaceId id : faces_a.value()) {
     const Result<detail::CurvedBooleanFaceInfo> info =
-        detail::curved_boolean_face_info(a, id, tolerance);
+        detail::curved_boolean_face_info(a, id, tolerance, false);
     if (!info.has_value()) {
       record_failure();
       return info.error();
@@ -2290,12 +2385,38 @@ inline Result<CurvedBooleanResult> boolean_solid_curved(const Brep& a, SolidId a
   infos_b.reserve(faces_b.value().size());
   for (const FaceId id : faces_b.value()) {
     const Result<detail::CurvedBooleanFaceInfo> info =
-        detail::curved_boolean_face_info(b, id, tolerance);
+        detail::curved_boolean_face_info(b, id, tolerance, false);
     if (!info.has_value()) {
       record_failure();
       return info.error();
     }
     infos_b.push_back(info.value());
+  }
+
+  // Rim sampling rewrites every arc-bearing loop into a dense polyline on the
+  // shared circle.  It is only needed when a NURBS face takes part: an analytic
+  // pair keeps its chorded rims, which the analytic boundary crossings land on
+  // exactly, and sampling them would leave the two sides of an edge subdivided
+  // differently.
+  if (detail::curved_boolean_has_nurbs(infos_a) || detail::curved_boolean_has_nurbs(infos_b)) {
+    for (std::size_t index = 0; index < infos_a.size(); ++index) {
+      const Result<detail::CurvedBooleanFaceInfo> sampled =
+          detail::curved_boolean_face_info(a, faces_a.value()[index], tolerance, true);
+      if (!sampled.has_value()) {
+        record_failure();
+        return sampled.error();
+      }
+      infos_a[index] = sampled.value();
+    }
+    for (std::size_t index = 0; index < infos_b.size(); ++index) {
+      const Result<detail::CurvedBooleanFaceInfo> sampled =
+          detail::curved_boolean_face_info(b, faces_b.value()[index], tolerance, true);
+      if (!sampled.has_value()) {
+        record_failure();
+        return sampled.error();
+      }
+      infos_b[index] = sampled.value();
+    }
   }
 
   // A NURBS-walled operand is cut by plane and cylinder operands in this slice.
@@ -3102,4 +3223,3 @@ inline Result<CurvedBooleanResult> boolean_solid_curved(const Brep& a, SolidId a
 
 }  // namespace v1
 }  // namespace geom
-
