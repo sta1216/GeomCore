@@ -1829,19 +1829,46 @@ inline Result<std::vector<FaceId>> curved_boolean_operand_faces(const Brep& brep
   return faces;
 }
 
-// True when every face of `solid` stores a plane. A NURBS-walled operand is cut
-// by plane operands only in this slice (the cut curve is carried as one NURBS
-// curve per open chain on both fragments), so a curved partner is refused before
-// any cut work by `boolean_solid_curved`.
-inline bool curved_boolean_operand_is_planar(const Brep& brep, SolidId solid) {
+// True when every face of `solid` stores a plane or a cylinder. A NURBS-walled
+// operand is cut by plane and cylinder operands in this slice (the cut curve is
+// carried as one NURBS curve per open chain on both fragments), so a partner
+// with any other surface is refused before any cut work by
+// `boolean_solid_curved`.
+inline bool curved_boolean_operand_is_plane_or_cylinder(const Brep& brep, SolidId solid) {
   for (const ShellId shell : brep.solid_shells(solid)) {
     for (const FaceId id : brep.shell_faces(shell)) {
       const Face& entity = brep.face(id);
       if (entity.surface == kNoGeometry) return false;
-      if (std::get_if<Plane3>(&brep.geometry().surfaces[entity.surface]) == nullptr) return false;
+      const SurfaceGeometry& surface = brep.geometry().surfaces[entity.surface];
+      if (std::get_if<Plane3>(&surface) == nullptr &&
+          std::get_if<Cylinder3>(&surface) == nullptr) {
+        return false;
+      }
     }
   }
   return true;
+}
+
+// The refusal message for a cutter kind that M4d-5b still defers to M4d-5c, or
+// null when `solid` carries none of them.
+inline const char* curved_boolean_deferred_cutter_message(const Brep& brep, SolidId solid) {
+  bool sphere = false;
+  bool torus = false;
+  for (const ShellId shell : brep.solid_shells(solid)) {
+    for (const FaceId id : brep.shell_faces(shell)) {
+      const Face& entity = brep.face(id);
+      if (entity.surface == kNoGeometry) continue;
+      const SurfaceGeometry& surface = brep.geometry().surfaces[entity.surface];
+      if (std::get_if<Cone3>(&surface) != nullptr) {
+        return "boolean_solid_curved: cone cutters are deferred to M4d-5c";
+      }
+      if (std::get_if<Sphere3>(&surface) != nullptr) sphere = true;
+      if (std::get_if<Torus3>(&surface) != nullptr) torus = true;
+    }
+  }
+  if (sphere) return "boolean_solid_curved: sphere cutters are deferred to M4d-5c";
+  if (torus) return "boolean_solid_curved: torus cutters are deferred to M4d-5c";
+  return nullptr;
 }
 
 // A whole-sphere operand rebuilt on the shared frame: `a` and `b` are new
@@ -2243,6 +2270,52 @@ inline Result<CurvedBooleanResult> boolean_solid_curved(const Brep& a, SolidId a
     infos_b.push_back(info.value());
   }
 
+  // A NURBS-walled operand is cut by plane and cylinder operands in this slice.
+  // The cut curve is carried as one NURBS curve per open chain on both faces, so
+  // any partner surface outside that set is refused before any cut work. The test
+  // is on the operand faces, not on a particular overlapping pair, so a disjoint
+  // NURBS/sphere boolean is refused too. Cone, sphere and torus cutters are
+  // deferred to M4d-5c.
+  //
+  // Supported tolerance window: the NURBS path is exercised at 1e-4 and 1e-5 in
+  // tests/unit/boolean_nurbs_plane_test.cpp and
+  // tests/unit/boolean_nurbs_cylinder_test.cpp and by bench_m4d5/bench_m4d5b.
+  // Coarser tolerances are not supported: a clip against a spline wall can leave
+  // a fragment thinner than the membership band, and the boolean then refuses
+  // with "fragment representative lies on the other solid" rather than guessing
+  // its body.
+  //
+  // Known residuals of this slice (see ADR-0048): the two faces of a cut build
+  // their chains through their own projections and are matched by endpoint within
+  // 4*tolerance, so a chain that clips differently on each side falls back to a
+  // polyline and the assembler can refuse the result; a loop that mixes an exact
+  // arc span with a cut curve is healed by whichever span is engaged first.
+  {
+    const auto has_nurbs = [](const std::vector<detail::CurvedBooleanFaceInfo>& infos) {
+      return std::any_of(infos.begin(), infos.end(),
+                         [](const detail::CurvedBooleanFaceInfo& info) {
+                           return std::get_if<NurbsSurface>(info.surface) != nullptr;
+                         });
+    };
+    const bool a_nurbs = has_nurbs(infos_a);
+    const bool b_nurbs = has_nurbs(infos_b);
+    if (a_nurbs || b_nurbs) {
+      const Brep& partner = a_nurbs ? b : a;
+      const SolidId partner_solid = a_nurbs ? b_solid : a_solid;
+      if (const char* deferred =
+              detail::curved_boolean_deferred_cutter_message(partner, partner_solid)) {
+        record_failure();
+        return Error{Errc::unsupported, deferred, 0u, 0u};
+      }
+      if (!detail::curved_boolean_operand_is_plane_or_cylinder(partner, partner_solid)) {
+        record_failure();
+        return Error{Errc::unsupported,
+                     "boolean_solid_curved: NURBS operands need a plane or cylinder operand", 0u,
+                     0u};
+      }
+    }
+  }
+
   // A cone operand is only cut by planes. The analytic cone/plane cut circle, the
   // apex fan and the seam-only chart this driver now supports have no analogue
   // for a curved partner, so a cone paired with a cone, a torus, a cylinder or a
@@ -2267,34 +2340,6 @@ inline Result<CurvedBooleanResult> boolean_solid_curved(const Brep& a, SolidId a
       record_failure();
       return Error{Errc::unsupported,
                    "boolean_solid_curved: cone operands only support plane cutters", 0u, 0u};
-    }
-  }
-
-  // A NURBS-walled operand is cut by plane operands only in this slice. The cut
-  // curve is carried as one NURBS curve per open chain on both faces, which needs
-  // the partner's parameter rectangle to be a plane; a curved partner is deferred
-  // to M4d-5b. The test is on the operand faces, not on a particular overlapping
-  // pair, so a disjoint NURBS/cylinder boolean is refused too.
-  //
-  // Supported tolerance window: the NURBS path is exercised at 1e-4 and 1e-5 in
-  // tests/unit/boolean_nurbs_plane_test.cpp and by bench_m4d5. Coarser tolerances
-  // are not supported: a clip against a spline wall can leave a fragment thinner
-  // than the membership band, and the boolean then refuses with "fragment
-  // representative lies on the other solid" rather than guessing its body.
-  //
-  // Known residuals of this slice (see ADR-0048): the two faces of a cut build
-  // their chains through their own projections and are matched by endpoint within
-  // 4*tolerance, so a chain that clips differently on each side falls back to a
-  // polyline and the assembler can refuse the result; a loop that mixes an exact
-  // arc span with a cut curve is healed by whichever span is engaged first.
-  {
-    if ((detail::curved_boolean_has_nurbs(infos_a) &&
-         !detail::curved_boolean_operand_is_planar(b, b_solid)) ||
-        (detail::curved_boolean_has_nurbs(infos_b) &&
-         !detail::curved_boolean_operand_is_planar(a, a_solid))) {
-      record_failure();
-      return Error{Errc::unsupported,
-                   "boolean_solid_curved: NURBS operands need a plane operand", 0u, 0u};
     }
   }
 
