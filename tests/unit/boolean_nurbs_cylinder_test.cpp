@@ -294,3 +294,22 @@ TEST_CASE("nurbs cylinder boolean: keeps cylinder x box exact") {
   const double expected = kPi * kCylinderRadius * kCylinderRadius * kCylinderHeight;
   CHECK(relative_gap(volume_of(result.value()), expected) <= 1e-12);
 }
+TEST_CASE("nurbs cylinder boolean: rim samples are exact and shared") {
+  const double pi = 3.14159265358979323846;
+  const geom::CircleCurve3 circle{geom::Point3d{0.0, 0.0, 2.4}, geom::Vec3d{1.0, 0.0, 0.0},
+                                  geom::Vec3d{0.0, 1.0, 0.0}, 0.7};
+  const std::vector<geom::Point3d> samples =
+      geom::detail::curved_boolean_rim_samples(circle, 0.0, 0.5 * pi, 1e-3);
+  REQUIRE(samples.size() >= 3u);
+  for (const geom::Point3d& point : samples) {
+    const geom::Vec3d delta = point - circle.center;
+    const double radial = std::sqrt(geom::dot(delta, delta));
+    CHECK(std::abs(radial - circle.radius) <= 1e-12);
+    CHECK(std::abs(delta[2]) <= 1e-12);
+  }
+  CHECK(samples.front()[0] == circle.eval(0.0)[0]);
+  CHECK(samples.back()[0] == circle.eval(0.5 * pi)[0]);
+  const std::vector<geom::Point3d> again =
+      geom::detail::curved_boolean_rim_samples(circle, 0.0, 0.5 * pi, 1e-3);
+  CHECK(again.size() == samples.size());
+}

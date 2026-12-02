@@ -390,6 +390,34 @@ inline int curved_boolean_arc_chords(const CircleCurve3& circle, double t0, doub
 // circle: the samples are exact curve points, and a face reached through a
 // reversed coedge walks the same parameter range backwards, so both uses of an
 // arc produce the same point set.
+// Samples a circular rim from `t0` to `t1` with a fixed angular step derived from
+// `deflection`, keeping both endpoints exact. Both faces of a shared rim use the
+// same step, so their fragment boundaries carry identical vertices and no
+// healing is needed to weld them.
+inline std::vector<Point3d> curved_boolean_rim_samples(const CircleCurve3& circle, double t0,
+                                                       double t1, double deflection) {
+  constexpr double kRimPi = 3.14159265358979323846;
+  std::vector<Point3d> samples;
+  if (!circle.is_valid() || !(circle.radius > 0.0) || !std::isfinite(t0) ||
+      !std::isfinite(t1) || !(t1 > t0)) {
+    return samples;
+  }
+  double step = kRimPi;
+  if (deflection > 0.0 && deflection < circle.radius) {
+    step = 2.0 * std::acos(std::max(-1.0, 1.0 - deflection / circle.radius));
+  }
+  step = std::min(std::max(step, 2.0 * kRimPi / 4096.0), kRimPi / 8.0);
+  const double sweep = t1 - t0;
+  const std::size_t count =
+      std::max<std::size_t>(1u, static_cast<std::size_t>(std::ceil(sweep / step)));
+  samples.push_back(circle.eval(t0));
+  for (std::size_t k = 1; k < count; ++k) {
+    samples.push_back(
+        circle.eval(t0 + sweep * static_cast<double>(k) / static_cast<double>(count)));
+  }
+  samples.push_back(circle.eval(t1));
+  return samples;
+}
 inline Result<std::vector<Point2d>> curved_boolean_mesh_ring(const CurvedBooleanFaceInfo& info,
                                                              const FaceUvLoop& loop) {
   const std::size_t count = loop.points.size();
