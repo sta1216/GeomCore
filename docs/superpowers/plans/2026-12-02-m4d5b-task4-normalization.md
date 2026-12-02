@@ -98,3 +98,40 @@ stays 8/62; `brep: boolean_solid_curved defers*` stays green. Then Task 5-7
   what the shared helpers already do.
 - No lattice-based 1e-3 volume target: identity checks plus a coarse lattice stay
   as written in `tests/unit/boolean_nurbs_cylinder_test.cpp`.
+## Step 3 detail — approach A (chosen 2026-12-02)
+
+Goal: both faces of a shared circular boundary receive the same 3D rim points
+before the split, so welding never depends on healing.
+
+Facts found while reading:
+
+- `FaceUvLoop` already carries `arcs` (`std::vector<std::optional<FaceUvArcRef>>`),
+  so `face_loops_uv` knows which loop edges are exact circles;
+  `curved_boolean_mesh_ring` re-samples those arcs with `curved_boolean_arc_chords`
+  at the classification deflection.
+- `split_face_curved` calls `face_loops_uv` internally and rebuilds the boundary
+  as chord points, losing the arc provenance for the fragment loops.
+- `split_solid_heal_loop` only folds a run whose sweep is close to half a circle
+  (`if (std::abs(sweep) < kSplitSolidPi - angle_tolerance) return;`), so a rim
+  cut into short arcs is never re-engaged.
+
+Implementation checklist:
+
+1. Add `curved_boolean_rim_samples(const CircleCurve3&, double deflection)`
+   next to `curved_boolean_arc_chords`: start angle from the edge's stored
+   parameter domain, fixed angular step
+   `step = 2 * acos(max(-1.0, 1.0 - deflection / radius))`, clamped to
+   `[2 * pi / 4096, pi / 8]`, with the exact endpoint appended.
+2. In `curved_boolean_face_info` (or a wrapper used only by the boolean), replace
+   each loop segment that has an arc reference with those samples, keeping the
+   first vertex fixed and dropping the last if it duplicates the next loop point.
+   Do it for both operands with the same deflection so identical circles produce
+   identical point lists.
+3. Feed those loops to `split_face_curved` instead of letting it re-sample
+   (`split_face_curved` would need an overload taking pre-sampled loops, or a
+   flag that makes it call the same helper).
+4. Drop the now-redundant circle healing for these loops (keep it for analytic
+   paths that do not go through `split_face_curved`).
+5. Verify: `nurbs cylinder boolean:*` 9/9, `nurbs boolean:*` 8/62,
+   `brep: boolean_solid_curved defers*` green, then the analytic torus/cone
+   subsets (`curved boolean: torus*`) unchanged.
