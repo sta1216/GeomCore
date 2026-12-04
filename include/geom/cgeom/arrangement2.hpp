@@ -890,7 +890,13 @@ class Arrangement2 {
 
   // Builds the arrangement from closed input chains. Intersections are split
   // before the DCEL is assembled, so no two pieces cross in their interiors.
-  static Arrangement2 build(std::span<const ArrangementSegment> segments) {
+  // A positive `merge_tolerance` additionally merges split endpoints that land
+  // within that distance of each other: the splitter is exact at intersections,
+  // but an endpoint a producer placed on a vertex can come back a few ulps off
+  // it, and bitwise identity would keep two nodes for one point. The default
+  // zero keeps the original exact behaviour.
+  static Arrangement2 build(std::span<const ArrangementSegment> segments,
+                            double merge_tolerance = 0.0) {
     Arrangement2 arrangement;
     const detail::SplitResult split = detail::split_segments(segments);
     arrangement.input_pairs_ = split.input_pairs;
@@ -904,9 +910,12 @@ class Arrangement2 {
       arrangement.source_count_ = max_source + 1;
     }
 
-    // 1. Merge the split endpoints into vertices by exact coordinate equality.
-    // The endpoints below are exact doubles produced by the split stage, so
-    // bitwise equality is the right identity and no epsilon is involved.
+    // 1. Merge the split endpoints into vertices. The endpoints below are the
+    // exact doubles produced by the split stage, so bitwise equality is the
+    // right identity and no epsilon is involved; with a positive
+    // `merge_tolerance` a deterministic sweep additionally folds endpoints that
+    // the splitter returned a few ulps apart onto the lexicographically first
+    // representative of their cluster.
     std::vector<Point2d> points;
     points.reserve(split.segments.size() * 2);
     for (const detail::SplitSegment& piece : split.segments) {
@@ -923,12 +932,44 @@ class Arrangement2 {
                                return lhs[0] == rhs[0] && lhs[1] == rhs[1];
                              }),
                  points.end());
-    arrangement.vertices_ = std::move(points);
+    std::vector<Point2d> merged;
+    std::vector<std::uint32_t> point_vertex(points.size(), 0u);
+    merged.reserve(points.size());
+    if (merge_tolerance > 0.0) {
+      const double lowest = std::numeric_limits<double>::lowest();
+      for (std::size_t i = 0; i < points.size(); ++i) {
+        const Point2d& p = points[i];
+        const auto begin = std::lower_bound(merged.begin(), merged.end(),
+                                            Point2d{p[0] - merge_tolerance, lowest}, point_less);
+        std::uint32_t chosen = kNoFace;
+        for (auto it = begin; it != merged.end() && (*it)[0] <= p[0] + merge_tolerance; ++it) {
+          const double dx = (*it)[0] - p[0];
+          const double dy = (*it)[1] - p[1];
+          if (std::sqrt(dx * dx + dy * dy) <= merge_tolerance) {
+            chosen = static_cast<std::uint32_t>(it - merged.begin());
+            break;
+          }
+        }
+        if (chosen == kNoFace) {
+          chosen = static_cast<std::uint32_t>(merged.size());
+          merged.push_back(p);
+        }
+        point_vertex[i] = chosen;
+      }
+      arrangement.vertices_ = std::move(merged);
+    } else {
+      for (std::size_t i = 0; i < points.size(); ++i) point_vertex[i] = static_cast<std::uint32_t>(i);
+      arrangement.vertices_ = points;
+    }
 
-    const auto vertex_id = [&arrangement, &point_less](const Point2d& p) noexcept {
-      const auto it = std::lower_bound(arrangement.vertices_.begin(),
-                                       arrangement.vertices_.end(), p, point_less);
-      return static_cast<std::uint32_t>(it - arrangement.vertices_.begin());
+    const auto vertex_id = [&arrangement, &point_less, &points, &point_vertex](const Point2d& p) noexcept {
+      const auto it = std::lower_bound(points.begin(), points.end(), p, point_less);
+      if (it == points.end() || (*it)[0] != p[0] || (*it)[1] != p[1]) {
+        const auto direct = std::lower_bound(arrangement.vertices_.begin(),
+                                             arrangement.vertices_.end(), p, point_less);
+        return static_cast<std::uint32_t>(direct - arrangement.vertices_.begin());
+      }
+      return point_vertex[static_cast<std::size_t>(it - points.begin())];
     };
 
     // 2. Aggregate undirected edges, keeping the signed low->high delta of every

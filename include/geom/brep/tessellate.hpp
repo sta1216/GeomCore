@@ -1445,7 +1445,12 @@ inline bool tessellate_ring_rectilinear(const std::vector<Point2d>& points) {
     const Point2d& a = points[i];
     const Point2d& b = points[(i + 1) % points.size()];
     const double scale = 1.0 + std::max(std::fabs(a[0]), std::fabs(a[1]));
-    const double tolerance = 1e-9 * scale;
+    // A trim curve of a NURBS patch projects onto a line of constant u or v only
+    // up to the projection and trim tolerances: a chain payload built in the
+    // input chart and re-projected in the result chart misses the line by up to
+    // about 1e-8, which is far below any genuine slant, so the band decomposition
+    // still applies.
+    const double tolerance = 1e-8 * scale;
     const double du = std::fabs(b[0] - a[0]);
     const double dv = std::fabs(b[1] - a[1]);
     if (du > tolerance && dv > tolerance) return false;
@@ -1477,7 +1482,7 @@ inline void tessellate_snap_rectilinear_ring(std::vector<Point2d>& points) {
   }
   const double scale =
       1.0 + std::max({std::fabs(u_min), std::fabs(u_max), std::fabs(v_min), std::fabs(v_max)});
-  const double tolerance = 1e-9 * scale;
+  const double tolerance = 1e-8 * scale;
   const bool snap_u = (u_max - u_min) > tolerance;
   const bool snap_v = (v_max - v_min) > tolerance;
   for (Point2d& point : points) {
@@ -1494,8 +1499,111 @@ inline void tessellate_snap_rectilinear_ring(std::vector<Point2d>& points) {
   }
 }
 
-inline constexpr double kStripEps = 1e-12;
+// Collapses the coordinate noise a chart projection leaves on a ring that is
+// rectilinear in exact arithmetic: the samples of one cut wall arrive with the
+// same parameter up to the projection error, and the strip mesher classifies a
+// segment as flat only when its other coordinate is bitwise constant. Clustering
+// the coordinate values within the same tolerance snaps one wall onto a single
+// column without moving any vertex: the ring positions are the shared pool and
+// only the classification parameters change.
+inline void tessellate_quantise_ring_coordinates(std::vector<Point2d>& points) {
+  if (points.size() < 3u) return;
+  const double scale = 1.0 + std::max({std::fabs(points[0][0]), std::fabs(points[0][1])});
+  const double tolerance = 1e-8 * scale;
+  for (int axis = 0; axis < 2; ++axis) {
+    std::vector<double> values;
+    values.reserve(points.size());
+    for (const Point2d& point : points) values.push_back(point[axis]);
+    std::sort(values.begin(), values.end());
+    std::vector<double> clusters;
+    clusters.reserve(values.size());
+    double sum = values.front();
+    std::size_t run = 1u;
+    for (std::size_t i = 1u; i < values.size(); ++i) {
+      if (values[i] - values[i - 1u] <= tolerance) {
+        sum += values[i];
+        ++run;
+        continue;
+      }
+      clusters.push_back(sum / static_cast<double>(run));
+      sum = values[i];
+      run = 1u;
+    }
+    clusters.push_back(sum / static_cast<double>(run));
+    clusters.erase(std::unique(clusters.begin(), clusters.end()), clusters.end());
+    for (Point2d& point : points) {
+      const auto at = std::lower_bound(clusters.begin(), clusters.end(), point[axis]);
+      const double upper = at == clusters.end() ? clusters.back() : *at;
+      const double lower = at == clusters.begin() ? clusters.front() : *(at - 1);
+      point[axis] = std::fabs(point[axis] - lower) <= std::fabs(upper - point[axis]) ? lower : upper;
+    }
+  }
+}
 
+// Canonicalises a trim that follows parameter lines up to the chart's own
+// curvature: a cut wall that the intersector samples along the exact surface may
+// wander by a fraction of a percent of the chart while the strip mesher classifies
+// a segment as flat only when one coordinate is bitwise constant. Every maximal
+// run of near-vertical segments takes one mean u, every run of near-horizontal
+// segments one mean v, so the ring becomes rectilinear without moving a vertex in
+// space: the ring positions are the shared vertex pool and the strip mesher emits
+// exactly those. Returns false when any segment is genuinely slanted.
+inline bool tessellate_canonicalise_ring_runs(std::vector<Point2d>& points) {
+  const std::size_t count = points.size();
+  if (count < 4u) return false;
+  constexpr double kSlantRatio = 1e-2;
+  std::vector<int> kind(count, 0);  // 1 vertical, 2 horizontal, 0 slanted
+  for (std::size_t i = 0; i < count; ++i) {
+    const Point2d& a = points[i];
+    const Point2d& b = points[(i + 1u) % count];
+    const double du = std::fabs(a[0] - b[0]);
+    const double dv = std::fabs(a[1] - b[1]);
+    if (du == 0.0 && dv == 0.0) continue;
+    if (du <= kSlantRatio * dv) {
+      kind[i] = 1;
+    } else if (dv <= kSlantRatio * du) {
+      kind[i] = 2;
+    } else {
+      return false;
+    }
+  }
+  std::size_t rotate = count;
+  for (std::size_t i = 0; i < count; ++i) {
+    if (kind[i] != kind[(i + count - 1u) % count]) {
+      rotate = i;
+      break;
+    }
+  }
+  if (rotate == count) return false;  // one kind all the way round: nothing to canonicalise
+  std::size_t index = rotate;
+  for (std::size_t visited = 0; visited < count;) {
+    const int value = kind[index];
+    std::size_t run = 0;
+    double sum = 0.0;
+    std::size_t cursor = index;
+    while (kind[cursor] == value) {
+      sum += value == 1 ? points[cursor][0] : points[cursor][1];
+      ++run;
+      ++visited;
+      cursor = (cursor + 1u) % count;
+      if (cursor == rotate) break;
+    }
+    const double mean = sum / static_cast<double>(run);
+    cursor = index;
+    for (std::size_t step = 0; step < run; ++step) {
+      if (value == 1) {
+        points[cursor][0] = mean;
+      } else {
+        points[cursor][1] = mean;
+      }
+      cursor = (cursor + 1u) % count;
+    }
+    index = cursor;
+  }
+  return true;
+}
+
+inline constexpr double kStripEps = 1e-12;
 inline Result<bool> tessellate_trimmed_strip_triangles_impl(
     TessellateState& state, const FaceUvProjection& projection, const TessellateTrimmedRing& outer,
     std::span<const TessellateTrimmedRing> holes, std::span<const double> extra_levels, FaceId id,
@@ -1540,6 +1648,13 @@ inline Result<bool> tessellate_trimmed_strip_triangles_impl(
   const double bound_tolerance =
       1e-9 * (1.0 + std::max({std::fabs(u_min), std::fabs(u_max), std::fabs(v_min),
                               std::fabs(v_max)}));
+  // A trim that follows parameter lines up to the chart's own curvature arrives a
+  // little off axis: one cut wall's samples differ in u by a fraction of the chart
+  // span. The mesher classifies rows and walls by equality, so it uses a slack
+  // scaled to the ring instead of machine epsilon. No vertex moves: the ring's
+  // positions stay the shared pool, and the bands' zippers already stitch rows
+  // whose chains disagree.
+  const double strip_eps = std::max(kStripEps, 1e-6 * std::max(u_max - u_min, v_max - v_min));
   for (const TessellateTrimmedRing& hole : holes) {
     for (const Point2d& point : hole.points) {
       if (point[0] < u_min - bound_tolerance || point[0] > u_max + bound_tolerance ||
@@ -1555,8 +1670,8 @@ inline Result<bool> tessellate_trimmed_strip_triangles_impl(
       const Point2d& b = ring->points[(i + 1) % ring_count];
       xs.push_back(a[0]);
       ys.push_back(a[1]);
-      const bool flat_v = std::fabs(a[1] - b[1]) <= kStripEps;
-      const bool flat_u = std::fabs(a[0] - b[0]) <= kStripEps;
+      const bool flat_v = std::fabs(a[1] - b[1]) <= strip_eps;
+      const bool flat_u = std::fabs(a[0] - b[0]) <= strip_eps;
       if (!flat_v && !flat_u) return false;
       if (flat_v && !flat_u) {
         horizontals.push_back(Horizontal{a[1], std::min(a[0], b[0]), std::max(a[0], b[0])});
@@ -1565,12 +1680,12 @@ inline Result<bool> tessellate_trimmed_strip_triangles_impl(
       }
     }
   }
-  auto sort_unique = [](std::vector<double>& values) {
+  auto sort_unique = [strip_eps](std::vector<double>& values) {
     std::sort(values.begin(), values.end());
     std::vector<double> unique;
     unique.reserve(values.size());
     for (const double value : values) {
-      if (unique.empty() || value - unique.back() > kStripEps) unique.push_back(value);
+      if (unique.empty() || value - unique.back() > strip_eps) unique.push_back(value);
     }
     values = std::move(unique);
   };
@@ -1585,14 +1700,14 @@ inline Result<bool> tessellate_trimmed_strip_triangles_impl(
 
   const auto on_boundary = [&](double v, double u) {
     for (const Horizontal& segment : horizontals) {
-      if (std::fabs(segment.v - v) <= kStripEps && u >= segment.u0 - kStripEps &&
-          u <= segment.u1 + kStripEps) {
+      if (std::fabs(segment.v - v) <= strip_eps && u >= segment.u0 - strip_eps &&
+          u <= segment.u1 + strip_eps) {
         return true;
       }
     }
     for (const Vertical& segment : verticals) {
-      if (std::fabs(segment.u - u) <= kStripEps && v >= segment.v0 - kStripEps &&
-          v <= segment.v1 + kStripEps) {
+      if (std::fabs(segment.u - u) <= strip_eps && v >= segment.v0 - strip_eps &&
+          v <= segment.v1 + strip_eps) {
         return true;
       }
     }
@@ -1602,7 +1717,7 @@ inline Result<bool> tessellate_trimmed_strip_triangles_impl(
   const double v_low = levels.front();
   const double v_high = levels.back();
   const auto is_cap = [&](double v) {
-    return std::fabs(v - v_low) <= kStripEps || std::fabs(v - v_high) <= kStripEps;
+    return std::fabs(v - v_low) <= strip_eps || std::fabs(v - v_high) <= strip_eps;
   };
 
   // Builds the sorted chain of row `v` inside [u0, u1]. Cap rows (the circles the
@@ -1617,24 +1732,24 @@ inline Result<bool> tessellate_trimmed_strip_triangles_impl(
       for (const Point2d& point : ring->points) {
         const double pu = point[0];
         const double pv = point[1];
-        if (std::fabs(pv - v) <= kStripEps && pu >= u0 - kStripEps && pu <= u1 + kStripEps) {
+        if (std::fabs(pv - v) <= strip_eps && pu >= u0 - strip_eps && pu <= u1 + strip_eps) {
           chain.u.push_back(pu);
         }
       }
     }
     if (!is_cap(v)) {
       for (const double u : xs) {
-        if (u > u0 + kStripEps && u < u1 - kStripEps && !on_boundary(v, u)) {
+        if (u > u0 + strip_eps && u < u1 - strip_eps && !on_boundary(v, u)) {
           chain.u.push_back(u);
         }
       }
     }
     std::sort(chain.u.begin(), chain.u.end());
     chain.u.erase(std::unique(chain.u.begin(), chain.u.end(),
-                              [](double a, double b) { return b - a <= kStripEps; }),
+                              [strip_eps](double a, double b) { return b - a <= strip_eps; }),
                   chain.u.end());
     if (chain.u.size() < 2) return std::nullopt;
-    if (std::fabs(chain.u.front() - u0) > 1e-9 || std::fabs(chain.u.back() - u1) > 1e-9) {
+    if (std::fabs(chain.u.front() - u0) > strip_eps || std::fabs(chain.u.back() - u1) > strip_eps) {
       return std::nullopt;
     }
     return chain;
@@ -1657,8 +1772,8 @@ inline Result<bool> tessellate_trimmed_strip_triangles_impl(
     for (const TessellateTrimmedRing* ring : rings) {
       for (std::size_t i = 0; i < ring->points.size(); ++i) {
         const Point2d& point = ring->points[i];
-        if (std::fabs(point[0] - u) <= kStripEps && point[1] >= va - kStripEps &&
-            point[1] <= vb + kStripEps) {
+        if (std::fabs(point[0] - u) <= strip_eps && point[1] >= va - strip_eps &&
+            point[1] <= vb + strip_eps) {
           ordered.emplace_back(point[1], ring->positions[i]);
         }
       }
@@ -2167,10 +2282,13 @@ inline Result<void> tessellate_trimmed_face(TessellateState& state, const Brep& 
     }
   }
   if (!tessellate_ring_rectilinear(outer.front().points)) {
-    return Error{Errc::unsupported,
-                 "tessellate: trimmed curved face boundary is not rectilinear", id.index(), 0u};
+    if (!tessellate_canonicalise_ring_runs(outer.front().points)) {
+      return Error{Errc::unsupported,
+                   "tessellate: trimmed curved face boundary is not rectilinear", id.index(), 0u};
+    }
   }
   tessellate_snap_rectilinear_ring(outer.front().points);
+  tessellate_quantise_ring_coordinates(outer.front().points);
   for (TessellateTrimmedRing& hole : holes) {
     if (!tessellate_ring_rectilinear(hole.points)) {
       return Error{Errc::unsupported,
@@ -2178,6 +2296,7 @@ inline Result<void> tessellate_trimmed_face(TessellateState& state, const Brep& 
                    0u};
     }
     tessellate_snap_rectilinear_ring(hole.points);
+    tessellate_quantise_ring_coordinates(hole.points);
   }
 
   // A cheap upper bound on the triangles the generic path can emit is checked

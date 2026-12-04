@@ -3030,7 +3030,13 @@ inline Result<std::vector<CurvedFragment>> split_face_curved(
                  "split_face_curved: segment intersection is not representable",
                  face.index(), 0u};
   }
-  const Arrangement2 arrangement = Arrangement2::build(segments);
+  // The splitter is exact at intersections but can return an endpoint a few ulps
+  // off the vertex the producer placed it on; merging within the same radius the
+  // endpoint welds use keeps one node per point, so a chain cannot dangle.
+  // Only the splitter's own rounding is merged (far below `tolerance`, so a
+  // genuinely tiny island stays a distinct node).
+  const double arrangement_merge = std::min(snap_radius, 1e-9 * extent);
+  const Arrangement2 arrangement = Arrangement2::build(segments, arrangement_merge);
 
   // Every bounded cycle is a candidate fragment boundary. A cycle is material
   // when the boundary source winds around it; hole rings contribute the opposite

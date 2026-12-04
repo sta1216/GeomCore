@@ -841,17 +841,39 @@ inline Result<TriMesh> curved_boolean_solid_mesh(const Brep& brep,
 // seam windowing live in trim_domain.hpp; only the boolean-specific re-basing of
 // a closed cut that winds once around a periodic axis stays here.
 inline std::vector<std::vector<Point2d>> curved_boolean_cut_chains(
-    const SsiCurve& curve, bool a_side, const CurvedBooleanFaceInfo& face, double tolerance) {
+    const SsiCurve& curve, bool a_side, const CurvedBooleanFaceInfo& face, double tolerance,
+    bool project_from_trace = false) {
   std::vector<Point2d> points;
   points.reserve(curve.segments.size() + 1);
-  auto push = [&points](const std::array<double, 2>& params) {
-    points.push_back(Point2d{params[0], params[1]});
+  // The intersector answers in the patch's own parameters, and those need not
+  // match the chart the face's loops use: the chart is built from the face
+  // normal, so a cap reached with its normal reversed mirrors both axes. The
+  // chain is therefore projected from the trace's 3D samples, the same way
+  // `face_loops_uv` builds the loops it is clipped against, so both sides of a
+  // cut speak one chart. A sample the chart cannot hold is kept in the
+  // intersector's parameters: refusing the whole chain there would drop a cut.
+  Point2d previous{};
+  bool has_previous = false;
+  auto push = [&](const Point3d& sample, const std::array<double, 2>& params) {
+    if (!project_from_trace) {
+      points.push_back(Point2d{params[0], params[1]});
+      previous = points.back();
+      has_previous = true;
+      return;
+    }
+    const Result<Point2d> uv =
+        face_uv_project(face.projection, sample, previous[0], has_previous);
+    const Point2d point = uv.has_value() ? uv.value() : Point2d{params[0], params[1]};
+    points.push_back(point);
+    previous = point;
+    has_previous = true;
   };
   for (const SsiSegment& segment : curve.segments) {
-    push(a_side ? segment.ua : segment.va);
+    push(segment.a, a_side ? segment.ua : segment.va);
   }
   if (!curve.segments.empty()) {
-    push(a_side ? curve.segments.back().ub : curve.segments.back().vb);
+    const SsiSegment& last = curve.segments.back();
+    push(last.b, a_side ? last.ub : last.vb);
   }
 
   trim_face_unwrap_axis(points, 0, face.projection.periodic_u(), face.u);
@@ -1192,6 +1214,175 @@ inline Result<Point3d> curved_boolean_boundary_crossing(const CurvedBooleanFaceI
   return best;
 }
 
+// The distance from `point` to `circle`: the in-plane radial gap and the
+// out-of-plane offset combined, so it is zero exactly on the circle.
+inline double curved_boolean_circle_distance(const CircleCurve3& circle, const Point3d& point) {
+  const auto unit_axis = [](const Vec3d& axis) {
+    const double length = std::sqrt(dot(axis, axis));
+    if (!(length > 0.0)) return Vec3d{1.0, 0.0, 0.0};
+    return Vec3d{axis[0] / length, axis[1] / length, axis[2] / length};
+  };
+  const Vec3d x_axis = unit_axis(circle.x_axis);
+  const Vec3d y_axis = unit_axis(circle.y_axis);
+  const Vec3d normal = unit_axis(cross(x_axis, y_axis));
+  const Vec3d offset = point - circle.center;
+  const double out_of_plane = dot(offset, normal);
+  const Vec3d in_plane = offset - normal * out_of_plane;
+  const double radial = std::sqrt(dot(in_plane, in_plane)) - circle.radius;
+  return std::sqrt(radial * radial + out_of_plane * out_of_plane);
+}
+
+// The traced cut chain lies on the intersection curve, so three well separated
+// samples recover that circle to rounding error whenever the intersection
+// really is one. A chain that does not fit a circle within the slack reports no
+// circle and the corner refinement keeps the surface residual instead.
+inline Result<CircleCurve3> curved_boolean_chain_circle(const CurvedBooleanFaceInfo& face,
+                                                        const std::vector<Point2d>& chain,
+                                                        double tolerance) {
+  const auto reject = [](const char* message) {
+    return Result<CircleCurve3>{Error{Errc::numeric_failure, message, 0u, 0u}};
+  };
+  if (chain.size() < 3) {
+    return reject("boolean_solid_curved: a cut chain has too few samples to fit a circle");
+  }
+  const auto unit_axis = [](const Vec3d& axis) {
+    const double length = std::sqrt(dot(axis, axis));
+    if (!(length > 0.0)) return Vec3d{1.0, 0.0, 0.0};
+    return Vec3d{axis[0] / length, axis[1] / length, axis[2] / length};
+  };
+  const std::size_t last = chain.size() - 1;
+  const std::size_t middle = last / 2;
+  const Result<Point3d> p0 = face_uv_eval(face.projection, chain[0]);
+  const Result<Point3d> p1 = face_uv_eval(face.projection, chain[middle]);
+  const Result<Point3d> p2 = face_uv_eval(face.projection, chain[last]);
+  if (!p0.has_value() || !p1.has_value() || !p2.has_value()) {
+    return reject("boolean_solid_curved: a cut chain sample has no surface point");
+  }
+  const Vec3d a = p1.value() - p0.value();
+  const Vec3d b = p2.value() - p0.value();
+  const double a_length = std::sqrt(dot(a, a));
+  if (!(a_length > 0.0)) {
+    return reject("boolean_solid_curved: a cut chain is too short to fit a circle");
+  }
+  const Vec3d x_axis = unit_axis(a);
+  const Vec3d normal = unit_axis(cross(a, b));
+  const Vec3d y_axis = unit_axis(cross(normal, x_axis));
+  const double bx = dot(b, x_axis);
+  const double by = dot(b, y_axis);
+  if (!(std::fabs(by) > 0.0)) {
+    return reject("boolean_solid_curved: a cut chain is straight and has no circle");
+  }
+  // In the (x_axis, y_axis) plane the three samples are (0, 0), (a_length, 0)
+  // and (bx, by), so their circumcentre is the circle's centre.
+  const double centre_x = 0.5 * a_length;
+  const double centre_y = (bx * bx + by * by - a_length * bx) / (2.0 * by);
+  const double radius = std::sqrt(centre_x * centre_x + centre_y * centre_y);
+  CircleCurve3 circle{};
+  circle.center = Point3d{p0.value()[0] + x_axis[0] * centre_x + y_axis[0] * centre_y,
+                          p0.value()[1] + x_axis[1] * centre_x + y_axis[1] * centre_y,
+                          p0.value()[2] + x_axis[2] * centre_x + y_axis[2] * centre_y};
+  circle.x_axis = x_axis;
+  circle.y_axis = y_axis;
+  circle.radius = radius;
+  if (!circle.is_valid()) {
+    return reject("boolean_solid_curved: a cut chain does not fit a circle");
+  }
+  const double slack = std::max(8.0 * tolerance, 1e-9);
+  for (const Point2d& sample_uv : chain) {
+    const Result<Point3d> sample = face_uv_eval(face.projection, sample_uv);
+    if (!sample.has_value()) {
+      return reject("boolean_solid_curved: a cut chain sample has no surface point");
+    }
+    if (!(curved_boolean_circle_distance(circle, sample.value()) <= slack)) {
+      return reject("boolean_solid_curved: a cut chain does not fit a circle");
+    }
+  }
+  return circle;
+}
+// The distance from `point` to the surface of `face`: zero when the point lies
+// on it. The projection runs with the caller's slack because a corner reached
+// from the other operand's boundary sits a chord error off this surface.
+inline double curved_boolean_surface_residual(const CurvedBooleanFaceInfo& face,
+                                              const Point3d& point, double tolerance) {
+  FaceUvProjection lax = face.projection;
+  lax.tolerance = tolerance;
+  const Result<Point2d> uv = face_uv_project(lax, point, 0.0, true);
+  if (!uv.has_value()) return std::numeric_limits<double>::infinity();
+  const Result<Point3d> on_surface = face_uv_eval(face.projection, uv.value());
+  if (!on_surface.has_value()) return std::numeric_limits<double>::infinity();
+  const Vec3d gap = on_surface.value() - point;
+  return std::sqrt(dot(gap, gap));
+}
+
+// A corner where a cut leaves the region is the point where one operand's
+// boundary circle meets the other operand's surface. The traced chain only
+// approximates that point: its own chord error moves the crossing along the
+// boundary, and a NURBS partner offers no analytic circle to intersect. Land
+// the corner on the surface by walking the boundary circle, so both operands
+// compute the same three-dimensional point no matter which side of the pair
+// they are.
+inline Result<Point3d> curved_boolean_boundary_corner(const CurvedBooleanFaceInfo& boundary_face,
+                                                     const CurvedBooleanFaceInfo& surface_face,
+                                                     const CircleCurve3* cut_circle,
+                                                     const Point3d& point, double tolerance) {
+  const FaceUvArcRef* arc_ref = nullptr;
+  double arc_offset = std::numeric_limits<double>::infinity();
+  for (const FaceUvLoop& loop : boundary_face.loops) {
+    for (const std::optional<FaceUvArcRef>& arc : loop.arcs) {
+      if (!arc.has_value()) continue;
+      const Vec3d radial = point - arc->circle.center;
+      const double offset = std::fabs(std::sqrt(dot(radial, radial)) - arc->circle.radius);
+      if (!(offset < arc_offset)) continue;
+      arc_offset = offset;
+      arc_ref = &*arc;
+    }
+  }
+  if (arc_ref == nullptr || !(arc_offset <= tolerance)) {
+    return Error{Errc::numeric_failure,
+                 "boolean_solid_curved: a cut corner is not on a boundary circle", 0u, 0u};
+  }
+  const CircleCurve3& circle = arc_ref->circle;
+  const auto unit = [](const Vec3d& axis) {
+    const double length = std::sqrt(dot(axis, axis));
+    if (!(length > 0.0)) return Vec3d{1.0, 0.0, 0.0};
+    return Vec3d{axis[0] / length, axis[1] / length, axis[2] / length};
+  };
+  const Vec3d x_axis = unit(circle.x_axis);
+  const Vec3d y_axis = unit(circle.y_axis);
+  const auto at = [&](double angle) {
+    const double cosine = std::cos(angle);
+    const double sine = std::sin(angle);
+    return Point3d{circle.center[0] + circle.radius * (x_axis[0] * cosine + y_axis[0] * sine),
+                   circle.center[1] + circle.radius * (x_axis[1] * cosine + y_axis[1] * sine),
+                   circle.center[2] + circle.radius * (x_axis[2] * cosine + y_axis[2] * sine)};
+  };
+  const auto objective = [&](const Point3d& candidate) {
+    if (cut_circle != nullptr) return curved_boolean_circle_distance(*cut_circle, candidate);
+    return curved_boolean_surface_residual(surface_face, candidate, tolerance);
+  };
+  const double center = face_uv_circle_angle(circle, point);
+  double low = center - std::max(1e-3, 16.0 * tolerance / std::max(circle.radius, 1e-12));
+  double high = center + std::max(1e-3, 16.0 * tolerance / std::max(circle.radius, 1e-12));
+  constexpr int kSteps = 72;
+  const double ratio = 0.5 * (std::sqrt(5.0) - 1.0);
+  for (int step = 0; step < kSteps; ++step) {
+    const double first = high - ratio * (high - low);
+    const double second = low + ratio * (high - low);
+    if (objective(at(first)) <= objective(at(second))) {
+      high = second;
+    } else {
+      low = first;
+    }
+  }
+  const double angle = 0.5 * (low + high);
+  const double residual = curved_boolean_surface_residual(surface_face, at(angle), tolerance);
+  if (!(residual <= std::max(8.0 * tolerance, 1e-9))) {
+    return Error{Errc::numeric_failure,
+                 "boolean_solid_curved: a cut corner did not land on the other operand", 0u, 0u};
+  }
+  return at(angle);
+}
+
 // The region of a face in its own parameter chart. A seam-only face stores a
 // zero-area seam slit, so membership must be tested against the synthesized
 // rectangle instead (the caller's cut can only cross that rectangle).
@@ -1291,8 +1482,15 @@ inline std::vector<std::vector<Point2d>> curved_boolean_clip_pair(
         face, points[from], points[to], curve, nullptr, tolerance);
     const Result<Point3d> other_cross = curved_boolean_boundary_crossing(
         other, points[from], points[to], curve, nullptr, tolerance);
-    const Result<Point3d>& preferred = own_flags[outside] ? other_cross : own_cross;
-    const Result<Point3d>& fallback = own_flags[outside] ? own_cross : other_cross;
+    // Only a NURBS pair needs the crossing to come from the face that rejected
+    // the sample: its chorded chart is what made the corner inexact in the first
+    // place. An analytic pair crosses both charts exactly, so it keeps the
+    // long-standing order (own boundary first) and its corners stay identical.
+    const bool flag_aware = std::get_if<NurbsSurface>(face.surface) != nullptr ||
+                            std::get_if<NurbsSurface>(other.surface) != nullptr;
+    const bool prefer_other = flag_aware && own_flags[outside];
+    const Result<Point3d>& preferred = prefer_other ? other_cross : own_cross;
+    const Result<Point3d>& fallback = prefer_other ? own_cross : other_cross;
     for (const Result<Point3d>* candidate : {&preferred, &fallback}) {
       if (!candidate->has_value()) continue;
       const Result<Point2d> uv =
@@ -1364,11 +1562,44 @@ inline std::vector<std::vector<Point2d>> curved_boolean_clip_pair(
         hit = curved_boolean_boundary_crossing(other, next.value(), tip.value(), curve,
                                                &tip.value(), tolerance);
       }
-      if (!hit.has_value()) continue;
-      const Vec3d gap = hit.value() - tip.value();
-      if (!(std::sqrt(dot(gap, gap)) <= junction_tol)) continue;
+      // An analytic pair crosses exactly in both parameterizations, so its
+      // traced crossing already is the shared corner and is the only corner it
+      // may use: moving it would part the two faces by the chord error of
+      // whichever trace is coarser. A NURBS patch is different - its parameters
+      // are not orthogonal to its chords, so the traced crossing can sit a
+      // junction slack away from the true corner, and skipping the refinement
+      // there would leave this face healing a chord where the partner heals an
+      // arc.
+      const bool nurbs_pair = std::get_if<NurbsSurface>(face.surface) != nullptr ||
+                              std::get_if<NurbsSurface>(other.surface) != nullptr;
+      if (!nurbs_pair) {
+        if (!hit.has_value()) continue;
+        const Vec3d gap = hit.value() - tip.value();
+        if (!(std::sqrt(dot(gap, gap)) <= junction_tol)) continue;
+      }
+      // The crossing is only as exact as the traced chord, so the corner is not
+      // yet the same point the partner face computes. Resolve it as the boundary
+      // circle meeting the other surface: whichever face owns the circle, both
+      // sides then land on one exact point.
+      Point3d corner = hit.has_value() ? hit.value() : tip.value();
+      if (nurbs_pair) {
+        const double slack = std::max(64.0 * tolerance,
+                                      1e-5 * std::sqrt(diagonal_u * diagonal_u +
+                                                       diagonal_v * diagonal_v));
+        const Result<CircleCurve3> fitted = curved_boolean_chain_circle(face, chain, tolerance);
+        const CircleCurve3* cut_circle = fitted.has_value() ? &fitted.value() : nullptr;
+        const Result<Point3d> refined =
+            curved_boolean_boundary_corner(face, other, cut_circle, corner, slack);
+        if (refined.has_value()) {
+          corner = refined.value();
+        } else {
+          const Result<Point3d> partner =
+              curved_boolean_boundary_corner(other, face, cut_circle, corner, slack);
+          if (partner.has_value()) corner = partner.value();
+        }
+      }
       const Result<Point2d> projected =
-          face_uv_project(face.projection, hit.value(), piece[index][0], true);
+          face_uv_project(face.projection, corner, piece[index][0], true);
       if (projected.has_value()) piece[index] = projected.value();
     }
   }
@@ -2401,7 +2632,7 @@ inline Result<CurvedBooleanResult> boolean_solid_curved(const Brep& a, SolidId a
   if (detail::curved_boolean_has_nurbs(infos_a) || detail::curved_boolean_has_nurbs(infos_b)) {
     for (std::size_t index = 0; index < infos_a.size(); ++index) {
       const Result<detail::CurvedBooleanFaceInfo> sampled =
-          detail::curved_boolean_face_info(a, faces_a.value()[index], tolerance, true);
+          detail::curved_boolean_face_info(a, faces_a.value()[index], tolerance, false);
       if (!sampled.has_value()) {
         record_failure();
         return sampled.error();
@@ -2410,7 +2641,7 @@ inline Result<CurvedBooleanResult> boolean_solid_curved(const Brep& a, SolidId a
     }
     for (std::size_t index = 0; index < infos_b.size(); ++index) {
       const Result<detail::CurvedBooleanFaceInfo> sampled =
-          detail::curved_boolean_face_info(b, faces_b.value()[index], tolerance, true);
+          detail::curved_boolean_face_info(b, faces_b.value()[index], tolerance, false);
       if (!sampled.has_value()) {
         record_failure();
         return sampled.error();
@@ -2615,6 +2846,11 @@ inline Result<CurvedBooleanResult> boolean_solid_curved(const Brep& a, SolidId a
   // Decide that from the operation and the operand bounds before any cut work:
   // such a fragment is discarded anyway, and a cut that cannot be traced would
   // otherwise mask the real limitation with a numeric failure.
+  // Closed cut chains are refused below: carrying one would need a closed NURBS
+  // payload plus a seam vertex that neither operand owns. The flag also decides
+  // how a flipped curved fragment can be baked (see the pre-check below).
+  const bool nurbs_chains =
+      detail::curved_boolean_has_nurbs(infos_a) || detail::curved_boolean_has_nurbs(infos_b);
   {
     const auto operand_bounds =
         [](const std::vector<detail::CurvedBooleanFaceInfo>& infos) {
@@ -2637,16 +2873,27 @@ inline Result<CurvedBooleanResult> boolean_solid_curved(const Brep& a, SolidId a
     const detail::CurvedBooleanBounds bounds_b = operand_bounds(infos_b);
     if (detail::curved_boolean_bounds_overlap(bounds_a, bounds_b, tolerance)) {
       const auto flipped_face =
-          [op](const Brep& operand,
+          [op, nurbs_chains](const Brep& operand,
                const std::vector<detail::CurvedBooleanFaceInfo>& infos,
                bool from_a) -> std::optional<std::uint32_t> {
         for (const detail::CurvedBooleanFaceInfo& info : infos) {
           if (std::holds_alternative<Plane3>(*info.surface)) continue;
           // A spherical fragment can be emitted with a flipped normal: the
           // harvest reverses its rings and keeps the sphere surface, so it must
-          // not be deferred by this pre-check. Every other curved surface still
-          // has no reparameterization and is rejected below.
+          // not be deferred by this pre-check. A NURBS fragment is emitted the
+          // same way: it keeps its charted surface and carries the flipped
+          // orientation in the `reversed` face flag, which is the sign the
+          // volume integral multiplies by. Every other curved surface still has
+          // no reparameterization and is rejected below.
           if (std::holds_alternative<Sphere3>(*info.surface)) continue;
+          if (std::holds_alternative<NurbsSurface>(*info.surface)) continue;
+          // A cylinder with the result interior on its normal side is the same
+          // surface walked the other way: negating the chart's x axis mirrors
+          // the angle parameter and flips the radial normal, so the harvest can
+          // keep the surface and let the face flag carry the orientation. That
+          // bake belongs to the NURBS lane (its cutter walls are flipped); an
+          // analytic pair keeps the deferral contract the curved booleans had.
+          if (nurbs_chains && std::holds_alternative<Cylinder3>(*info.surface)) continue;
           const bool reversed = operand.face(info.id).reversed;
           for (const bool other_in : {false, true}) {
             const bool keep_plus =
@@ -2711,10 +2958,6 @@ inline Result<CurvedBooleanResult> boolean_solid_curved(const Brep& a, SolidId a
   // SSI sample.
   std::vector<std::vector<NurbsCurve>> cut_curves_a(infos_a.size());
   std::vector<std::vector<NurbsCurve>> cut_curves_b(infos_b.size());
-  // Closed cut chains are refused below: carrying one would need a closed NURBS
-  // payload plus a seam vertex that neither operand owns.
-  const bool nurbs_chains =
-      detail::curved_boolean_has_nurbs(infos_a) || detail::curved_boolean_has_nurbs(infos_b);
 
 
   for (std::size_t ia = 0; ia < infos_a.size(); ++ia) {
@@ -2781,9 +3024,9 @@ inline Result<CurvedBooleanResult> boolean_solid_curved(const Brep& a, SolidId a
 
       for (const SsiCurve& curve : intersected.value().curves) {
         std::vector<std::vector<Point2d>> chains_a =
-            detail::curved_boolean_cut_chains(curve, true, face_a, tolerance);
+            detail::curved_boolean_cut_chains(curve, true, face_a, tolerance, nurbs_chains);
         std::vector<std::vector<Point2d>> chains_b =
-            detail::curved_boolean_cut_chains(curve, false, face_b, tolerance);
+            detail::curved_boolean_cut_chains(curve, false, face_b, tolerance, nurbs_chains);
         // Both faces must name the rim by the same vertex sequence. A closed
         // cut on the periodic side starts at the seam crossing, so the other
         // side's copy is re-based onto that crossing point.
@@ -2910,6 +3153,12 @@ inline Result<CurvedBooleanResult> boolean_solid_curved(const Brep& a, SolidId a
   detail::curved_boolean_unify_cut_curves(cut_curves_b, cut_curves_a, tolerance);
   detail::curved_boolean_unify_cut_curves(cut_curves_a, cut_curves_b, tolerance);
 
+  // Weld slack shared by the trim corner snapping, the curve healing and the
+  // assembled vertices: a corner the other operand pins to its own boundary is
+  // off this operand by the chord deviation of its rim, and every stage that
+  // compares two such corners has to accept that deviation or the faces of one
+  // edge stop agreeing.
+  const double weld = std::max(64.0 * tolerance, 1e-9 * scale);
   auto harvest = [&](const Brep& brep, const std::vector<detail::CurvedBooleanFaceInfo>& infos,
                      const std::vector<std::vector<FaceCut>>& cuts,
                      const std::vector<std::vector<CircleCurve3>>& circles,
@@ -2951,7 +3200,7 @@ inline Result<CurvedBooleanResult> boolean_solid_curved(const Brep& a, SolidId a
         if (fragment.loops.empty()) continue;
         ++report.fragments;
         const Result<void> healed_curves =
-            detail::split_solid_heal_fragment_curves(fragment, heal_curves, tolerance);
+            detail::split_solid_heal_fragment_curves(fragment, heal_curves, weld);
         if (!healed_curves.has_value()) {
           record_failure();
           return healed_curves.error();
@@ -3074,27 +3323,41 @@ inline Result<CurvedBooleanResult> boolean_solid_curved(const Brep& a, SolidId a
                                                assembled.arc_spans, assembled.curve_spans);
           assembled.reversed = true;
         } else if (flip) {
+          detail::curved_boolean_reverse_rings(assembled.loops, assembled.loops_uv,
+                                              assembled.arc_spans, assembled.curve_spans);
           const Plane3* plane = std::get_if<Plane3>(&assembled.surface);
-          if (plane == nullptr) {
+          const Cylinder3* cylinder = std::get_if<Cylinder3>(&assembled.surface);
+          if (plane == nullptr && cylinder == nullptr) {
             record_failure();
             return Error{Errc::unsupported,
                          "boolean_solid_curved: flipped curved fragments are not supported yet",
                          info.id.index(), 0u};
           }
-          detail::curved_boolean_reverse_rings(assembled.loops, assembled.loops_uv,
-                                               assembled.arc_spans, assembled.curve_spans);
-          const Plane3 flipped{
-              Vec3d{-plane->normal[0], -plane->normal[1], -plane->normal[2]}, -plane->offset};
-          assembled.surface = SurfaceGeometry{flipped};
-          const Result<PlaneFrame> frame = make_plane_frame(flipped);
-          if (!frame.has_value()) {
-            record_failure();
-            return frame.error();
-          }
           detail::FaceUvProjection projection;
-          projection.surface = &assembled.surface;
-          projection.frame = frame.value();
           projection.tolerance = tolerance;
+
+          if (plane != nullptr) {
+            const Plane3 flipped{Vec3d{-plane->normal[0], -plane->normal[1], -plane->normal[2]},
+                                 -plane->offset};
+            assembled.surface = SurfaceGeometry{flipped};
+            const Result<PlaneFrame> frame = make_plane_frame(flipped);
+            if (!frame.has_value()) {
+              record_failure();
+              return frame.error();
+            }
+            projection.frame = frame.value();
+          } else {
+            // A cylinder is the same surface walked the other way: negating the
+            // chart's x axis mirrors the azimuth and flips the radial normal, so
+            // the flipped fragment keeps an unreversed face and the volume
+            // integral sees the flipped orientation through the chart.
+            Cylinder3 mirrored = *cylinder;
+            mirrored.x_axis =
+                Vec3d{-cylinder->x_axis[0], -cylinder->x_axis[1], -cylinder->x_axis[2]};
+            assembled.surface = SurfaceGeometry{mirrored};
+            assembled.reversed = true;
+          }
+          projection.surface = &assembled.surface;
           std::vector<std::vector<Point2d>> reprojected(assembled.loops.size());
           for (std::size_t loop = 0; loop < assembled.loops.size(); ++loop) {
             reprojected[loop].reserve(assembled.loops[loop].size());
@@ -3183,7 +3446,6 @@ inline Result<CurvedBooleanResult> boolean_solid_curved(const Brep& a, SolidId a
     }
   }
 
-  const double weld = std::max(64.0 * tolerance, 1e-9 * scale);
   const std::size_t components = detail::curved_boolean_component_count(assembled_faces, weld);
   if (components > 1) {
     record_failure();
@@ -3192,6 +3454,14 @@ inline Result<CurvedBooleanResult> boolean_solid_curved(const Brep& a, SolidId a
   }
 
   Result<Brep> assembled = assemble_curved_solid(assembled_faces, tolerance);
+  if (!assembled.has_value() && nurbs_chains) {
+    // A NURBS payload edge has its corners snapped by the trim within the junction
+    // slack, so its assembled vertices can sit a chord deviation apart and the weld
+    // at the plain tolerance splits them. Retry at that slack rather than widening
+    // it for every operand, where it would merge rims the analytic faces keep apart.
+    Result<Brep> relaxed = assemble_curved_solid(assembled_faces, weld);
+    if (relaxed.has_value()) assembled = std::move(relaxed);
+  }
   if (!assembled.has_value()) {
     // A result that touches itself along an edge (for example the symmetric
     // difference of two boxes that share a corner edge) is non-manifold: the

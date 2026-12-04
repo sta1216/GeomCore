@@ -630,8 +630,17 @@ inline Result<FaceUvLoop> face_uv_read_loop(const Brep& brep, FaceId face_id, Lo
           // dropping the duplicate point keeps the segment refs aligned.
           const bool uv_junction = previous_from_pcurve && run.from_pcurve &&
                                    uv[0] == previous[0] && uv[1] == previous[1];
+          // A NURBS payload is sampled from a solved chart, so the trim's corner
+          // weld on one shared vertex can be a weld-scale gap in the pcurve
+          // parameters. Accepting the model weld for those junctions keeps the
+          // ring continuous; every other junction keeps the plain tolerance and
+          // report a genuine break as before.
+          const bool nurbs_junction =
+              face_uv_edge_is_nurbs(brep, coedge.edge) ||
+              (has_previous_coedge && face_uv_edge_is_nurbs(brep, brep.coedge(previous_coedge).edge));
+          const double junction_slack = nurbs_junction ? 64.0 * tolerance : tolerance;
           const bool position_junction =
-              face_uv_distance(run.positions[i], last_position) <= tolerance;
+              face_uv_distance(run.positions[i], last_position) <= junction_slack;
           const bool seam_uturn =
               has_previous_coedge &&
               brep.coedge(previous_coedge).edge == coedge.edge &&
@@ -664,7 +673,8 @@ inline Result<FaceUvLoop> face_uv_read_loop(const Brep& brep, FaceId face_id, Lo
             // survive; unwrapping the turning point against the up-seam column
             // would fold it onto that column and collapse the ring into a chord.
             uv = raw;
-          } else if (uv_junction ||
+          } else if ((nurbs_junction && position_junction) || uv_junction ||
+                     (position_junction && previous_from_pcurve && run.from_pcurve) ||
                      (projection.periodic_u() &&
                       face_uv_period_shift(raw[0] - previous_raw[0], kFaceUvAngleTolerance)) ||
                      (projection.periodic_v() &&
