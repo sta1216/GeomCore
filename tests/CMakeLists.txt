@@ -114,6 +114,7 @@ set(GEOM_TEST_SOURCES
   unit/nurbs_measure_test.cpp
   unit/boolean_nurbs_plane_test.cpp
   unit/boolean_nurbs_cylinder_test.cpp
+  unit/boolean_nurbs_cone_test.cpp
   unit/nurbs_edge_solid_test.cpp
   unit/nurbs_profile_prism_test.cpp
   unit/nurbs_profile_loft_test.cpp

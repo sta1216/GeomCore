@@ -255,19 +255,6 @@ TEST_CASE("nurbs cylinder boolean: the prism volume matches the profile integral
   CHECK(relative_gap(volume_of(prism), expected) <= 1e-6);
 }
 
-TEST_CASE("nurbs cylinder boolean: refuses a cone cutter") {
-  const geom::Brep prism = section_prism(3.0, kTolerance);
-  const geom::Result<geom::Brep> cone =
-      geom::make_cone(geom::Point3d{-0.4, -0.4, 1.0}, geom::Vec3d{0.0, 0.0, 1.0}, 0.7, 1.5, 1e-9);
-  REQUIRE(cone.has_value());
-  const geom::Result<geom::Brep> result =
-      boolean(prism, cone.value(), geom::SolidBooleanOp::intersection, kTolerance);
-  REQUIRE(!result.has_value());
-  CHECK(result.error().code == geom::Errc::unsupported);
-  CHECK(std::string_view(result.error().message) ==
-        "boolean_solid_curved: cone cutters are deferred to M4d-5c");
-}
-
 TEST_CASE("nurbs cylinder boolean: refuses a sphere cutter") {
   const geom::Brep prism = section_prism(3.0, kTolerance);
   const geom::Result<geom::Brep> sphere = geom::make_sphere(geom::Point3d{0.4, 0.4, 1.5}, 0.8, 1e-9);
