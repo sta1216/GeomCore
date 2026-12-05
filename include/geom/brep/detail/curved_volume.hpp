@@ -144,31 +144,19 @@ inline std::vector<Point2d> curved_volume_simplify_ring(const std::vector<Point2
 // fixed point of the solid: a closed shell has zero normal flux, so this is an
 // exact change of origin, but it keeps a solid placed far from the world origin
 // from losing its volume to cancellation between the large face contributions.
-// Signed area contribution of one circular-arc segment. `sweep` is the signed
-// sweep carried by the segment's arc reference (|sweep| < pi) and `orientation`
-// is +1 when the circle normal agrees with the face normal and -1 when it is
-// opposed. The uv frame can rotate or mirror the circle's own (x_axis, y_axis)
-// frame, so the start azimuth comes from the shifted uv point and the signed
-// sweep is oriented into that frame. A concave arc (travelled clockwise about
-// its circle) therefore keeps its negative contribution instead of being forced
-// the long way around.
-inline double curved_volume_arc_term(const Point2d& a, const Point2d& center,
-                                     double radius, double sweep, double orientation) {
-  const double ax = a[0] - center[0];
-  const double ay = a[1] - center[1];
-  const double angle_a = std::atan2(ay, ax);
-  const double delta = orientation * sweep;
-  const double angle_b = angle_a + delta;
-  return 0.5 * (radius * radius * delta +
-                radius * (center[0] * (std::sin(angle_b) - std::sin(angle_a)) -
-                          center[1] * (std::cos(angle_b) - std::cos(angle_a))));
-}
-
-// Exact signed area of a planar face's loops in parameter space. A segment with
-// an engaged per-segment arc reference whose circle is parallel and coplanar
-// with the face plane contributes its circular-segment area; everything else is
-// a straight chord. This is what makes a cylinder cap integrate to pi*r^2
-// rather than to the 32-gon polygon.
+//
+// Exact signed area of a planar face's loops in parameter space. Every segment
+// contributes its chord, and a segment with an engaged per-segment arc reference
+// whose circle is parallel and coplanar with the face plane adds the circular
+// segment between that chord and the arc. This is what makes a cylinder cap
+// integrate to pi*r^2 rather than to the 32-gon polygon.
+//
+// The equal line-integral form (0.5*r^2*delta plus centre terms) is deliberately
+// not used: its centre terms telescope to wherever the loop happens to start, so
+// a face and the fragment it was cut into landed on different areas - 5.5e-8
+// apart on the cylinder caps - even when every chord and every sweep agreed bit
+// for bit. The chord plus segment form is intrinsic to the chords, so it cannot
+// depend on the loop's rotation or on where the chart puts the circle's centre.
 inline Result<double> curved_volume_planar_area(const std::vector<FaceUvLoop>& loops,
                                                 const PlaneFrame& frame, double tolerance) {
   const Point2d shift = loops.front().points.front();
@@ -179,41 +167,24 @@ inline Result<double> curved_volume_planar_area(const std::vector<FaceUvLoop>& l
       const std::size_t next = (i + 1) % count;
       const Point2d& a = loop.points[i];
       const Point2d& b = loop.points[next];
-      bool arc = false;
-      double radius = 0.0;
-      double sweep = 0.0;
-      double orientation = 1.0;
-      Point2d center{0.0, 0.0};
-      if (loop.arcs.size() == count && loop.arcs[i].has_value()) {
-        const CircleCurve3& circle = loop.arcs[i]->circle;
-        const Vec3d circle_normal = cross(circle.x_axis, circle.y_axis);
-        const double circle_normal_length =
-            std::hypot(circle_normal[0], circle_normal[1], circle_normal[2]);
-        if (circle_normal_length > 0.0) {
-          const double alignment =
-              std::fabs(dot(circle_normal, frame.normal)) / circle_normal_length;
-          const double plane_distance =
-              std::fabs(dot(circle.center - frame.origin, frame.normal));
-          const double slack =
-              std::max(tolerance, 1e-12 * std::max(circle.radius, 1.0));
-          if (alignment >= 1.0 - 1e-12 && plane_distance <= slack) {
-            const Vec3d offset = circle.center - frame.origin;
-            center[0] = dot(offset, frame.u) - shift[0];
-            center[1] = dot(offset, frame.v) - shift[1];
-            radius = circle.radius;
-            sweep = loop.arcs[i]->t1 - loop.arcs[i]->t0;
-            orientation = dot(circle_normal, frame.normal) >= 0.0 ? 1.0 : -1.0;
-            arc = std::fabs(sweep) > 0.0;
-          }
-        }
-      }
-      if (arc) {
-        area += curved_volume_arc_term(Point2d{a[0] - shift[0], a[1] - shift[1]},
-                                       center, radius, sweep, orientation);
-      } else {
-        area += 0.5 * ((a[0] - shift[0]) * (b[1] - shift[1]) -
-                       (b[0] - shift[0]) * (a[1] - shift[1]));
-      }
+      area += 0.5 * ((a[0] - shift[0]) * (b[1] - shift[1]) -
+                     (b[0] - shift[0]) * (a[1] - shift[1]));
+      if (loop.arcs.size() != count || !loop.arcs[i].has_value()) continue;
+      const CircleCurve3& circle = loop.arcs[i]->circle;
+      const Vec3d circle_normal = cross(circle.x_axis, circle.y_axis);
+      const double circle_normal_length =
+          std::hypot(circle_normal[0], circle_normal[1], circle_normal[2]);
+      if (!(circle_normal_length > 0.0)) continue;
+      const double alignment =
+          std::fabs(dot(circle_normal, frame.normal)) / circle_normal_length;
+      const double plane_distance =
+          std::fabs(dot(circle.center - frame.origin, frame.normal));
+      const double slack =
+          std::max(tolerance, 1e-12 * std::max(circle.radius, 1.0));
+      if (!(alignment >= 1.0 - 1e-12 && plane_distance <= slack)) continue;
+      const double orientation = dot(circle_normal, frame.normal) >= 0.0 ? 1.0 : -1.0;
+      const double delta = orientation * (loop.arcs[i]->t1 - loop.arcs[i]->t0);
+      area += 0.5 * circle.radius * circle.radius * (delta - std::sin(delta));
     }
   }
   return area;
@@ -320,6 +291,15 @@ inline Result<double> curved_solid_volume(const Brep& brep, SolidId solid, doubl
   double total = 0.0;
   bool has_reference = false;
   Point3d reference{0.0, 0.0, 0.0};
+  // The divergence theorem gives V = (sum of p.n) / 3 - reference.(sum of n) / 3.
+  // The second term is zero only up to the quadrature error of the normal
+  // integral, so leaving it out lets the reported volume depend on where the sum
+  // was measured from: a solid and the fragments it was cut into pick different
+  // references, and their volumes stop adding up even though every fragment's
+  // boundary is exact. Accumulating the normal integral and adding
+  // reference * it back restores the reference-free value
+  // (sum of p.n) / 3 while the integrand keeps its well-conditioned offset.
+  Vec3d normal_integral{0.0, 0.0, 0.0};
   for (const ShellId shell_id : shells) {
     for (const FaceId face_id : brep.shell_faces(shell_id)) {
       const Face& face = brep.face(face_id);
@@ -376,12 +356,17 @@ inline Result<double> curved_solid_volume(const Brep& brep, SolidId solid, doubl
                              sample.value().p[1] - reference[1],
                              sample.value().p[2] - reference[2]};
         const double face_volume = area.value() * dot(position, normal) / 3.0;
+        const double orientation = face.reversed ? -1.0 : 1.0;
+        for (int k = 0; k < 3; ++k) {
+          normal_integral[k] += orientation * area.value() * normal[k];
+        }
         total += face.reversed ? -face_volume : face_volume;
         continue;
       }
 
       Point2d shift{0.0, 0.0};
       double face_volume = 0.0;
+      Vec3d face_normal_integral{0.0, 0.0, 0.0};
 
       // Integrates the seven-point rule over one uv subtriangle. `area` is the
       // subtriangle's parameter-domain area. The shift is added back only for
@@ -404,6 +389,9 @@ inline Result<double> curved_solid_volume(const Brep& brep, SolidId solid, doubl
                                evaluated.p[2] - reference[2]};
           const Vec3d normal = cross(evaluated.du, evaluated.dv);
           sum += area * point.weight * dot(position, normal) / 3.0;
+          for (int k = 0; k < 3; ++k) {
+            face_normal_integral[k] += area * point.weight * normal[k];
+          }
         }
         return sum;
       };
@@ -623,9 +611,14 @@ inline Result<double> curved_solid_volume(const Brep& brep, SolidId solid, doubl
         }
       }
 
+      for (int k = 0; k < 3; ++k) {
+        normal_integral[k] += (face.reversed ? -1.0 : 1.0) * face_normal_integral[k];
+      }
       total += face.reversed ? -face_volume : face_volume;
     }
   }
+
+  total += dot(Vec3d{reference[0], reference[1], reference[2]}, normal_integral) / 3.0;
 
   if (!std::isfinite(total)) {
     return Error{Errc::numeric_failure, "curved_solid_volume: volume is not finite",

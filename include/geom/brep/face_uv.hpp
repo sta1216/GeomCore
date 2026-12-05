@@ -581,6 +581,9 @@ inline Result<FaceUvLoop> face_uv_read_loop(const Brep& brep, FaceId face_id, Lo
                                             double tolerance) {
   FaceUvLoop result;
   result.outer = loop.outer;
+  // 3D position of every point in `result.points`, used to find the junctions
+  // where two runs meet at one vertex.
+  std::vector<Point3d> point_positions;
 
   const std::size_t coedge_limit = static_cast<std::size_t>(brep.coedge_count()) + 1u;
   double previous_u = 0.0;
@@ -673,6 +676,21 @@ inline Result<FaceUvLoop> face_uv_read_loop(const Brep& brep, FaceId face_id, Lo
             // survive; unwrapping the turning point against the up-seam column
             // would fold it onto that column and collapse the ring into a chord.
             uv = raw;
+          } else if (projection.is_nurbs && position_junction && nurbs_junction &&
+                     !(std::fabs(previous[0] - raw[0]) <= kFaceUvAngleTolerance &&
+                       std::fabs(previous[1] - raw[1]) <= kFaceUvAngleTolerance)) {
+            // A NURBS chart solves its parameters instead of evaluating them in
+            // closed form, so the two runs meeting at one 3D vertex can carry
+            // parameters that disagree by the inversion's stopping point. Pick
+            // the pair's canonical member instead of the arriving run's value:
+            // the same two runs meet the corner whichever one the loop enters
+            // first, so the choice no longer follows the traversal order.
+            const Point2d& kept = result.points.back();
+            const Point2d chosen =
+                (raw[0] < kept[0] || (raw[0] == kept[0] && raw[1] < kept[1])) ? raw : kept;
+            result.points.back() = chosen;
+            previous_raw = chosen;
+            continue;
           } else if ((nurbs_junction && position_junction) || uv_junction ||
                      (position_junction && previous_from_pcurve && run.from_pcurve) ||
                      (projection.periodic_u() &&
@@ -691,6 +709,7 @@ inline Result<FaceUvLoop> face_uv_read_loop(const Brep& brep, FaceId face_id, Lo
         }
       }
       result.points.push_back(uv);
+      point_positions.push_back(run.positions[i]);
       previous_raw = raw;
       // The segment ending at this point starts at the previous loop point.
       if (i > 0u) {
@@ -741,6 +760,22 @@ inline Result<FaceUvLoop> face_uv_read_loop(const Brep& brep, FaceId face_id, Lo
   if (face_uv_distance(last_position, first_position) > closure) {
     return Error{Errc::numeric_failure, "face_loops_uv: loop is not closed", loop_id.index(), 0u};
   }
+  // The closing junction is the loop start: it keeps the first run's parameter,
+  // and the last run can disagree with it at the same vertex for the same
+  // reason the interior junctions disagree. Merge that pair too, so the corner
+  // does not depend on which coedge the loop starts at.
+  if (projection.is_nurbs && result.points.size() >= 2u &&
+      face_uv_distance(last_position, first_position) <= closure) {
+    const Point2d& a = result.points.front();
+    const Point2d& b = result.points.back();
+    if (!(std::fabs(a[0] - b[0]) <= kFaceUvAngleTolerance &&
+          std::fabs(a[1] - b[1]) <= kFaceUvAngleTolerance)) {
+      const Point2d& canonical =
+          (a[0] < b[0] || (a[0] == b[0] && a[1] < b[1])) ? a : b;
+      result.points.front() = canonical;
+      result.points.back() = canonical;
+    }
+  }
   // The last point repeats the first one; dropping it leaves the closing
   // segment in `arcs`, which is the segment from the last point back to the
   // first.
@@ -753,6 +788,7 @@ inline Result<FaceUvLoop> face_uv_read_loop(const Brep& brep, FaceId face_id, Lo
     return Error{Errc::invalid_topology, "face_loops_uv: loop has fewer than three points",
                  loop_id.index(), 0u};
   }
+
   // C4/C5: a NURBS chart is a finite open patch. Every loop point must stay in
   // it, and the patch must be regular wherever it is used or sampled (the
   // boundary points plus the domain centre). Both conditions are cheaper to

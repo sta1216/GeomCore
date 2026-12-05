@@ -521,6 +521,28 @@ inline Result<std::uint32_t> assemble_curved_add_pcurve(
     previous_u = uv[0];
     points.push_back(uv);
   }
+  // A NURBS chart inverts every sample to the face tolerance, so the polyline
+  // can stop a few weld units short of the edge's own vertices. The trim loops
+  // are built from those ends, and a face and its fragments have to agree on
+  // where the trim corner is: a corner that stops short leaves a sliver out of
+  // the trimmed area, and the sliver shows up as a normal-integral residue that
+  // makes the divergence volume depend on where its origin is. Solve the two
+  // ends again from their own parameter, which converges to the vertex instead
+  // of to the seed's stopping point.
+  if (projection.is_nurbs && points.size() >= 2u) {
+    const NurbsSurface* nurbs = std::get_if<NurbsSurface>(projection.surface);
+    if (nurbs != nullptr) {
+      const auto [u_low, u_high] = nurbs->domain_u();
+      const auto [v_low, v_high] = nurbs->domain_v();
+      const double scale = 1.0 + std::fabs(u_high - u_low) + std::fabs(v_high - v_low);
+      const std::size_t ends[2] = {0u, points.size() - 1u};
+      for (const std::size_t end : ends) {
+        const Result<Point2d> solved =
+            nurbs_project_point(*nurbs, samples[end], points[end], scale, 1e-12);
+        if (solved.has_value()) points[end] = solved.value();
+      }
+    }
+  }
   Pcurve2d pcurve;
   pcurve.points = std::move(points);
   return editor.add_pcurve(std::move(pcurve));
