@@ -388,17 +388,97 @@ inline double face_uv_circle_angle(const CircleCurve3& circle, const Point3d& po
   return angle;
 }
 
-// The circle a coedge's edge lies on, or nullptr when the edge is a line, a
-// NURBS curve, or has no usable curve index.
-inline const CircleCurve3* face_uv_coedge_circle(const Brep& brep, const Coedge& coedge) {
-  if (!brep.edge_alive(coedge.edge)) return nullptr;
+// A single-span rational quadratic Bezier whose weights are [w, w*cos, w] and
+// whose middle control point is the intersection of the end tangents is an
+// exact circular arc. The section's arcs are built that way, so a face cut from
+// an extruded profile carries arcs as NURBS payloads; recovering the circle
+// keeps the uv loop's arc provenance, which is what makes a planar cap's area
+// exact instead of the chorded polygon it would otherwise be.
+inline bool face_uv_nurbs_arc(const NurbsCurve& curve, CircleCurve3& circle) {
+  if (!curve.is_valid()) return false;
+  if (curve.degree() != 2 || curve.control_count() != 3u) return false;
+  const std::vector<double>& knots = curve.knots();
+  if (knots.size() != 6u) return false;
+  if (!(knots[0] == knots[1] && knots[1] == knots[2] && knots[3] == knots[4] &&
+        knots[4] == knots[5] && knots[0] < knots[3])) {
+    return false;
+  }
+  const std::vector<Point3d>& control = curve.control_points();
+  const std::vector<double>& weights = curve.weights();
+  if (weights.size() != 3u) return false;
+  const double start_weight = weights[0];
+  const double middle_weight = weights[1];
+  if (!(start_weight > 0.0) || std::fabs(weights[2] - start_weight) > 1e-12 * start_weight) {
+    return false;
+  }
+  const double ratio = middle_weight / start_weight;
+  if (!(ratio > 0.0 && ratio < 1.0)) return false;
+  const Point3d& start = control[0];
+  const Point3d& middle = control[1];
+  const Point3d& end = control[2];
+  const Vec3d chord_middle{(start[0] + end[0]) * 0.5, (start[1] + end[1]) * 0.5,
+                           (start[2] + end[2]) * 0.5};
+  const Vec3d to_middle{chord_middle[0] - middle[0], chord_middle[1] - middle[1],
+                        chord_middle[2] - middle[2]};
+  const double reach = norm2(to_middle);
+  if (!(reach > 0.0)) return false;
+  const double radius = reach * ratio / (1.0 - ratio * ratio);
+  if (!(radius > 0.0) || !std::isfinite(radius)) return false;
+  const Vec3d direction{to_middle[0] / reach, to_middle[1] / reach, to_middle[2] / reach};
+  const Point3d center{chord_middle[0] + direction[0] * radius * ratio,
+                       chord_middle[1] + direction[1] * radius * ratio,
+                       chord_middle[2] + direction[2] * radius * ratio};
+  const double slack = 1e-9 * std::max(1.0, radius);
+  if (std::fabs(face_uv_distance(start, center) - radius) > slack ||
+      std::fabs(face_uv_distance(end, center) - radius) > slack) {
+    return false;
+  }
+  // A symmetric rational quadratic can also be an ellipse quadrant or a
+  // parabola; the midpoint on the same circle is the certificate that it is an
+  // arc.
+  const std::pair<double, double> domain = curve.domain();
+  const double parameter = 0.5 * (domain.first + domain.second);
+  if (std::fabs(face_uv_distance(curve.eval(parameter), center) - radius) > slack) return false;
+  const Vec3d start_radial{start[0] - center[0], start[1] - center[1], start[2] - center[2]};
+  const Vec3d start_tangent{middle[0] - start[0], middle[1] - start[1], middle[2] - start[2]};
+  const Vec3d end_tangent{end[0] - middle[0], end[1] - middle[1], end[2] - middle[2]};
+  const Vec3d normal = cross(start_tangent, end_tangent);
+  const double normal_length = norm2(normal);
+  const double radial_length = norm2(start_radial);
+  if (!(normal_length > 0.0) || !(radial_length > 0.0)) return false;
+  const Vec3d x_axis{start_radial[0] / radial_length, start_radial[1] / radial_length,
+                     start_radial[2] / radial_length};
+  const Vec3d unit_normal{normal[0] / normal_length, normal[1] / normal_length,
+                          normal[2] / normal_length};
+  const Vec3d y_axis = cross(unit_normal, x_axis);
+  if (!(norm2(y_axis) > 0.0)) return false;
+  circle = CircleCurve3{center, x_axis, y_axis, radius};
+  return true;
+}
+
+// The circle a coedge's edge lies on, or nothing when the edge is a line, a
+// non-arc NURBS curve, or has no usable curve index. `detect_nurbs_arcs` also
+// recognises the single-span rational quadratic a section extrusion stores for
+// a profile arc; readers that only need the polyline (the boolean drivers match
+// rims through `FaceUvLoop::arcs`) keep it off so their behaviour is unchanged.
+inline std::optional<CircleCurve3> face_uv_coedge_circle(const Brep& brep, const Coedge& coedge,
+                                                         bool detect_nurbs_arcs = false) {
+  if (!brep.edge_alive(coedge.edge)) return std::nullopt;
   const GeometryStore& geometry = brep.geometry();
   const Edge& edge = brep.edge(coedge.edge);
   if (edge.curve == kNoGeometry ||
       static_cast<std::size_t>(edge.curve) >= geometry.curves.size()) {
-    return nullptr;
+    return std::nullopt;
   }
-  return std::get_if<CircleCurve3>(&geometry.curves[edge.curve]);
+  const CurveGeometry& curve = geometry.curves[edge.curve];
+  if (const CircleCurve3* circle = std::get_if<CircleCurve3>(&curve)) return *circle;
+  if (detect_nurbs_arcs) {
+    if (const NurbsCurve* nurbs = std::get_if<NurbsCurve>(&curve)) {
+      CircleCurve3 arc;
+      if (face_uv_nurbs_arc(*nurbs, arc)) return arc;
+    }
+  }
+  return std::nullopt;
 }
 
 // The parameter-domain polyline of one oriented coedge, together with the 3D
@@ -462,7 +542,8 @@ inline Result<void> face_uv_fill_arcs(const CircleCurve3* circle, FaceUvRun& run
 
 inline Result<FaceUvRun> face_uv_coedge_run(const Brep& brep, const Coedge& coedge,
                                             const FaceUvProjection& projection, double tolerance,
-                                            double& previous_u, bool& has_previous_u) {
+                                            double& previous_u, bool& has_previous_u,
+                                            bool detect_nurbs_arcs = false) {
   const GeometryStore& geometry = brep.geometry();
   FaceUvRun run;
   if (coedge.pcurve != kNoGeometry) {
@@ -493,7 +574,8 @@ inline Result<FaceUvRun> face_uv_coedge_run(const Brep& brep, const Coedge& coed
       run.points.push_back(uv);
       run.positions.push_back(position);
     }
-    const Result<void> segments = face_uv_fill_arcs(face_uv_coedge_circle(brep, coedge), run, tolerance);
+    const std::optional<CircleCurve3> circle = face_uv_coedge_circle(brep, coedge, detect_nurbs_arcs);
+    const Result<void> segments = face_uv_fill_arcs(circle ? &circle.value() : nullptr, run, tolerance);
     if (!segments.has_value()) return segments.error();
     previous_u = run.points.back()[0];
     has_previous_u = true;
@@ -518,7 +600,8 @@ inline Result<FaceUvRun> face_uv_coedge_run(const Brep& brep, const Coedge& coed
     run.points.push_back(uv.value());
     run.positions.push_back(point);
   }
-  const Result<void> segments = face_uv_fill_arcs(face_uv_coedge_circle(brep, coedge), run, tolerance);
+  const std::optional<CircleCurve3> circle = face_uv_coedge_circle(brep, coedge, detect_nurbs_arcs);
+  const Result<void> segments = face_uv_fill_arcs(circle ? &circle.value() : nullptr, run, tolerance);
   if (!segments.has_value()) return segments.error();
   return run;
 }
@@ -578,7 +661,7 @@ inline bool face_uv_edge_is_nurbs(const Brep& brep, EdgeId edge) noexcept {
 
 inline Result<FaceUvLoop> face_uv_read_loop(const Brep& brep, FaceId face_id, LoopId loop_id,
                                             const Loop& loop, const FaceUvProjection& projection,
-                                            double tolerance) {
+                                            double tolerance, bool detect_nurbs_arcs = false) {
   FaceUvLoop result;
   result.outer = loop.outer;
   // 3D position of every point in `result.points`, used to find the junctions
@@ -611,8 +694,9 @@ inline Result<FaceUvLoop> face_uv_read_loop(const Brep& brep, FaceId face_id, Lo
                    "face_loops_uv: coedge belongs to a different loop or face",
                    current.index(), 0u};
     }
-    const Result<FaceUvRun> run_result = face_uv_coedge_run(brep, coedge, projection, tolerance,
-                                                            previous_u, has_previous_u);
+    const Result<FaceUvRun> run_result =
+        face_uv_coedge_run(brep, coedge, projection, tolerance, previous_u, has_previous_u,
+                           detect_nurbs_arcs);
     if (!run_result.has_value()) return run_result.error();
     const FaceUvRun& run = run_result.value();
 
@@ -843,7 +927,8 @@ inline Result<FaceUvLoop> face_uv_read_loop(const Brep& brep, FaceId face_id, Lo
 // pcurve points or samples are Errc::non_finite, and a chain that does not close
 // is Errc::numeric_failure. Every message begins with "face_loops_uv:".
 inline Result<std::vector<FaceUvLoop>> face_loops_uv(const Brep& brep, FaceId face_id,
-                                                     double tolerance) {
+                                                     double tolerance,
+                                                     bool detect_nurbs_arcs = false) {
   if (!detail::face_uv_finite(tolerance) || !(tolerance >= 0.0)) {
     return Error{Errc::tolerance_violation,
                  "face_loops_uv: tolerance must be finite and non-negative", 0u, 0u};
@@ -870,7 +955,8 @@ inline Result<std::vector<FaceUvLoop>> face_loops_uv(const Brep& brep, FaceId fa
                    current.index(), 0u};
     }
     Result<FaceUvLoop> loop_result =
-        detail::face_uv_read_loop(brep, face_id, current, loop, projection.value(), tolerance);
+        detail::face_uv_read_loop(brep, face_id, current, loop, projection.value(), tolerance,
+                                    detect_nurbs_arcs);
     if (!loop_result.has_value()) return loop_result.error();
     loops.push_back(std::move(loop_result.value()));
     if (++steps >= loop_limit) {

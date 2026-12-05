@@ -305,7 +305,7 @@ inline Result<double> curved_solid_volume(const Brep& brep, SolidId solid, doubl
       const Face& face = brep.face(face_id);
 
       const Result<std::vector<FaceUvLoop>> loops_result =
-          face_loops_uv(brep, face_id, tolerance);
+          face_loops_uv(brep, face_id, tolerance, /*detect_nurbs_arcs=*/true);
       if (!loops_result.has_value()) return loops_result.error();
       const std::vector<FaceUvLoop>& loops = loops_result.value();
 
