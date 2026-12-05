@@ -270,7 +270,7 @@ Numbers, all measured (derivation in the sdd ledger):
 - union identity: `6.11e-11` relative (was `1.22e-08`);
 - plane half-prism volume: `2.79e-07` relative (was `-4.41e-06` against `2e-06`);
 - QA-16 sphere lens: `5.6e-14` relative (was `1.07e-11` against `1e-12`);
-- Release gate: `1,325 cases / 1,325 passed / 0 failed`, `687,954` assertions.
+- Release gate: `1,326 cases / 1,326 passed / 0 failed`, `687,957` assertions.
 
 The plane half-prism row used to pass while its own two caps disagreed by
 `2.5e-05` in area: the reference-dependent volume carried an `R · eps / 3` term
