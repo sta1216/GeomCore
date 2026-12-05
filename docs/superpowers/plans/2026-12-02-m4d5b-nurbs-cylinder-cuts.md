@@ -272,6 +272,15 @@ Numbers, all measured (derivation in the sdd ledger):
 - QA-16 sphere lens: `5.6e-14` relative (was `1.07e-11` against `1e-12`);
 - Release gate: `1,325 cases / 1,325 passed / 0 failed`, `687,954` assertions.
 
+The plane half-prism row used to pass while its own two caps disagreed by
+`2.5e-05` in area: the reference-dependent volume carried an `R · eps / 3` term
+worth `+2.6e-05` that cancelled the cap chord bias, so the row was green at
+`1.48e-06` against a `2e-06` limit. Making the volume reference-free exposed the
+real error (`-4.41e-06`); sampling planar pcurves at `tolerance/8` brought it to
+`1.26e-07`, and `nurbs cylinder boolean: the prism volume matches the profile
+integral` now pins the underlying property (`<= 1e-6` relative against the
+analytic profile integral, which the pre-change sampling missed by `2.6e-06`).
+
 Bench (`docs/benchmarks/m4d5-nurbs-booleans.md`): the cylinder row is
 `7,925.073 / 8,142.123 / 8,426.226 ms` boolean and `649.338 / 677.311 /
 811.390 ms` volume over five samples (five faces, ten edges); the plane row

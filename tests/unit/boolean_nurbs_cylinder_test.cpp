@@ -244,6 +244,17 @@ TEST_CASE("nurbs cylinder boolean: survives the tolerance sweep") {
   CHECK(relative_gap(coarse_volume, fine_volume) <= kSweepGap);
 }
 
+TEST_CASE("nurbs cylinder boolean: the prism volume matches the profile integral") {
+  // A planar face contributes its area times a linear function of position, so a
+  // chorded trim boundary biases it and nothing inside the face cancels that bias.
+  // The extrusion's analytic volume is the profile integral times the height, which
+  // is what pins the planar pcurve sampling density: at the model tolerance the
+  // prism is short by 2.6e-6 relative, at tolerance / 8 by 1.0e-7.
+  const geom::Brep prism = section_prism(3.0, kTolerance);
+  const double expected = geom::curved_profile_area(teardrop()) * 3.0;
+  CHECK(relative_gap(volume_of(prism), expected) <= 1e-6);
+}
+
 TEST_CASE("nurbs cylinder boolean: refuses a cone cutter") {
   const geom::Brep prism = section_prism(3.0, kTolerance);
   const geom::Result<geom::Brep> cone =
