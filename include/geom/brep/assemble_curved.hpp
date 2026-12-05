@@ -1145,7 +1145,7 @@ inline Result<Brep> assemble_curved_impl(std::span<const CurvedAssembledFace> fa
         // a consistent approximation that both sides of a cut share, and
         // densifying them only costs points.
         const double pcurve_tolerance =
-            std::holds_alternative<Plane3>(faces[f].surface) ? tolerance * (1.0 / 64.0)
+            std::holds_alternative<Plane3>(faces[f].surface) ? tolerance * (1.0 / 8.0)
                                                              : tolerance;
         samples = assemble_curved_sample_curve(slot.nurbs, slot.t0, slot.t1, pcurve_tolerance);
         } else {
