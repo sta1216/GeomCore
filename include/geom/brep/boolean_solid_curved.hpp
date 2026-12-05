@@ -2648,20 +2648,22 @@ inline Result<CurvedBooleanResult> boolean_solid_curved(const Brep& a, SolidId a
     }
   }
 
-  // A NURBS-walled operand is cut by plane and cylinder operands in this slice.
-  // The cut curve is carried as one NURBS curve per open chain on both faces, so
-  // any partner surface outside that set is refused before any cut work. The test
-  // is on the operand faces, not on a particular overlapping pair, so a disjoint
-  // NURBS/sphere boolean is refused too. Cone, sphere and torus cutters are
-  // deferred to M4d-5c.
+  // A NURBS-walled operand is cut by plane, cylinder and cone operands in this
+  // slice. The cut curve is carried as one NURBS curve per open chain on both
+  // faces, so any partner surface outside that set is refused before any cut
+  // work. The test is on the operand faces, not on a particular overlapping pair,
+  // so a disjoint NURBS/sphere boolean is refused too. Sphere and torus cutters
+  // are deferred, as are trimmed (non-whole) cone fragments.
   //
   // Supported tolerance window: the NURBS path is exercised at 1e-4 and 1e-5 in
   // tests/unit/boolean_nurbs_plane_test.cpp and
-  // tests/unit/boolean_nurbs_cylinder_test.cpp and by bench_m4d5/bench_m4d5b.
-  // Coarser tolerances are not supported: a clip against a spline wall can leave
-  // a fragment thinner than the membership band, and the boolean then refuses
-  // with "fragment representative lies on the other solid" rather than guessing
-  // its body.
+  // tests/unit/boolean_nurbs_cylinder_test.cpp and by bench_m4d5/bench_m4d5b; the
+  // cone lane is exercised at 1e-5 only (tests/unit/boolean_nurbs_cone_test.cpp),
+  // because at 1e-4 the coarser trace samples no longer weld across the cut
+  // faces. Coarser tolerances are not supported: a clip against a spline wall can
+  // leave a fragment thinner than the membership band, and the boolean then
+  // refuses with "fragment representative lies on the other solid" rather than
+  // guessing its body.
   //
   // Known residuals of this slice (see ADR-0048): the two faces of a cut build
   // their chains through their own projections and are matched by endpoint within
