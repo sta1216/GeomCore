@@ -565,27 +565,6 @@ TEST_CASE("brep: boolean_solid_curved unions two boxes like boolean_solid") {
         static_cast<std::uint32_t>(result.value().brep.face_ids().size()));
 }
 
-TEST_CASE("brep: boolean_solid_curved defers a cone partner for NURBS") {
-  const double tolerance = 1e-9;
-  const geom::Brep nurbs =
-      make_nurbs_box(geom::Point3d{0.0, 0.0, 0.0}, geom::Point3d{1.0, 1.0, 1.0}, tolerance);
-  REQUIRE(geom::validate_topology(nurbs).ok());
-  const geom::Brep cone =
-      geom::make_cone(geom::Point3d{0.5, 0.5, -1.0}, geom::Vec3d{0.0, 0.0, 1.0}, 0.5, 3.0, tolerance)
-          .value();
-  REQUIRE(geom::validate_topology(cone).ok());
-
-  // A NURBS operand may meet a plane or cylinder partner in this slice; a cone
-  // cutter is deferred to M4d-5c.
-  const geom::Result<geom::CurvedBooleanResult> result = geom::boolean_solid_curved(
-      nurbs, only_solid(nurbs), cone, only_solid(cone), geom::SolidBooleanOp::union_,
-      geom::CurvedBooleanOptions{tolerance});
-  REQUIRE(!result.has_value());
-  CHECK(result.error().code == geom::Errc::unsupported);
-  CHECK(failure_message(result) ==
-        "boolean_solid_curved: cone cutters are deferred to M4d-5c");
-}
-
 TEST_CASE("curved boolean: a trimmed cone fragment is refused as an operand") {
   const double tolerance = 1e-9;
   const geom::Brep cone =

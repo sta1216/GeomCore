@@ -2183,19 +2183,20 @@ inline Result<std::vector<FaceId>> curved_boolean_operand_faces(const Brep& brep
   return faces;
 }
 
-// True when every face of `solid` stores a plane or a cylinder. A NURBS-walled
-// operand is cut by plane and cylinder operands in this slice (the cut curve is
-// carried as one NURBS curve per open chain on both fragments), so a partner
-// with any other surface is refused before any cut work by
-// `boolean_solid_curved`.
-inline bool curved_boolean_operand_is_plane_or_cylinder(const Brep& brep, SolidId solid) {
+// True when every face of `solid` stores a plane, a cylinder or a cone. A
+// NURBS-walled operand is cut by plane, cylinder and cone operands in this
+// slice (the cut curve is carried as one NURBS curve per open chain on both
+// fragments), so a partner with any other surface is refused before any cut
+// work by `boolean_solid_curved`.
+inline bool curved_boolean_operand_is_plane_cylinder_or_cone(const Brep& brep, SolidId solid) {
   for (const ShellId shell : brep.solid_shells(solid)) {
     for (const FaceId id : brep.shell_faces(shell)) {
       const Face& entity = brep.face(id);
       if (entity.surface == kNoGeometry) return false;
       const SurfaceGeometry& surface = brep.geometry().surfaces[entity.surface];
       if (std::get_if<Plane3>(&surface) == nullptr &&
-          std::get_if<Cylinder3>(&surface) == nullptr) {
+          std::get_if<Cylinder3>(&surface) == nullptr &&
+          std::get_if<Cone3>(&surface) == nullptr) {
         return false;
       }
     }
@@ -2213,9 +2214,6 @@ inline const char* curved_boolean_deferred_cutter_message(const Brep& brep, Soli
       const Face& entity = brep.face(id);
       if (entity.surface == kNoGeometry) continue;
       const SurfaceGeometry& surface = brep.geometry().surfaces[entity.surface];
-      if (std::get_if<Cone3>(&surface) != nullptr) {
-        return "boolean_solid_curved: cone cutters are deferred to M4d-5c";
-      }
       if (std::get_if<Sphere3>(&surface) != nullptr) sphere = true;
       if (std::get_if<Torus3>(&surface) != nullptr) torus = true;
     }
@@ -2687,21 +2685,22 @@ inline Result<CurvedBooleanResult> boolean_solid_curved(const Brep& a, SolidId a
         record_failure();
         return Error{Errc::unsupported, deferred, 0u, 0u};
       }
-      if (!detail::curved_boolean_operand_is_plane_or_cylinder(partner, partner_solid)) {
+      if (!detail::curved_boolean_operand_is_plane_cylinder_or_cone(partner, partner_solid)) {
         record_failure();
         return Error{Errc::unsupported,
-                     "boolean_solid_curved: NURBS operands need a plane or cylinder operand", 0u,
-                     0u};
+                     "boolean_solid_curved: NURBS operands need a plane, cylinder or cone operand",
+                     0u, 0u};
       }
     }
   }
 
-  // A cone operand is only cut by planes. The analytic cone/plane cut circle, the
-  // apex fan and the seam-only chart this driver now supports have no analogue
-  // for a curved partner, so a cone paired with a cone, a torus, a cylinder or a
-  // sphere is refused before any cut work. The test is on the operand faces, not
-  // on a particular overlapping pair: a disjoint cone/torus boolean is still a
-  // cone/curved pair this slice does not accept.
+  // A cone operand is cut by planes and, since M4d-5c, by a NURBS-walled
+  // operand whose cut chain is carried as NURBS curves on both fragments. The
+  // analytic cone/plane cut circle, the apex fan and the seam-only chart have no
+  // analogue for the analytic curved partners, so a cone paired with a cone, a
+  // torus, a cylinder or a sphere is still refused before any cut work. The test
+  // is on the operand faces, not on a particular overlapping pair: a disjoint
+  // cone/torus boolean is still a cone/curved pair this slice does not accept.
   {
     const auto has_cone = [](const std::vector<detail::CurvedBooleanFaceInfo>& infos) {
       return std::any_of(infos.begin(), infos.end(),
@@ -2709,14 +2708,15 @@ inline Result<CurvedBooleanResult> boolean_solid_curved(const Brep& a, SolidId a
                            return std::get_if<Cone3>(info.surface) != nullptr;
                          });
     };
-    const auto all_planar = [](const std::vector<detail::CurvedBooleanFaceInfo>& infos) {
+    const auto all_planar_or_nurbs = [](const std::vector<detail::CurvedBooleanFaceInfo>& infos) {
       return std::all_of(infos.begin(), infos.end(),
                          [](const detail::CurvedBooleanFaceInfo& info) {
-                           return std::get_if<Plane3>(info.surface) != nullptr;
+                           return std::get_if<Plane3>(info.surface) != nullptr ||
+                                  std::get_if<NurbsSurface>(info.surface) != nullptr;
                          });
     };
-    if ((has_cone(infos_a) && !all_planar(infos_b)) ||
-        (has_cone(infos_b) && !all_planar(infos_a))) {
+    if ((has_cone(infos_a) && !all_planar_or_nurbs(infos_b)) ||
+        (has_cone(infos_b) && !all_planar_or_nurbs(infos_a))) {
       record_failure();
       return Error{Errc::unsupported,
                    "boolean_solid_curved: cone operands only support plane cutters", 0u, 0u};
@@ -2887,6 +2887,10 @@ inline Result<CurvedBooleanResult> boolean_solid_curved(const Brep& a, SolidId a
           // no reparameterization and is rejected below.
           if (std::holds_alternative<Sphere3>(*info.surface)) continue;
           if (std::holds_alternative<NurbsSurface>(*info.surface)) continue;
+          // A cone fragment is emitted the same way: the harvest keeps the
+          // charted cone and carries the flipped orientation in the `reversed`
+          // face flag, so this pre-check must not defer it either.
+          if (std::holds_alternative<Cone3>(*info.surface)) continue;
           // A cylinder with the result interior on its normal side is the same
           // surface walked the other way: negating the chart's x axis mirrors
           // the angle parameter and flips the radial normal, so the harvest can
@@ -3302,23 +3306,27 @@ inline Result<CurvedBooleanResult> boolean_solid_curved(const Brep& a, SolidId a
         // faces sharing a cut edge must walk it in opposite directions, so the
         // rings are reversed in every case, and a planar face is re-expressed
         // with the flipped normal baked into its plane (parameters reprojected
-        // into the new frame) so that `reversed` stays false. A sphere cannot be
-        // reparameterized that way, so its cap keeps the charted sphere surface
-        // and carries the flipped orientation in the `reversed` face flag, which
-        // is also the sign `curved_solid_volume` multiplies the integral by. A
-        // sphere cap is the one curved exception; every other curved surface is
-        // deferred instead of being emitted with an orientation the volume
-        // integral would misread.
+        // into the new frame) so that `reversed` stays false. A sphere, a NURBS
+        // wall and a cone cannot be reparameterized that way, so their fragments
+        // keep the charted surface and carry the flipped orientation in the
+        // `reversed` face flag, which is also the sign `curved_solid_volume`
+        // multiplies the integral by. A cylinder mirrors its chart's x axis
+        // below; every other curved surface is deferred instead of being emitted
+        // with an orientation the volume integral would misread.
         const bool flip = brep.face(info.id).reversed != keep_plus;
         if (flip && (std::holds_alternative<Sphere3>(assembled.surface) ||
-                     std::holds_alternative<NurbsSurface>(assembled.surface))) {
-          // A reversed spherical cap keeps its surface and sets the face flag:
-          // `reversed` carries the orientation and therefore the sign of the
-          // volume contribution, exactly as the flipped plane bakes its flipped
-          // normal into the plane. The rings are reversed as well so the two
-          // faces sharing the cut rim walk it in opposite directions; unlike a
-          // plane there is no plane-style reparameterization to bake the flip
-          // into, so the flag is the invariant, not the ring winding.
+                     std::holds_alternative<NurbsSurface>(assembled.surface) ||
+                     std::holds_alternative<Cone3>(assembled.surface))) {
+          // A reversed spherical cap, NURBS wall or cone keeps its surface and
+          // sets the face flag: `reversed` carries the orientation and therefore
+          // the sign of the volume contribution, exactly as the flipped plane
+          // bakes its flipped normal into the plane. The rings are reversed as
+          // well so the two faces sharing the cut rim walk it in opposite
+          // directions; unlike a plane there is no plane-style reparameterization
+          // to bake the flip into, so the flag is the invariant, not the ring
+          // winding. A cone takes this route because its seam-only chart has no
+          // frame to mirror (its apex fan collapses), and the face flag is what
+          // `curved_solid_volume` reads.
           detail::curved_boolean_reverse_rings(assembled.loops, assembled.loops_uv,
                                                assembled.arc_spans, assembled.curve_spans);
           assembled.reversed = true;
