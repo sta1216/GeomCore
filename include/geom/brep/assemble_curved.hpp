@@ -1135,7 +1135,19 @@ inline Result<Brep> assemble_curved_impl(std::span<const CurvedAssembledFace> fa
             samples.push_back(slot.circle.eval(slot.t0 + span * fraction));
           }
         } else if (slot.has_nurbs) {
-          samples = assemble_curved_sample_curve(slot.nurbs, slot.t0, slot.t1, tolerance);
+          // A planar face's contribution to the volume is its area times a linear
+        // function of position, so the chord bias of its boundary polyline,
+        // -(2/3) * length * sagitta per curve, never cancels: the top and bottom
+        // caps of a cut prism disagree by exactly that much, and a
+        // reference-free volume reports the mismatch as error. Sampling the
+        // pcurves of planar faces finer keeps that bias well below the volume
+        // tolerance. Curved faces keep the model tolerance: their chord error is
+        // a consistent approximation that both sides of a cut share, and
+        // densifying them only costs points.
+        const double pcurve_tolerance =
+            std::holds_alternative<Plane3>(faces[f].surface) ? tolerance * (1.0 / 64.0)
+                                                             : tolerance;
+        samples = assemble_curved_sample_curve(slot.nurbs, slot.t0, slot.t1, pcurve_tolerance);
         } else {
           samples.push_back(welder.points()[slot.v0]);
           samples.push_back(welder.points()[slot.v1]);
