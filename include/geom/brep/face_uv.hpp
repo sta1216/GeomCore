@@ -664,9 +664,6 @@ inline Result<FaceUvLoop> face_uv_read_loop(const Brep& brep, FaceId face_id, Lo
                                             double tolerance, bool detect_nurbs_arcs = false) {
   FaceUvLoop result;
   result.outer = loop.outer;
-  // 3D position of every point in `result.points`, used to find the junctions
-  // where two runs meet at one vertex.
-  std::vector<Point3d> point_positions;
 
   const std::size_t coedge_limit = static_cast<std::size_t>(brep.coedge_count()) + 1u;
   double previous_u = 0.0;
@@ -793,7 +790,6 @@ inline Result<FaceUvLoop> face_uv_read_loop(const Brep& brep, FaceId face_id, Lo
         }
       }
       result.points.push_back(uv);
-      point_positions.push_back(run.positions[i]);
       previous_raw = raw;
       // The segment ending at this point starts at the previous loop point.
       if (i > 0u) {
@@ -956,7 +952,7 @@ inline Result<std::vector<FaceUvLoop>> face_loops_uv(const Brep& brep, FaceId fa
     }
     Result<FaceUvLoop> loop_result =
         detail::face_uv_read_loop(brep, face_id, current, loop, projection.value(), tolerance,
-                                    detect_nurbs_arcs);
+                                   detect_nurbs_arcs);
     if (!loop_result.has_value()) return loop_result.error();
     loops.push_back(std::move(loop_result.value()));
     if (++steps >= loop_limit) {
