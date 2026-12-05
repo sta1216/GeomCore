@@ -182,5 +182,26 @@
 
 ## Results
 
-_Fill in when the plan executes: commit list, identity numbers, bench numbers, deviations (for example if Task 1 showed H1 and the plan had to absorb SSI work)._
+Landed on `sdd/m4d5b` on 2026-12-05/06, on top of `31a29fc`:
+
+| Commit | Scope |
+| --- | --- |
+| `2f2b897` | failing cone tests (`nurbs cone boolean:*`: prism x cone, three operations, sweep, torus refusal) and the deleted cylinder cone-refusal case |
+| `f5252db` | cone admission: operand helper, operand message, cone-operand gate, flipped-fragment pre-check skip, harvest `Cone3` branch; the cone test rewritten to pin the honest statements |
+| `18811eb` | driver slice comment names the cone and its `1e-5` window |
+| `docs(brep): record the NURBS cone-cut booleans` / `perf(brep): add the cone row to the M4d-5 bench` | documents and the bench row |
+
+Numbers, all measured (derivation in the sdd ledger):
+
+- cone lane `--test-case="nurbs cone boolean:*"`: 5 cases / 45 assertions, 0 failed;
+- identities at `1e-5`: cut `6.4e-06` relative and union `8.1e-05` relative (the cylinder achieved `2.05e-12` / `6.11e-11`); the cone's chart radius grows with height, so each face reads the shared trace through its own projection and the two volume integrals no longer cancel to machine precision;
+- Release gate: `1,329 cases | 1,329 passed | 0 failed`, `687,983 assertions`, exit 0;
+- bench cone row: assembly `6,007.396/6,297.400/6,643.367 ms`, volume `2,660.670/2,717.404/3,240.489 ms`, `V = 0.755687321595` (prism `12.698388980385`, cone `0.821002880138`), 3 faces / 25 edges.
+
+Deviations (each has a `Ruling:` in the sdd ledger):
+
+- H1 (SSI failure) is falsified: every refusal sat in front of the SSI core. The cone needed two gates the plan's file list did not name - the flipped-fragment pre-check and the cone-operand gate - plus the harvest branch.
+- Watertight tessellation of the cone results (design acceptance, line 155) is not met: `tessellate` still refuses the non-rectilinear wall trim, which is ADR-0027's documented scope cut, not a regression. The generic trimmed-domain path was prototyped and reverted after it failed to converge near the teardrop cusp; the follow-up mesher needs per-vertex uv tracking rather than re-projected split points.
+- The cone window is `{1e-5}`: at `1e-4` all three operations are refused with `boolean_solid_curved: result touches itself along an edge` (design D4), and the cone test pins that refusal.
+- The cone identities pin `1e-5` instead of the cylinder's `1e-9`, for the projection reason above; the committed test records it next to the assertion.
 

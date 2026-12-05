@@ -761,6 +761,9 @@ boolean(A, B, op):
 
 **M4d-5b（实现，NURBS 操作数 × 圆柱刀）：**`curved_boolean_surface_gate` 的放行表增加圆柱刀——一侧为 `NurbsSurface` 面、另一侧为 `Cylinder3` 时面片对走同一个 SSI 核心，切割链在两侧面的 chart 里各自落成同一条 degree-1 NURBS，因此装配只焊一条共享边。共享边界一致性由三处修正保证：(1) `face_uv_read_loop` 在 NURBS chart 的交界点取两次求值的规范成员（最小字典序）而不是“先到者”的参数，闭合交界同样处理，父面与碎片于是逐位一致；(2) `assemble_curved_add_pcurve` 的端点用 `1e-12` 容差重解，去掉“pcurve 停在`u = 1 - δ/2`、相邻竖线停在 `u = 1`”造成的角点薄片；(3) 平面面的面积改为“弦的鞋带 + 精确弓形面积 `r²(δ - sin δ)/2`”，与环的起点无关。`curved_solid_volume` 再把法向积分残差按参考点补回，体积因此与散度原点无关，切割恒等式 `V(diff) + V(inter) = V(prism)` 从 `1.5e-08` 降到 `2.0e-12`。
 
+**M4d-5c（实现，NURBS 操作数 × 圆锥刀）：**`curved_boolean_operand_is_plane_cylinder_or_cone` 把圆锥刀（`Cone3`，仅整锥，裁剪过的锥片元仍单独拒绝）加入放行集，操作数消息改为 `boolean_solid_curved: NURBS operands need a plane, cylinder or cone operand`；"cone operands only support plane cutters" 门限放宽为"另一方全是平面或全是 NURBS 面"。翻转片元的收获分支把圆锥与球同例处理：保留 chart、反向曲线跨度的参数化并置 `reversed`，原先的 `flipped curved fragments are not supported yet` 拒绝不再出现。切割恒等式 `V(diff) + V(inter) = V(prism)` 为 `6.4e-06` 相对、并集恒等式 `8.1e-05`——比圆柱的 `2.1e-12` / `6.1e-11` 差，因为圆锥 chart 半径随高度增长，两个面各用自己的投影读同一条迹线，体积误差不再按共同参考点相互抵消。结果面的非矩形修剪仍被 `tessellate` / `mass_properties` 拒绝（ADR-0027 的范围限制保留），量测走 `curved_solid_volume`；容差窗口为 `{1e-5}`（`1e-4` 时迹线样本跨切面焊不上，三种运算都以 `result touches itself along an edge` 拒绝）。实测（分支 `sdd/m4d5b`，提交 `f5252db` 门禁与测试、`18811eb` 驱动注释）：`nurbs cone boolean:*` 5 用例/45 断言全绿；基准圆锥行装配 `6,007.396/6,297.400/6,643.367 ms`、体积 `2,660.670/2,717.404/3,240.489 ms`，体积 `0.755687321595`（棱柱 `12.698388980385`、整锥 `0.821002880138`）。诊断结论：H1（SSI）被否定，拒绝都发生在 SSI 之前的门禁与收获层。设计与计划见 `docs/superpowers/specs/2026-12-05-m4d5c-curved-cutter-completion-design.md` 与 `docs/superpowers/plans/2026-12-05-m4d5c-cone-cutters.md`。
+
+
 
 ### 8.10 网格化（tessellation）
 

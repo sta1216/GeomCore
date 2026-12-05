@@ -187,9 +187,16 @@ NURBS curve splitter).
   may be cut by a plane-only operand, because each plane cut becomes one
   degree-one NURBS chain carried on both neighbouring fragments, so the shared
   edge keeps a single curve and the analytic operands keep their exact circle
-  healing. M4d-5b admits a `Cylinder3` cutter
-  against a NURBS operand; cone, sphere and torus cutters are still refused
-  against a NURBS operand, and so are closed NURBS cut chains - those are M4d-5c.
+  healing. M4d-5b admits a `Cylinder3` cutter and M4d-5c a whole `Cone3` cutter
+  against a NURBS operand; sphere and torus cutters, trimmed cone fragments and
+  closed NURBS cut chains are still refused against a NURBS operand. The cone lane
+  is exercised at `1e-5` only: at `1e-4` the coarser trace samples no longer
+  weld across the cut faces and the boolean refuses with `result touches itself
+  along an edge`. Its trimmed result is still refused by `tessellate` and
+  `mass_properties` because the wall carries a non-rectilinear trim (ADR-0027),
+  and the cut identity is `6.4e-06` relative instead of the cylinder's
+  `2.1e-12` because the cone's chart radius grows with height, so each face
+  reads the shared trace through its own projection.
 
 M4d-5a residuals: a NURBS operand is cut only by plane operands (curved cutters
 are M4d-5b); the two faces of a cut build their chains from their own projection
