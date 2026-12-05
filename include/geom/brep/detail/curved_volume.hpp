@@ -248,6 +248,27 @@ inline bool curved_volume_sphere_seam_loop(const FaceUvLoop& loop) noexcept {
   return std::fabs(0.5 * twice_area) <= 1e-12 * extent * extent;
 }
 
+// Compensated (Neumaier) summation for the flux and normal-integral
+// accumulators. A trimmed patch contributes thousands of thin triangles and the
+// reference correction is exactly the low bits a naive sum drops, so the
+// accumulators carry their own compensation.
+struct CurvedVolumeAccumulator {
+  double sum = 0.0;
+  double residual = 0.0;
+
+  void add(double value) {
+    const double next = sum + value;
+    if (std::abs(sum) >= std::abs(value)) {
+      residual += (sum - next) + value;
+    } else {
+      residual += (value - next) + sum;
+    }
+    sum = next;
+  }
+
+  double value() const { return sum + residual; }
+};
+
 inline Result<double> curved_solid_volume(const Brep& brep, SolidId solid, double tolerance) {
   if (!std::isfinite(tolerance) || tolerance <= 0.0) {
     return Error{Errc::tolerance_violation,
@@ -365,15 +386,15 @@ inline Result<double> curved_solid_volume(const Brep& brep, SolidId solid, doubl
       }
 
       Point2d shift{0.0, 0.0};
-      double face_volume = 0.0;
-      Vec3d face_normal_integral{0.0, 0.0, 0.0};
+      CurvedVolumeAccumulator face_volume;
+      std::array<CurvedVolumeAccumulator, 3> face_normal_integral;
 
       // Integrates the seven-point rule over one uv subtriangle. `area` is the
       // subtriangle's parameter-domain area. The shift is added back only for
       // the surface evaluation, so the parameterization is unchanged.
       const auto integrate = [&](const Point2d& p0, const Point2d& p1, const Point2d& p2,
                                  double area) -> Result<double> {
-        double sum = 0.0;
+        CurvedVolumeAccumulator sum;
         for (const CurvedVolumeQuadraturePoint& point : kCurvedVolumeQuadraturePoints) {
           const double u = point.a * p0[0] + point.b * p1[0] + point.c * p2[0] + shift[0];
           const double v = point.a * p0[1] + point.b * p1[1] + point.c * p2[1] + shift[1];
@@ -388,12 +409,12 @@ inline Result<double> curved_solid_volume(const Brep& brep, SolidId solid, doubl
           const Vec3d position{evaluated.p[0] - reference[0], evaluated.p[1] - reference[1],
                                evaluated.p[2] - reference[2]};
           const Vec3d normal = cross(evaluated.du, evaluated.dv);
-          sum += area * point.weight * dot(position, normal) / 3.0;
+          sum.add(area * point.weight * dot(position, normal) / 3.0);
           for (int k = 0; k < 3; ++k) {
-            face_normal_integral[k] += area * point.weight * normal[k];
+            face_normal_integral[k].add(area * point.weight * normal[k]);
           }
         }
-        return sum;
+        return sum.value();
       };
 
       const Sphere3* sphere = std::get_if<Sphere3>(&surface);
@@ -440,13 +461,13 @@ inline Result<double> curved_solid_volume(const Brep& brep, SolidId solid, doubl
             const Point2d p11{u_right, v1};
             const Result<double> lower = integrate(p00, p10, p01, half_cell);
             if (!lower.has_value()) return lower.error();
-            face_volume += lower.value();
+            face_volume.add(lower.value());
             const Result<double> upper = integrate(p10, p11, p01, half_cell);
             if (!upper.has_value()) return upper.error();
-            face_volume += upper.value();
+            face_volume.add(upper.value());
           }
         }
-        total += face.reversed ? -face_volume : face_volume;
+        total += face.reversed ? -face_volume.value() : face_volume.value();
         continue;
       }
 
@@ -578,7 +599,7 @@ inline Result<double> curved_solid_volume(const Brep& brep, SolidId solid, doubl
         if (level == 0) {
           const Result<double> contribution = integrate(a, b, c, area_uv);
           if (!contribution.has_value()) return contribution.error();
-          face_volume += contribution.value();
+          face_volume.add(contribution.value());
           continue;
         }
 
@@ -600,21 +621,22 @@ inline Result<double> curved_solid_volume(const Brep& brep, SolidId solid, doubl
             const Point2d p01 = grid_point(i, j + 1);
             const Result<double> first = integrate(p00, p10, p01, sub_area);
             if (!first.has_value()) return first.error();
-            face_volume += first.value();
+            face_volume.add(first.value());
             if (i + j + 1 < parts) {
               const Point2d p11 = grid_point(i + 1, j + 1);
               const Result<double> second = integrate(p10, p11, p01, sub_area);
               if (!second.has_value()) return second.error();
-              face_volume += second.value();
+              face_volume.add(second.value());
             }
           }
         }
       }
 
       for (int k = 0; k < 3; ++k) {
-        normal_integral[k] += (face.reversed ? -1.0 : 1.0) * face_normal_integral[k];
+        normal_integral[k] +=
+            (face.reversed ? -1.0 : 1.0) * face_normal_integral[k].value();
       }
-      total += face.reversed ? -face_volume : face_volume;
+      total += face.reversed ? -face_volume.value() : face_volume.value();
     }
   }
 
