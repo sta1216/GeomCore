@@ -130,6 +130,77 @@ so a boundary area error is no longer partly cancelled by the reference term.
 - The cut identity `V(difference) + V(intersection) = V(prism)` holds at
   `2.05e-12` relative and the union identity at `6.11e-11`.
 
+## M4d-5c: NURBS operands cut by a cone (2026-12-05)
+
+### Workload
+
+The same teardrop prism (height 3) cut by a right cone:
+`make_cone(Point3d{-0.4, -0.4, 0.6}, Vec3d{0, 0, 1}, 0.7, 1.6, 1e-9)` - base
+radius 0.7 at `z = 0.6`, apex at `z = 2.2`, half-angle `atan(0.7/1.6)`. This
+is the M4d-5c case - a `NurbsSurface` operand against a `Cone3` cutter - and
+the plane and cylinder rows are re-measured on the same build so all three rows
+share a machine, compiler and tolerance.
+
+| Workload | Faces | Edges | Boolean (min / median / max) | Volume (min / median / max) |
+| --- | --- | --- | --- | --- |
+| NURBS prism x plane box | 6 | 12 | 6,373.290 / 6,424.957 / 7,104.354 ms | 915.481 / 984.312 / 1,036.388 ms |
+| NURBS prism x cylinder | 5 | 10 | 6,774.090 / 7,070.034 / 8,460.608 ms | 626.557 / 650.786 / 962.129 ms |
+| NURBS prism x cone | 3 | 25 | 6,007.396 / 6,297.400 / 6,643.367 ms | 2,660.670 / 2,717.404 / 3,240.489 ms |
+
+`volume 6.349191761598` for the plane row (expected `6.349194490192`,
+relative error `4.3e-7`), `volume 2.001835142584` for the cylinder row and
+`volume 0.755687321595` for the cone row (the prism measures
+`12.698388980385` and the standalone cone `0.821002880138`). The cone result
+is 3 faces / 25 edges: one shortened wall patch, the untouched belly and floor,
+and the cone cap with the trace as its boundary.
+
+### What the cone cut does
+
+1. The surface gate admits a `Cone3` partner (`curved_boolean_operand_is_plane_cylinder_or_cone`);
+   the operand message is now `boolean_solid_curved: NURBS operands need a
+   plane, cylinder or cone operand`. The "cone operands only support plane
+   cutters" gate stays for trimmed cone fragments, but a whole cone now accepts a
+   plane or a NURBS partner, so the `NurbsSurface x Cone3` pair reaches the SSI
+   core.
+2. The wall and the cone intersect through the same SSI core as the plane and
+   cylinder cuts; the trace is subdivided by chord tolerance in the face's own
+   chart, and both sides carry one degree-1 NURBS chain per open cut.
+3. The harvest branch for a flipped fragment treats a cone like a sphere: the
+   chart is kept, the parameterisation of the curve spans is mirrored and the
+   fragment is marked `reversed`, instead of the old refusal
+   `boolean_solid_curved: flipped curved fragments are not supported yet`.
+4. The cut identity is `6.4e-06` relative and the union identity `8.1e-05`
+   relative, versus `2.1e-12` / `6.1e-11` for the cylinder. This is expected:
+   the cone's chart radius grows with height, so each face reads the shared trace
+   through its own projection, and the two volume integrals no longer cancel the
+   trace error against a common reference as the cylinder's parallel charts do.
+
+### Limits
+
+- `tessellate` of the result is still `unsupported`: the cone cut leaves a
+  non-rectilinear trim on the wall (`tessellate: trimmed curved face boundary is
+  not rectilinear`) and a hole in the wall patch for the union
+  (`... hole boundary is not rectilinear`). ADR-0027's restriction was kept;
+  extending the trimmed mesher to non-rectilinear trims is follow-up work.
+  Measurement goes through `detail::curved_solid_volume`, as for M4d-5a/5b.
+- The cone window is `{1e-5}` only. At `1e-4` the coarser trace samples stop
+  welding across the cut faces and all three operations are refused with
+  `boolean_solid_curved: result touches itself along an edge`.
+- Trimmed (non-whole) cone fragments are still refused as operands
+  (`boolean_solid_curved: cone operands must be whole cones; trimmed cone
+  fragments are not supported`); sphere/torus cutters, NURBS-by-NURBS pairs and
+  closed cut chains stay refused (`M4d-5c` remainder).
+
+### Test evidence
+
+- `--test-case="nurbs cone boolean:*"` -> 5 cases / 45 assertions, 0 failed.
+- `--test-case="nurbs cylinder boolean:*"` -> 10 cases / 109 assertions, 0 failed.
+- `--test-case="nurbs boolean:*"` -> 8 cases / 62 assertions, 0 failed.
+- The cone lane pins the two supported facts and the three honest refusals: the
+  three operations succeed with topologically valid results at
+  `1e-5`; the identities hold within `1e-5`; the `1e-4` window refuses; the
+  tessellation and trimmed-cone-operand refusals are pinned; and the torus cutter
+  refusal message is pinned.
 ## Reproduce
 
 ```

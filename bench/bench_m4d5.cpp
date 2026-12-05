@@ -36,6 +36,12 @@ constexpr double kVolumeTolerance = 1e-6;
 constexpr double kVolumeGap = 2e-6;
 
 constexpr double kHalfPi = 1.5707963267948966192313216916398;
+constexpr double kPi = 2.0 * kHalfPi;
+
+// The cone row stands a right cone on the prism's floor: base radius 0.7 at
+// z = 0.6, apex at z = 2.2, so its base circle pokes out of the unit belly.
+constexpr double kConeRadius = 0.7;
+constexpr double kConeHeight = 1.6;
 
 // Closed-form area of the teardrop: a half disk of radius one below the x axis
 // plus the region above the axis between the two cubic Beziers. Green's theorem
@@ -257,10 +263,46 @@ int run_cylinder_row() {
   return 0;
 }
 
+// Row three: the cone cutter follows the same shape as the cylinder row: the
+// lens has no closed form, so the row checks that the value is positive, smaller
+// than both operands, and identical across the five samples. The cone lane is a
+// 1e-5-only window (see the driver comment in boolean_solid_curved.hpp).
+int run_cone_row() {
+  const char* name = "nurbs prism x cone";
+  std::optional<Brep> prism = make_prism(name);
+  if (!prism) return 2;
+  const Result<Brep> cone =
+      make_cone(Point3d{-0.4, -0.4, 0.6}, Vec3d{0.0, 0.0, 1.0}, kConeRadius, kConeHeight, 1e-9);
+  if (!cone) {
+    std::fprintf(stderr, "%s: cone failed: %s\n", name, cone.error().message);
+    return 2;
+  }
+  const std::optional<Outcome> outcome =
+      measure(name, prism.value(), cone.value(), SolidBooleanOp::intersection);
+  if (!outcome) return 2;
+  const double prism_volume = kSectionArea * 3.0;
+  const double cone_volume = kPi * kConeRadius * kConeRadius * kConeHeight / 3.0;
+  if (!(outcome->measured > 0.0) || !(outcome->measured < prism_volume) ||
+      !(outcome->measured < cone_volume)) {
+    std::fprintf(stderr, "%s: volume %.12f is not a cut of the prism %.12f / cone %.12f\n", name,
+                 outcome->measured, prism_volume, cone_volume);
+    return 2;
+  }
+  if (!outcome->is_deterministic()) {
+    std::fprintf(stderr, "%s: volume is not deterministic\n", name);
+    return 2;
+  }
+  report(name, *outcome);
+  std::printf("%-26s volume %.12f (prism %.12f, cone %.12f)\n", name, outcome->measured,
+              prism_volume, cone_volume);
+  return 0;
+}
+
 }  // namespace
 
 int main() {
   if (const int status = run_box_row(); status != 0) return status;
   if (const int status = run_cylinder_row(); status != 0) return status;
+  if (const int status = run_cone_row(); status != 0) return status;
   return 0;
 }
