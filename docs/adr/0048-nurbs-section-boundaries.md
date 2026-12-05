@@ -187,8 +187,9 @@ NURBS curve splitter).
   may be cut by a plane-only operand, because each plane cut becomes one
   degree-one NURBS chain carried on both neighbouring fragments, so the shared
   edge keeps a single curve and the analytic operands keep their exact circle
-  healing. Curved cutters (cylinder, cone, sphere, torus) are still refused
-  against a NURBS operand, and so are closed NURBS cut chains; both are M4d-5b.
+  healing. M4d-5b admits a `Cylinder3` cutter
+  against a NURBS operand; cone, sphere and torus cutters are still refused
+  against a NURBS operand, and so are closed NURBS cut chains - those are M4d-5c.
 
 M4d-5a residuals: a NURBS operand is cut only by plane operands (curved cutters
 are M4d-5b); the two faces of a cut build their chains from their own projection

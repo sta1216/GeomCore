@@ -197,18 +197,18 @@ degree-one curve per traced cut fixes the pairing.
   edge curve at that parameter so both adjacent faces get bit-identical
   coordinates.
 
-- [ ] **Step 3: verify and commit**
+- [x] **Step 3: verify and commit**
 
   The remaining cases green; commit
   `feat(brep): close cylinder cuts on NURBS boundary edges`.
 ## Task 6: sliver policy and sweep
 
-- [ ] **Step 1: failing sweep**
+- [x] **Step 1: failing sweep**
 
   Run case 5: at `1e-4` the failure is expected to be either a sliver fragment or
   a crossing residual; record the exact message.
 
-- [ ] **Step 2: sliver policy**
+- [x] **Step 2: sliver policy**
 
   Before classification, drop a fragment when every loop's `curved_boolean_uv_area`
   is `<= tolerance * tolerance` **and** none of its loop points coincides
@@ -223,13 +223,13 @@ degree-one curve per traced cut fixes the pairing.
 
 ## Task 7: bench, docs, ledger, Release gate
 
-- [ ] **Step 1: bench**
+- [x] **Step 1: bench**
 
   `bench/bench_m4d5.cpp`: add a second workload row (prism x cylinder intersection,
   same five samples) and a second print line; keep the volume-lattice-free check
   (volume positive and within `1e-3` of the prism volume, plus determinism).
 
-- [ ] **Step 2: docs**
+- [x] **Step 2: docs**
 
   - `docs/benchmarks/m4d5-nurbs-booleans.md`: M4d-5b update bullet, second table
     row, mechanism paragraph, limits paragraph, refreshed test evidence.
@@ -241,15 +241,56 @@ degree-one curve per traced cut fixes the pairing.
     `LastIndexOf`).
   - this plan's Results table.
 
-- [ ] **Step 3: Release gate**
+- [x] **Step 3: Release gate**
 
   `cmake --build build --config Release --target geom_tests` then
   `.\build\tests\Release\geom_tests.exe`; record cases/assertions verbatim in the
   plan Results row and the ledger.
 
-- [ ] **Step 4: commit**
+- [x] **Step 4: commit**
 
   `git commit -m "docs(brep): record NURBS cylinder-cut booleans"`.
+
+## Results
+
+Landed on `sdd/m4d5b` on 2026-12-05, on top of `3022838`:
+
+| Commit | Scope |
+| --- | --- |
+| `47b55c5` | reference-free volume (`normal_integral` correction), canonical junction `uv`, NURBS pcurve endpoint re-solve, chord-plus-segment planar arcs |
+| `184d84b` | rational-quadratic arc recognition for the planar volume read (`detect_nurbs_arcs`, opt-in) |
+| `fad2fc1` | planar pcurves sampled at `tolerance/8` (retuned from `tolerance/64`) |
+| `a13b2dd` | Neumaier compensated summation for the flux and the normal integral |
+| `1ea2d41` | cleanup (unused uv buffer, call alignment) |
+
+Numbers, all measured (derivation in the sdd ledger):
+
+- cut identity `V(difference) + V(intersection) = V(prism)`: `2.05e-12` relative,
+  against the `1e-9` gate and a starting value of `1.50e-08`;
+- union identity: `6.11e-11` relative (was `1.22e-08`);
+- plane half-prism volume: `2.79e-07` relative (was `-4.41e-06` against `2e-06`);
+- QA-16 sphere lens: `5.6e-14` relative (was `1.07e-11` against `1e-12`);
+- Release gate: `1,325 cases / 1,325 passed / 0 failed`, `687,954` assertions.
+
+Bench (`docs/benchmarks/m4d5-nurbs-booleans.md`): the cylinder row is
+`7,925.073 / 8,142.123 / 8,426.226 ms` boolean and `649.338 / 677.311 /
+811.390 ms` volume over five samples (five faces, ten edges); the plane row
+median is `6,644.853 ms`, 2.1x the M4d-5a figure because of the planar pcurve
+density.
+
+Deviations:
+
+- **Task 6 is moot.** No sliver policy was needed:
+  `nurbs cylinder boolean:survives the tolerance sweep` sweeps `{1e-4, 1e-5}` and
+  passes, and `nurbs boolean:survives every tolerance` passes as well. The `1e-3`
+  refusal is already documented as the window floor.
+- **Task 7 Step 1 guard.** The bench asserts `0 < volume < section_area * height`
+  (a cut cannot exceed the prism) plus determinism, instead of "within `1e-3` of
+  the prism volume", because the cylinder row has no closed-form expectation.
+- The residual was never the shared cut curve: the sdd ledger had already proven
+  the chains bit-identical. It was the divergence reference multiplying the
+  trim-domain sliver, then a loop-rotation-dependent arc term, and finally
+  floating-point accumulation noise in the quadrature sum.
 
 ## Review focus
 

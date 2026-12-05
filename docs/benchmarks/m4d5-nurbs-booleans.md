@@ -74,6 +74,62 @@ magnitude below the tolerance rather than proportional to it.
 - The full Release gate numbers are recorded in the milestone ledger and in
   `docs/architecture/geometry-library-architecture.md` §16.4.
 
+## M4d-5b: NURBS operands cut by a cylinder (2026-12-05)
+
+### Workload
+
+The same teardrop prism (height 3) cut by a cylinder:
+`make_cylinder(Point3d{-0.4, -0.4, 0.8}, Vec3d{0, 0, 1}, 0.7, 1.6, 1e-9)`. This is
+the M4d-5b case - a `NurbsSurface` operand against a `Cylinder3` cutter - and the
+plane row above is re-measured on the same build so both rows share a machine,
+compiler and tolerance.
+
+| Workload | Faces | Edges | Boolean (min / median / max) | Volume (min / median / max) |
+| --- | --- | --- | --- | --- |
+| NURBS prism x plane box | 6 | 12 | 6,546.313 / 6,644.853 / 7,631.222 ms | 969.892 / 987.131 / 999.429 ms |
+| NURBS prism x cylinder | 5 | 10 | 7,925.073 / 8,142.123 / 8,426.226 ms | 649.338 / 677.311 / 811.390 ms |
+
+`volume 6.349191761598` for the plane row (expected `6.349194490192`, relative
+error `4.3e-7`) and `volume 2.001835142584` for the cylinder row (the prism
+measures `12.698388980385` and the standalone cylinder `2.463008640414`).
+
+The plane row costs about 2.1x the M4d-5a median because planar pcurves are now
+sampled at `tolerance/8` (`fad2fc1`): with the boolean's old density the top cap
+and the cut cap disagree by `2.5e-05` in area, and a reference-free volume
+reports that directly. `tolerance/64` was the first attempt and cost 10x the
+boolean time for no accuracy gain, so the factor was retuned to `1/8`.
+
+The remaining `4.3e-7` is the cap-versus-chain boundary residual, not
+quadrature: since `47b55c5` the volume no longer depends on a divergence origin,
+so a boundary area error is no longer partly cancelled by the reference term.
+
+### What the cylinder cut does
+
+1. The surface gate admits a `Cylinder3` partner for a NURBS operand; cone,
+   sphere and torus cutters stay refused.
+2. The prism wall and the cylinder intersect through the same SSI core used for
+   the plane cuts, and the trace is subdivided by chord tolerance in the face's
+   own chart.
+3. Both sides heal the chain into one curve payload, so `assemble_curved_solid`
+   welds a single shared NURBS edge - the union needs no extra welding pass.
+4. Shared-boundary consistency carries the milestone: canonical junction `uv` in
+   `face_uv_read_loop`, a tight re-solve of NURBS pcurve endpoints, chord-exact
+   planar areas, the reference-free volume and compensated summation.
+
+### Limits
+
+- Cone, sphere and torus cutters, NURBS-by-NURBS pairs and closed cut chains are
+  still refused (`M4d-5c`).
+- `tessellate` of the result is still `unsupported` for the non-rectilinear
+  trims; measurement goes through `curved_solid_volume`.
+
+### Test evidence
+
+- `--test-case="nurbs cylinder boolean:*"` -> 10 cases / 109 assertions, 0 failed.
+- `--test-case="nurbs boolean:*"` -> 8 cases / 62 assertions, 0 failed.
+- The cut identity `V(difference) + V(intersection) = V(prism)` holds at
+  `2.05e-12` relative and the union identity at `6.11e-11`.
+
 ## Reproduce
 
 ```

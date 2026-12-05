@@ -13,6 +13,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <optional>
 
 #include <geom/brep/boolean_solid_curved.hpp>
 #include <geom/brep/curved_section.hpp>
@@ -105,57 +106,49 @@ CurvedProfile2d teardrop_profile() {
   return profile;
 }
 
-int run_workload(const char* name) {
-  const CurvedProfile2d profile = teardrop_profile();
-  const Result<void> valid = validate_curved_profile(profile);
-  if (!valid) {
-    std::fprintf(stderr, "%s: section is invalid: %s\n", name, valid.error().message);
-    return 2;
-  }
-  const double area = curved_profile_area(profile);
-  if (std::fabs(area - kSectionArea) > 1e-12 * kSectionArea) {
-    std::fprintf(stderr, "%s: section area %.15f, expected %.15f\n", name, area, kSectionArea);
-    return 2;
-  }
-
-  const Result<Brep> prism =
-      extrude_curved_profile(Plane3{Vec3d{0.0, 0.0, 1.0}, 0.0}, profile, 3.0, kTolerance);
-  if (!prism) {
-    std::fprintf(stderr, "%s: prism failed: %s\n", name, prism.error().message);
-    return 2;
-  }
-  const Result<Brep> box =
-      make_box(Point3d{-2.0, -2.0, -1.0}, Point3d{2.0, 2.0, kCutHeight}, 1e-9);
-  if (!box) {
-    std::fprintf(stderr, "%s: box failed: %s\n", name, box.error().message);
-    return 2;
-  }
-
-  const double expected = kSectionArea * kCutHeight;
-  std::array<double, kSamples> boolean{};
-  std::array<double, kSamples> volume_samples{};
+// One measured workload: the timing summary plus the last volume and its
+// topology counts. `volumes` keeps every sample so determinism is checkable.
+struct Outcome {
   double measured = 0.0;
   std::size_t faces = 0;
   std::size_t edges = 0;
+  Stats boolean{};
+  Stats volume{};
+  std::array<double, kSamples> volumes{};
+
+  bool is_deterministic() const {
+    for (int sample = 1; sample < kSamples; ++sample) {
+      if (volumes[sample] != volumes[0]) return false;
+    }
+    return true;
+  }
+};
+
+// Cuts `prism` with `cutter` `kSamples` times and fills the timing summary.
+// `name` prefixes every failure message; a geometry failure returns nullopt.
+std::optional<Outcome> measure(const char* name, const Brep& prism, const Brep& cutter,
+                               SolidBooleanOp op) {
+  std::array<double, kSamples> boolean{};
+  std::array<double, kSamples> volume_samples{};
+  Outcome outcome;
   for (int sample = 0; sample < kSamples; ++sample) {
     const auto start = Clock::now();
     const Result<CurvedBooleanResult> result = boolean_solid_curved(
-        prism.value(), prism.value().solid_ids().front(), box.value(),
-        box.value().solid_ids().front(), SolidBooleanOp::intersection,
+        prism, prism.solid_ids().front(), cutter, cutter.solid_ids().front(), op,
         CurvedBooleanOptions{kTolerance});
     boolean[sample] = seconds_since(start);
     if (!result) {
       std::fprintf(stderr, "%s: boolean failed: %s\n", name, result.error().message);
-      return 2;
+      return std::nullopt;
     }
     const Brep& cut = result.value().brep;
     const ValidationReport report = validate_topology(cut);
     if (!report.ok()) {
       std::fprintf(stderr, "%s: topology is invalid\n", name);
-      return 2;
+      return std::nullopt;
     }
-    faces = cut.face_count();
-    edges = cut.edge_count();
+    outcome.faces = cut.face_count();
+    outcome.edges = cut.edge_count();
     const auto volume_start = Clock::now();
     // The measured loops are re-read at the volume tolerance, so it can never be
     // tighter than the tolerance the solid was assembled at.
@@ -164,28 +157,110 @@ int run_workload(const char* name) {
     volume_samples[sample] = seconds_since(volume_start);
     if (!volume) {
       std::fprintf(stderr, "%s: volume failed: %s\n", name, volume.error().message);
-      return 2;
+      return std::nullopt;
     }
-    measured = volume.value();
-    if (std::fabs(measured - expected) > kVolumeGap * expected) {
-      std::fprintf(stderr, "%s: volume %.12f, expected %.12f\n", name, measured, expected);
-      return 2;
-    }
+    outcome.measured = volume.value();
+    outcome.volumes[sample] = outcome.measured;
   }
-  const Stats b = summarize(boolean);
-  const Stats v = summarize(volume_samples);
-  std::printf("%-22s boolean %.3f/%.3f/%.3f ms  volume %.3f/%.3f/%.3f ms  (%zu faces, %zu edges)\n",
+  outcome.boolean = summarize(boolean);
+  outcome.volume = summarize(volume_samples);
+  return outcome;
+}
+
+void report(const char* name, const Outcome& outcome) {
+  const Stats& b = outcome.boolean;
+  const Stats& v = outcome.volume;
+  std::printf("%-26s boolean %.3f/%.3f/%.3f ms  volume %.3f/%.3f/%.3f ms  (%zu faces, %zu edges)\n",
               name, b.min * 1e3, b.median * 1e3, b.max * 1e3, v.min * 1e3, v.median * 1e3,
-              v.max * 1e3, faces, edges);
-  std::printf("%-22s volume %.12f (expected %.12f)\n", name, measured, expected);
+              v.max * 1e3, outcome.faces, outcome.edges);
+}
+
+// Builds the teardrop prism every row cuts, after checking the section's
+// closed-form area against `curved_profile_area`.
+std::optional<Brep> make_prism(const char* name) {
+  const CurvedProfile2d profile = teardrop_profile();
+  const Result<void> valid = validate_curved_profile(profile);
+  if (!valid) {
+    std::fprintf(stderr, "%s: section is invalid: %s\n", name, valid.error().message);
+    return std::nullopt;
+  }
+  const double area = curved_profile_area(profile);
+  if (std::fabs(area - kSectionArea) > 1e-12 * kSectionArea) {
+    std::fprintf(stderr, "%s: section area %.15f, expected %.15f\n", name, area, kSectionArea);
+    return std::nullopt;
+  }
+  const Result<Brep> prism =
+      extrude_curved_profile(Plane3{Vec3d{0.0, 0.0, 1.0}, 0.0}, profile, 3.0, kTolerance);
+  if (!prism) {
+    std::fprintf(stderr, "%s: prism failed: %s\n", name, prism.error().message);
+    return std::nullopt;
+  }
+  return prism.value();
+}
+
+// Row one: the plane box cuts the prism exactly at height 1.5, so the volume has
+// a closed form and the row fails when the geometry is wrong.
+int run_box_row() {
+  const char* name = "nurbs prism x plane box";
+  std::optional<Brep> prism = make_prism(name);
+  if (!prism) return 2;
+  const Result<Brep> box = make_box(Point3d{-2.0, -2.0, -1.0}, Point3d{2.0, 2.0, kCutHeight}, 1e-9);
+  if (!box) {
+    std::fprintf(stderr, "%s: box failed: %s\n", name, box.error().message);
+    return 2;
+  }
+  const std::optional<Outcome> outcome =
+      measure(name, prism.value(), box.value(), SolidBooleanOp::intersection);
+  if (!outcome) return 2;
+  const double expected = kSectionArea * kCutHeight;
+  if (std::fabs(outcome->measured - expected) > kVolumeGap * expected) {
+    std::fprintf(stderr, "%s: volume %.12f, expected %.12f\n", name, outcome->measured, expected);
+    return 2;
+  }
+  if (!outcome->is_deterministic()) {
+    std::fprintf(stderr, "%s: volume is not deterministic\n", name);
+    return 2;
+  }
+  report(name, *outcome);
+  std::printf("%-26s volume %.12f (expected %.12f)\n", name, outcome->measured, expected);
+  return 0;
+}
+
+// Row two: the cylinder cutter intersects the prism in a lens whose volume has
+// no closed form, so the row checks that the value is positive, smaller than the
+// prism it came from, and identical across the five samples.
+int run_cylinder_row() {
+  const char* name = "nurbs prism x cylinder";
+  std::optional<Brep> prism = make_prism(name);
+  if (!prism) return 2;
+  const Result<Brep> cylinder =
+      make_cylinder(Point3d{-0.4, -0.4, 0.8}, Vec3d{0.0, 0.0, 1.0}, 0.7, 1.6, 1e-9);
+  if (!cylinder) {
+    std::fprintf(stderr, "%s: cylinder failed: %s\n", name, cylinder.error().message);
+    return 2;
+  }
+  const std::optional<Outcome> outcome =
+      measure(name, prism.value(), cylinder.value(), SolidBooleanOp::intersection);
+  if (!outcome) return 2;
+  const double prism_volume = kSectionArea * 3.0;
+  if (!(outcome->measured > 0.0) || !(outcome->measured < prism_volume)) {
+    std::fprintf(stderr, "%s: volume %.12f is not a cut of the prism %.12f\n", name,
+                 outcome->measured, prism_volume);
+    return 2;
+  }
+  if (!outcome->is_deterministic()) {
+    std::fprintf(stderr, "%s: volume is not deterministic\n", name);
+    return 2;
+  }
+  report(name, *outcome);
+  std::printf("%-26s volume %.12f (prism %.12f)\n", name, outcome->measured, prism_volume);
   return 0;
 }
 
 }  // namespace
 
 int main() {
-  if (const int status = run_workload("nurbs prism x plane box"); status != 0) {
-    return status;
-  }
+  if (const int status = run_box_row(); status != 0) return status;
+  if (const int status = run_cylinder_row(); status != 0) return status;
   return 0;
 }
