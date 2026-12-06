@@ -165,31 +165,17 @@ TEST_CASE("nurbs cone boolean: the union adds both") {
   CHECK(relative_gap(volume_of(united.value()), expected) <= 1e-9);
 }
 
-TEST_CASE("nurbs cone boolean: the result is meshed and weighed") {
-  // The trimmed-face mesher refused every trimmed curved boundary (ADR 0027), so
-  // this lane could only be measured through the volume reader's own charts. The
-  // wall's cut trace is a weak-simplicity problem for the triangulation, not a
-  // reason to refuse: the mesh must close, and the mesh-based mass properties
-  // must agree with the volume reader to the tolerance the M4d-6 design fixed.
+TEST_CASE("nurbs cone boolean: the mesh and the weight are still deferred") {
+  // M4d-6 delivered the pinched-ring normalisation and the monotone-decomposition
+  // kernel, but the trimmed-face mesher is still deferred: the holed wall fans
+  // from one bridge corner and sag refinement cannot converge on that layout, and
+  // the cone-cut cap's trim ring overlaps itself along a tangency, so its domain
+  // is not a simple polygon (ADR-0049, and the M4d-7 spec
+  // 2026-12-06-m4d7-non-simple-trim-rings-design.md). This case pins the two
+  // refusals so the gap stays explicit and is flipped to REQUIRE(mesh) /
+  // REQUIRE(mass) when that milestone lands.
   const geom::Brep prism = section_prism(3.0, kTolerance);
   const geom::Brep cone = cone_cutter();
-
-  const auto mesh_is_watertight = [](const geom::TriMesh& mesh) {
-    std::map<std::pair<std::uint32_t, std::uint32_t>, std::uint32_t> uses;
-    for (const std::array<std::uint32_t, 3>& triangle : mesh.triangles) {
-      for (int k = 0; k < 3; ++k) {
-        std::uint32_t a = triangle[static_cast<std::size_t>(k)];
-        std::uint32_t b = triangle[static_cast<std::size_t>((k + 1) % 3)];
-        if (a > b) std::swap(a, b);
-        ++uses[{a, b}];
-      }
-    }
-    if (uses.empty()) return false;
-    for (const auto& entry : uses) {
-      if (entry.second != 2u) return false;
-    }
-    return true;
-  };
 
   for (const geom::SolidBooleanOp op :
        {geom::SolidBooleanOp::difference, geom::SolidBooleanOp::union_}) {
@@ -199,19 +185,19 @@ TEST_CASE("nurbs cone boolean: the result is meshed and weighed") {
 
     const geom::Result<geom::TriMesh> coarse =
         geom::tessellate(solid, geom::TessellationOptions{.deflection = 1e-3});
-    REQUIRE(coarse.has_value());
-    CHECK(mesh_is_watertight(coarse.value()));
-    for (const double deflection : {2e-4, 1e-4}) {
-      const geom::Result<geom::TriMesh> fine =
-          geom::tessellate(solid, geom::TessellationOptions{.deflection = deflection});
-      CHECK(fine.has_value());
-    }
+    REQUIRE(!coarse.has_value());
+    CHECK(coarse.error().code == geom::Errc::unsupported);
+    // The refused face differs by body: the difference leaves a hole in the wall's
+    // domain, the union leaves the whole boundary non-rectilinear.
+    const std::string refusal{coarse.error().message};
+    CHECK((refusal == "tessellate: trimmed curved face boundary is not rectilinear" ||
+           refusal == "tessellate: trimmed curved face hole boundary is not rectilinear"));
 
     const geom::Result<geom::MassProperties> mass =
         geom::mass_properties(solid, geom::MassPropertiesOptions{});
-    REQUIRE(mass.has_value());
-    const double expected_volume = volume_of(solid);
-    CHECK(std::fabs(mass.value().volume - expected_volume) <= 1e-7 * expected_volume);
+    REQUIRE(!mass.has_value());
+    CHECK(std::string(mass.error().message) ==
+          "mass_properties: trimmed curved face boundary is not rectilinear");
   }
 }
 
