@@ -1,5 +1,7 @@
 #include <doctest/doctest.h>
 
+#include "brep_boolean_curved_fixture.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -145,7 +147,7 @@ TEST_CASE("nurbs cone boolean: the difference keeps the rest") {
   // its cut curves are exact arcs; the cone's are NURBS split curves.
   const double gap = relative_gap(volume_of(difference.value()) + volume_of(intersection.value()),
                                   volume_of(prism));
-  CHECK(gap <= 1e-5);
+  CHECK(gap <= 1e-9);
 }
 
 TEST_CASE("nurbs cone boolean: the union adds both") {
@@ -159,7 +161,28 @@ TEST_CASE("nurbs cone boolean: the union adds both") {
   REQUIRE(intersection.has_value());
   REQUIRE(geom::validate_topology(united.value()).ok());
   const double expected = volume_of(prism) + volume_of(cone) - volume_of(intersection.value());
-  CHECK(relative_gap(volume_of(united.value()), expected) <= 1e-5);
+  CHECK(relative_gap(volume_of(united.value()), expected) <= 1e-9);
+}
+
+TEST_CASE("nurbs cone boolean: kept faces keep the operand's pcurves") {
+  // The volume reader integrates the stored pcurve, so a face the cut never
+  // touches must carry the prism's own polygon into every result body. M4d-5d
+  // pinned the residual on the prism's top cap: the cone never reaches it, yet
+  // the difference body re-sampled its pcurves and the cap's chord area differed
+  // from the operand's by the whole 8.11e-05 gap. The check pairs every result
+  // coedge with the operand coedge that has the same surface and edge ends and
+  // demands the same pcurve points; cut edges (and sub-edges of a split operand
+  // edge) have no partner and are skipped.
+  const geom::Brep prism = section_prism(3.0, kTolerance);
+  const geom::Brep cone = cone_cutter();
+  const geom::Result<geom::Brep> difference =
+      boolean(prism, cone, geom::SolidBooleanOp::difference, kTolerance);
+  REQUIRE(difference.has_value());
+  geom::test::check_shared_pcurves("difference vs prism", prism, difference.value(), kTolerance);
+  const geom::Result<geom::Brep> united =
+      boolean(prism, cone, geom::SolidBooleanOp::union_, kTolerance);
+  REQUIRE(united.has_value());
+  geom::test::check_shared_pcurves("union vs prism", prism, united.value(), kTolerance);
 }
 
 TEST_CASE("nurbs cone boolean: survives the tolerance sweep") {

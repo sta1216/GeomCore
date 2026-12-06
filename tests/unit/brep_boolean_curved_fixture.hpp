@@ -15,9 +15,11 @@
 #include <cstddef>
 #include <numbers>
 #include <optional>
+#include <utility>
 #include <variant>
 #include <vector>
 
+#include <geom/brep/assemble_curved.hpp>
 #include <geom/brep/face_uv.hpp>
 #include <geom/brep/topology.hpp>
 #include <geom/primitives/point.hpp>
@@ -123,6 +125,125 @@ inline void check_one_shared_rim(const char* name, const Brep& brep) {
     CHECK_MESSAGE(senses[0] != senses[1], name << ": the rim coedges agree on orientation");
   }
   CHECK_MESSAGE(rim_edges == 1, name << ": expected one shared rim edge, saw " << rim_edges);
+}
+
+// ---------------------------------------------------------------------------
+// pcurve sharing between a boolean result and the operand face it came from.
+// ---------------------------------------------------------------------------
+//
+// The volume reader integrates the stored pcurve, not the surface, so an
+// untouched operand face has to carry the operand's own polygon into every
+// result body. The assembler may re-sample a boundary at its own tolerance, and
+// a re-sampled polygon is a different polygon: the same cap then contributes two
+// different areas to the two result bodies, and the identity
+// volume(difference) + volume(intersection) == volume(operand) misses by the
+// chord bias (M4d-5e).
+//
+// A result coedge is paired with the operand coedge that shares its face surface
+// and its two 3D edge ends. The pair then has to hold the same number of pcurve
+// points with every 3D-evaluated point equal within `tolerance`, in either
+// traversal direction: the chart may be flipped between the operand and the
+// result, but the polygon may not change. A result coedge with no such partner
+// is a cut edge or a sub-edge of one and is skipped; at least one pair must
+// exist or the fixture does not exercise the contract.
+namespace pcurve_check_detail {
+
+using geom::detail::FaceUvProjection;
+using geom::detail::FaceUvRun;
+using geom::detail::face_uv_coedge_run;
+using geom::detail::face_uv_distance;
+using geom::detail::face_uv_projection;
+
+inline std::optional<std::vector<Point3d>> coedge_polyline(const Brep& brep,
+                                                           const Coedge& coedge,
+                                                           double tolerance) {
+  const Result<FaceUvProjection> projection =
+      face_uv_projection(brep, brep.face(coedge.face), tolerance);
+  if (!projection.has_value()) return std::nullopt;
+  double previous_u = 0.0;
+  bool has_previous_u = false;
+  const Result<FaceUvRun> run = face_uv_coedge_run(brep, coedge, projection.value(), tolerance,
+                                                   previous_u, has_previous_u);
+  if (!run.has_value()) return std::nullopt;
+  return run.value().positions;
+}
+
+inline bool same_ends(const std::vector<Point3d>& a, const std::vector<Point3d>& b,
+                      double tolerance) {
+  if (a.empty() || b.empty()) return false;
+  const bool forward = geom::detail::face_uv_distance(a.front(), b.front()) <= tolerance &&
+                       geom::detail::face_uv_distance(a.back(), b.back()) <= tolerance;
+  const bool backward = geom::detail::face_uv_distance(a.front(), b.back()) <= tolerance &&
+                        geom::detail::face_uv_distance(a.back(), b.front()) <= tolerance;
+  return forward || backward;
+}
+
+inline bool same_points(const std::vector<Point3d>& a, const std::vector<Point3d>& b,
+                        double tolerance) {
+  if (a.size() != b.size()) return false;
+  bool forward = true;
+  bool backward = true;
+  for (std::size_t i = 0; i < a.size(); ++i) {
+    if (geom::detail::face_uv_distance(a[i], b[i]) > tolerance) forward = false;
+    if (geom::detail::face_uv_distance(a[i], b[b.size() - 1u - i]) > tolerance) backward = false;
+    if (!forward && !backward) return false;
+  }
+  return forward || backward;
+}
+
+}  // namespace pcurve_check_detail
+
+inline void check_shared_pcurves(const char* name, const Brep& operand, const Brep& result,
+                                 double tolerance) {
+  using geom::detail::assemble_curved_detail::assemble_curved_same_surface;
+  std::size_t pairs = 0;
+  for (const FaceId result_face : result.face_ids()) {
+    const SurfaceGeometry& result_surface =
+        result.geometry().surfaces[result.face(result_face).surface];
+    std::vector<FaceId> source_faces;
+    for (const FaceId operand_face : operand.face_ids()) {
+      const SurfaceGeometry& operand_surface =
+          operand.geometry().surfaces[operand.face(operand_face).surface];
+      if (assemble_curved_same_surface(result_surface, operand_surface, tolerance)) {
+        source_faces.push_back(operand_face);
+      }
+    }
+    if (source_faces.empty()) continue;
+    for (const CoedgeId result_coedge_id : result.coedge_ids()) {
+      const Coedge& result_coedge = result.coedge(result_coedge_id);
+      if (result_coedge.face != result_face) continue;
+      const std::optional<std::vector<Point3d>> result_points =
+          pcurve_check_detail::coedge_polyline(result, result_coedge, tolerance);
+      REQUIRE_MESSAGE(result_points.has_value(), name << ": the result coedge has no uv run");
+      std::vector<std::vector<Point3d>> candidates;
+      for (const FaceId source_face : source_faces) {
+        for (const CoedgeId operand_coedge_id : operand.coedge_ids()) {
+          const Coedge& operand_coedge = operand.coedge(operand_coedge_id);
+          if (operand_coedge.face != source_face || operand_coedge.pcurve == kNoGeometry) continue;
+          std::optional<std::vector<Point3d>> operand_points =
+              pcurve_check_detail::coedge_polyline(operand, operand_coedge, tolerance);
+          if (!operand_points.has_value()) continue;
+          if (pcurve_check_detail::same_ends(*result_points, *operand_points, tolerance)) {
+            candidates.push_back(std::move(*operand_points));
+          }
+        }
+      }
+      if (candidates.empty()) continue;  // a cut edge, or a sub-edge of one
+      CHECK_MESSAGE(candidates.size() == 1u,
+                    name << ": an edge pairs with " << candidates.size()
+                         << " operand coedges; extend the pairing key");
+      bool kept = false;
+      for (const std::vector<Point3d>& candidate : candidates) {
+        if (pcurve_check_detail::same_points(*result_points, candidate, tolerance)) kept = true;
+      }
+      CHECK_MESSAGE(kept, name << ": a kept coedge carries " << result_points->size()
+                               << " pcurve points, its operand coedge carries "
+                               << candidates.front().size()
+                               << "; the operand pcurve was re-sampled");
+      if (kept) ++pairs;
+    }
+  }
+  CHECK_MESSAGE(pairs > 0, name << ": no result coedge kept an operand pcurve");
 }
 
 }  // namespace geom::test

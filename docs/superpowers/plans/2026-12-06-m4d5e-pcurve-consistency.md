@@ -73,27 +73,38 @@ holes, cone sag) are unaffected: the tessellator is untouched.
 
 ## Tasks
 
-1. **RED test.** In `tests/unit/boolean_nurbs_cone_test.cpp` restore the two
-   identity thresholds from `1e-5` to `1e-9` (the assertions at the difference
-   and union cases). Run `--test-case="nurbs cone boolean:*"` and record the
-   failing values (`6.3873e-06` / `6.35465e-06` today). Also add a direct
-   cross-body check to `tests/unit/brep_boolean_curved_test.cpp`: after a
-   `boolean_solid_curved` on a prism, every coedge of the result whose edge is
-   not a cut edge must carry a pcurve whose point list equals the operand's
-   pcurve for the corresponding coedge (shape + point count + endpoints).
-2. **Adoption.** Thread the operand pcurve through the candidate payload
-   (`CurvedBooleanFace`/`CurvedAssembledFace`) so `assemble_curved_solid` can
-   reuse it instead of calling `assemble_curved_sample_curve`, for coedges whose
-   edge is not a cut edge; for cut edges keep the current sampled pcurve but
-   sample it with the *same* tolerance on both sides (drop the `/8` special
-   case, or apply it symmetrically). Re-run task 1.
-3. **Lanes.** `nurbs cone boolean:*`, `nurbs cylinder boolean:*`,
-   `trimmed tessellation:*`, `*boolean_solid_curved*` must all pass. If a lane
-   regresses because a plane's cap pcurve is now coarser, adopt its pcurve too
-   (it is an operand face as well).
-4. **Gate and docs.** Full Release suite (expect 1329 cases). Ledger entry,
-   design/plan note, and a one-paragraph entry in
-   `docs/adr/0048-nurbs-section-boundaries.md` describing pcurve sharing.
+### Task 1: RED test
+
+In `tests/unit/boolean_nurbs_cone_test.cpp` restore the two
+identity thresholds from `1e-5` to `1e-9` (the assertions at the difference
+and union cases). Run `--test-case="nurbs cone boolean:*"` and record the
+failing values (`6.3873e-06` / `6.35465e-06` today). Also add a direct
+cross-body check to `tests/unit/brep_boolean_curved_test.cpp`: after a
+`boolean_solid_curved` on a prism, every coedge of the result whose edge is
+not a cut edge must carry a pcurve whose point list equals the operand's
+pcurve for the corresponding coedge (shape + point count + endpoints).
+
+### Task 2: Adoption
+
+Thread the operand pcurve through the candidate payload
+(`CurvedBooleanFace`/`CurvedAssembledFace`) so `assemble_curved_solid` can
+reuse it instead of calling `assemble_curved_sample_curve`, for coedges whose
+edge is not a cut edge; for cut edges keep the current sampled pcurve but
+sample it with the *same* tolerance on both sides (drop the `/8` special
+case, or apply it symmetrically). Re-run task 1.
+
+### Task 3: Lanes
+
+`nurbs cone boolean:*`, `nurbs cylinder boolean:*`,
+`trimmed tessellation:*`, `*boolean_solid_curved*` must all pass. If a lane
+regresses because a plane's cap pcurve is now coarser, adopt its pcurve too
+(it is an operand face as well).
+
+### Task 4: Gate and docs
+
+Full Release suite (expect 1329 cases). Ledger entry,
+design/plan note, and a one-paragraph entry in
+`docs/adr/0048-nurbs-section-boundaries.md` describing pcurve sharing.
 
 ## Out of scope
 
