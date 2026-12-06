@@ -239,6 +239,39 @@ TEST_CASE("trimmed domain: a ring that touches itself at a repeated vertex trian
   CHECK(covered == ring.points.size());
 }
 
+TEST_CASE("trimmed domain: a pinched ring splits into simple sub-rings") {
+  geom::TrimmedBoundary ring;
+  ring.outer = true;
+  ring.points = {{1.0, 0.0}, {1.0, 1.0}, {0.0, 1.0}, {0.0, 0.0},
+                 {1.0, 0.0}, {2.0, 0.0}, {2.0, 1.0}, {1.0, 1.0}};
+  ring.arcs.resize(ring.points.size());
+
+  std::vector<geom::TrimmedBoundary> pieces;
+  REQUIRE(geom::detail::trimmed_split_pinched_ring(ring, pieces));
+  REQUIRE(pieces.size() == 2u);
+  CHECK(pieces[0].points.size() + pieces[1].points.size() == ring.points.size() + 2u);
+  CHECK(geom::detail::trimmed_point_in_ring(pieces[0].points, geom::Point2d{0.5, 0.5}));
+  CHECK(!geom::detail::trimmed_point_in_ring(pieces[0].points, geom::Point2d{1.5, 0.5}));
+  CHECK(geom::detail::trimmed_point_in_ring(pieces[1].points, geom::Point2d{1.5, 0.5}));
+}
+
+TEST_CASE("trimmed domain: a hole touching the pinched outer ring is refused") {
+  geom::TrimmedBoundary outer;
+  outer.outer = true;
+  outer.points = {{1.0, 0.0}, {1.0, 1.0}, {0.0, 1.0}, {0.0, 0.0},
+                  {1.0, 0.0}, {2.0, 0.0}, {2.0, 1.0}, {1.0, 1.0}};
+  outer.arcs.resize(outer.points.size());
+  geom::TrimmedBoundary hole;
+  hole.points = {{1.0, 0.0}, {1.5, 0.25}, {1.5, 0.75}};
+  hole.arcs.resize(hole.points.size());
+
+  const std::array<geom::TrimmedBoundary, 2> rings{outer, hole};
+  const geom::Result<geom::TrimmedUvTriangulation> mesh = geom::triangulate_trimmed_domain(rings);
+  REQUIRE(!mesh.has_value());
+  CHECK(mesh.error().code == geom::Errc::degenerate);
+  CHECK(mesh.error().message == "trimmed domain: hole touches the outer ring");
+}
+
 TEST_CASE("trimmed domain: triangulation subtracts a hole ring") {
   geom::TrimmedBoundary outer;
   outer.outer = true;

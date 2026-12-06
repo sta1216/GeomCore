@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <map>
 #include <optional>
 #include <span>
 #include <utility>
@@ -399,6 +400,81 @@ inline Result<TrimmedBoundary> trimmed_build_ring(const FaceUvLoop& loop,
   return ring;
 }
 
+// Even-odd ray cast along +u. A point on the ring's boundary counts as inside:
+// the pinch vertex lies on both sub-rings a split produces, and a hole vertex
+// touching the outer ring is refused by the caller before this test is reached.
+inline bool trimmed_point_in_ring(const std::vector<Point2d>& ring, const Point2d& p) {
+  const std::size_t n = ring.size();
+  if (n < 3u) return false;
+  bool inside = false;
+  for (std::size_t i = 0; i < n; ++i) {
+    const Point2d& a = ring[i];
+    const Point2d& b = ring[(i + 1u) % n];
+    if (geom::sign_orient2d(a[0], a[1], b[0], b[1], p[0], p[1]) == 0 &&
+        p[0] >= std::min(a[0], b[0]) && p[0] <= std::max(a[0], b[0]) &&
+        p[1] >= std::min(a[1], b[1]) && p[1] <= std::max(a[1], b[1])) {
+      return true;
+    }
+    if ((a[1] > p[1]) != (b[1] > p[1])) {
+      const double u = a[0] + (p[1] - a[1]) * (b[0] - a[0]) / (b[1] - a[1]);
+      if (u > p[0]) inside = !inside;
+    }
+  }
+  return inside;
+}
+
+// A trimmed ring whose boundary runs into another boundary vertex meets itself at
+// that vertex: the ear clipper's simple-ring contract cannot describe it, and a
+// clipper that tolerates the repeat drops the repeated vertices, which breaks the
+// conforming seam with the neighbouring patch. Split at the first repeated vertex
+// into two sub-rings that each close on a copy of the pinch point, and recurse on
+// both: the copies keep identical coordinates so the caller can weld them.
+inline bool trimmed_split_pinched_ring(const TrimmedBoundary& ring,
+                                       std::vector<TrimmedBoundary>& out) {
+  const std::size_t n = ring.points.size();
+  if (n < 4u) return false;
+  for (std::size_t i = 0; i < n; ++i) {
+    for (std::size_t j = i + 2u; j < n; ++j) {
+      if (i == 0u && j == n - 1u) continue;  // the implicit closing segment
+      if (!same_xy(ring.points[i], ring.points[j])) continue;
+      // A piece keeps its source indices in walk order; a segment keeps the
+      // source arc only while the walk follows consecutive ring vertices (the
+      // closing segment of a piece is zero length at the pinch and has none).
+      const auto build = [&](const std::vector<std::size_t>& indices) {
+        TrimmedBoundary piece;
+        piece.outer = ring.outer;
+        const std::size_t m = indices.size();
+        piece.points.reserve(m);
+        piece.arcs.reserve(m);
+        for (std::size_t k = 0; k < m; ++k) piece.points.push_back(ring.points[indices[k]]);
+        for (std::size_t k = 0; k < m; ++k) {
+          const std::size_t from = indices[k];
+          const bool consecutive = indices[(k + 1u) % m] == (from + 1u) % n;
+          piece.arcs.push_back(consecutive ? ring.arcs[from] : std::nullopt);
+        }
+        return piece;
+      };
+      std::vector<std::size_t> first;
+      for (std::size_t k = i; k <= j; ++k) first.push_back(k);
+      std::vector<std::size_t> second;
+      for (std::size_t k = j; k < n; ++k) second.push_back(k);
+      for (std::size_t k = 0; k <= i; ++k) second.push_back(k);
+      const auto append = [&](TrimmedBoundary piece) {
+        std::vector<TrimmedBoundary> deeper;
+        if (trimmed_split_pinched_ring(piece, deeper)) {
+          for (TrimmedBoundary& sub : deeper) out.push_back(std::move(sub));
+        } else {
+          out.push_back(std::move(piece));
+        }
+      };
+      append(build(first));
+      append(build(second));
+      return true;
+    }
+  }
+  return false;
+}
+
 }  // namespace detail
 
 // Extracts the trimmed uv boundary rings of `face`. The face must have exactly
@@ -459,16 +535,14 @@ inline Result<std::vector<TrimmedBoundary>> trimmed_face_boundaries(
 // Triangulates the trimmed uv domain described by `boundaries`. The outer ring
 // comes first in the output point pool. Duplicate, non-finite, or structurally
 // invalid rings are rejected; a failed ear clipping is reported as
-// Errc::degenerate.
+// Errc::degenerate. A ring that touches itself at a repeated vertex (a cut that
+// ends on another boundary vertex) is split into simple pieces first, and the
+// pieces are triangulated as separate domains that share the pinch vertex.
 inline Result<TrimmedUvTriangulation> triangulate_trimmed_domain(
     std::span<const TrimmedBoundary> boundaries) {
-  std::size_t outer_index = boundaries.size();
   std::size_t outer_count = 0u;
-  for (std::size_t i = 0; i < boundaries.size(); ++i) {
-    if (boundaries[i].outer) {
-      ++outer_count;
-      outer_index = i;
-    }
+  for (const TrimmedBoundary& ring : boundaries) {
+    if (ring.outer) ++outer_count;
   }
   if (outer_count != 1u) {
     return Error{Errc::invalid_topology,
@@ -509,62 +583,176 @@ inline Result<TrimmedUvTriangulation> triangulate_trimmed_domain(
     }
   }
 
-  std::vector<Point2d> ordered;
-  ordered.reserve(total);
-  Polygon2d polygon;
-  polygon.ring_starts.push_back(0u);
-  polygon.vertices.reserve(total);
+  // A pinched ring is normalised before assembly: each simple piece gets its own
+  // polygon, and the pieces share the pinch vertex by identical coordinates.
+  std::vector<TrimmedBoundary> rings;
+  rings.reserve(boundaries.size());
+  bool pinched = false;
+  for (const TrimmedBoundary& ring : boundaries) {
+    if (detail::trimmed_split_pinched_ring(ring, rings)) {
+      pinched = true;
+    } else {
+      rings.push_back(ring);
+    }
+  }
 
-  const auto append_ring = [&](const TrimmedBoundary& ring) {
-    ordered.insert(ordered.end(), ring.points.begin(), ring.points.end());
-    polygon.vertices.insert(polygon.vertices.end(), ring.points.begin(), ring.points.end());
-    polygon.ring_starts.push_back(static_cast<std::uint32_t>(polygon.vertices.size()));
+  std::vector<std::size_t> outer_rings;
+  std::vector<std::size_t> hole_rings;
+  for (std::size_t i = 0; i < rings.size(); ++i) {
+    (rings[i].outer ? outer_rings : hole_rings).push_back(i);
+  }
+  if (outer_rings.empty()) {
+    return Error{Errc::invalid_topology,
+                 "triangulate_trimmed_domain: exactly one outer ring is required", 0u, 0u};
+  }
+
+  // A hole may not touch the outer boundary: the contact is the same pinch, and
+  // splitting a hole against the outer ring would need a bridging edge the
+  // callers cannot represent today.
+  if (pinched) {
+    for (const std::size_t hole : hole_rings) {
+      for (const std::size_t outer : outer_rings) {
+        for (const Point2d& hole_point : rings[hole].points) {
+          for (const Point2d& outer_point : rings[outer].points) {
+            if (detail::same_xy(hole_point, outer_point)) {
+              return Error{Errc::degenerate, "trimmed domain: hole touches the outer ring", 0u,
+                           0u};
+            }
+          }
+        }
+      }
+    }
+  }
+
+  struct Group {
+    std::size_t outer = 0u;
+    std::vector<std::size_t> holes;
   };
-
-  append_ring(boundaries[outer_index]);
-  for (std::size_t i = 0; i < boundaries.size(); ++i) {
-    if (i == outer_index) continue;
-    append_ring(boundaries[i]);
-  }
-
-  // Translate by the outer ring's first vertex: keeps the exact predicates in
-  // their well-conditioned range and is undone by returning `ordered` verbatim.
-  const Point2d origin = polygon.vertices.front();
-  for (Point2d& vertex : polygon.vertices) {
-    vertex[0] -= origin[0];
-    vertex[1] -= origin[1];
-  }
-
-  if (const Errc status = validate_polygon2(polygon); status != Errc::none) {
-    return Error{status, "triangulate_trimmed_domain: polygon is invalid", 0u, 0u};
-  }
-
-  const Triangulation2 triangulation = triangulate_polygon2(polygon);
-  if (!triangulation.ok) {
-    return Error{Errc::degenerate, "triangulate_trimmed_domain: triangulation failed", 0u, 0u};
-  }
-  for (std::size_t i = 0; i < triangulation.triangles.size(); ++i) {
-    const std::array<std::uint32_t, 3>& triangle = triangulation.triangles[i];
-    if (triangle[0] >= polygon.vertices.size() || triangle[1] >= polygon.vertices.size() ||
-        triangle[2] >= polygon.vertices.size()) {
-      return Error{Errc::degenerate, "triangulate_trimmed_domain: triangle index is out of range",
-                   static_cast<std::uint32_t>(i), 0u};
+  std::vector<Group> groups(outer_rings.size());
+  for (std::size_t g = 0; g < outer_rings.size(); ++g) groups[g].outer = outer_rings[g];
+  bool unassigned = false;
+  for (const std::size_t hole : hole_rings) {
+    std::size_t target = groups.size();
+    if (groups.size() == 1u) {
+      target = 0u;
+    } else {
+      for (std::size_t g = 0; g < groups.size(); ++g) {
+        if (detail::trimmed_point_in_ring(rings[groups[g].outer].points,
+                                          rings[hole].points.front())) {
+          target = g;
+          break;
+        }
+      }
     }
-    const Point2d& a = polygon.vertices[triangle[0]];
-    const Point2d& b = polygon.vertices[triangle[1]];
-    const Point2d& c = polygon.vertices[triangle[2]];
-    // Exact predicate: a thin-but-valid triangle must not be rejected because a
-    // floating-point cross product rounded to zero or the wrong sign.
-    if (geom::sign_orient2d(a[0], a[1], b[0], b[1], c[0], c[1]) <= 0) {
-      return Error{Errc::degenerate,
-                   "triangulate_trimmed_domain: triangle is not positively oriented",
-                   static_cast<std::uint32_t>(i), 0u};
+    if (target == groups.size()) {
+      unassigned = true;
+      break;
     }
+    groups[target].holes.push_back(hole);
+  }
+  if (unassigned) {
+    return Error{Errc::invalid_topology, "triangulate_trimmed_domain: polygon is invalid", 0u,
+                 0u};
   }
 
   TrimmedUvTriangulation out;
-  out.points = std::move(ordered);
-  out.triangles = triangulation.triangles;
+  std::vector<std::uint32_t> ring_base(rings.size(), 0u);
+  std::map<std::pair<double, double>, std::uint32_t> pool;
+  const auto pool_index = [&](const Point2d& p) {
+    const std::pair<double, double> key{p[0] == 0.0 ? 0.0 : p[0], p[1] == 0.0 ? 0.0 : p[1]};
+    const auto found = pool.find(key);
+    if (found != pool.end()) return found->second;
+    const auto index = static_cast<std::uint32_t>(out.points.size());
+    pool.emplace(key, index);
+    out.points.push_back(p);
+    return index;
+  };
+  // The outer ring comes first in the output pool, matching the un-pinched layout
+  // that callers have always received.
+  std::vector<std::size_t> order;
+  order.reserve(rings.size());
+  order.insert(order.end(), outer_rings.begin(), outer_rings.end());
+  order.insert(order.end(), hole_rings.begin(), hole_rings.end());
+  for (const std::size_t r : order) {
+    ring_base[r] = static_cast<std::uint32_t>(out.points.size());
+    for (const Point2d& point : rings[r].points) {
+      if (pinched) {
+        pool_index(point);
+      } else {
+        out.points.push_back(point);
+      }
+    }
+  }
+
+  const auto map_vertex = [&](const Group& group, std::uint32_t local) -> std::uint32_t {
+    const std::vector<Point2d>& outer_points = rings[group.outer].points;
+    if (static_cast<std::size_t>(local) < outer_points.size()) {
+      return pinched ? pool_index(outer_points[local])
+                     : static_cast<std::uint32_t>(ring_base[group.outer] + local);
+    }
+    std::size_t offset = outer_points.size();
+    for (const std::size_t hole : group.holes) {
+      const std::vector<Point2d>& hole_points = rings[hole].points;
+      if (static_cast<std::size_t>(local) < offset + hole_points.size()) {
+        const std::size_t inside = static_cast<std::size_t>(local) - offset;
+        return pinched ? pool_index(hole_points[inside])
+                       : static_cast<std::uint32_t>(ring_base[hole] + inside);
+      }
+      offset += hole_points.size();
+    }
+    return 0u;  // unreachable: every local index is range-checked before use
+  };
+
+  for (const Group& group : groups) {
+    Polygon2d polygon;
+    polygon.ring_starts.push_back(0u);
+    const auto append_ring = [&](const std::vector<Point2d>& points) {
+      polygon.vertices.insert(polygon.vertices.end(), points.begin(), points.end());
+      polygon.ring_starts.push_back(static_cast<std::uint32_t>(polygon.vertices.size()));
+    };
+    append_ring(rings[group.outer].points);
+    for (const std::size_t hole : group.holes) append_ring(rings[hole].points);
+    if (polygon.vertices.empty()) continue;
+
+    // Translate by the group's first vertex: keeps the exact predicates in their
+    // well-conditioned range. Output points are stored untranslated.
+    const Point2d origin = polygon.vertices.front();
+    for (Point2d& vertex : polygon.vertices) {
+      vertex[0] -= origin[0];
+      vertex[1] -= origin[1];
+    }
+
+    if (const Errc status = validate_polygon2(polygon); status != Errc::none) {
+      return Error{status, "triangulate_trimmed_domain: polygon is invalid", 0u, 0u};
+    }
+
+    const Triangulation2 triangulation = triangulate_polygon2(polygon);
+    if (!triangulation.ok) {
+      return Error{Errc::degenerate, "triangulate_trimmed_domain: triangulation failed", 0u, 0u};
+    }
+    for (std::size_t i = 0; i < triangulation.triangles.size(); ++i) {
+      const std::array<std::uint32_t, 3>& local = triangulation.triangles[i];
+      if (local[0] >= polygon.vertices.size() || local[1] >= polygon.vertices.size() ||
+          local[2] >= polygon.vertices.size()) {
+        return Error{Errc::degenerate,
+                     "triangulate_trimmed_domain: triangle index is out of range",
+                     static_cast<std::uint32_t>(i), 0u};
+      }
+      const Point2d& a = polygon.vertices[local[0]];
+      const Point2d& b = polygon.vertices[local[1]];
+      const Point2d& c = polygon.vertices[local[2]];
+      // Exact predicate: a thin-but-valid triangle must not be rejected because a
+      // floating-point cross product rounded to zero or the wrong sign.
+      if (geom::sign_orient2d(a[0], a[1], b[0], b[1], c[0], c[1]) <= 0) {
+        return Error{Errc::degenerate,
+                     "triangulate_trimmed_domain: triangle is not positively oriented",
+                     static_cast<std::uint32_t>(i), 0u};
+      }
+      std::array<std::uint32_t, 3> triangle{};
+      for (std::size_t k = 0; k < 3; ++k) triangle[k] = map_vertex(group, local[k]);
+      out.triangles.push_back(triangle);
+    }
+  }
   return out;
 }
 
