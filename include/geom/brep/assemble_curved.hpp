@@ -53,6 +53,15 @@ struct CurvedAssembledFace {
   // point that starts the segment. Declared last and defaulted so every
   // existing aggregate initialiser keeps compiling.
   std::vector<std::vector<std::optional<NurbsCurve>>> curve_spans;
+  // Optional stored pcurve of the operand coedge for the same segment: a uv
+  // polyline in this face's chart, running the way this loop traverses the
+  // segment. The boolean driver fills it for every segment the cut never
+  // touched, so the assembler reuses the operand's own polygon instead of
+  // sampling the boundary again. The volume reader integrates this polygon, and
+  // a re-sampled one makes the same operand face contribute two different areas
+  // to the two bodies (M4d-5e). Same shape as `arc_spans`; defaulted so every
+  // existing aggregate initialiser keeps compiling.
+  std::vector<std::vector<std::optional<std::vector<Point2d>>>> pcurve_spans;
 };
 
 namespace detail {
@@ -1119,45 +1128,71 @@ inline Result<Brep> assemble_curved_impl(std::span<const CurvedAssembledFace> fa
       for (const assemble_curved_piece& piece : layouts[f][l]) {
         const assemble_curved_use& use = uses[piece.use];
         const assemble_curved_edge_slot& slot = edges[use.edge];
-        std::vector<Point3d> samples;
-        if (slot.arc) {
-          const double span = slot.t1 - slot.t0;
-          const double ratio = std::min(std::min(tolerance, 1e-6) / slot.circle.radius, 1.0);
-          const double step = 2.0 * std::acos(1.0 - ratio);
-          double count = std::ceil(span / step);
-          if (!std::isfinite(count) || count < 32.0) count = 32.0;
-          if (count > 4096.0) count = 4096.0;
-          const std::size_t segments = static_cast<std::size_t>(count);
-          samples.reserve(segments + 1);
-          for (std::size_t k = 0; k <= segments; ++k) {
-            const double fraction =
-                static_cast<double>(k) / static_cast<double>(segments);
-            samples.push_back(slot.circle.eval(slot.t0 + span * fraction));
-          }
-        } else if (slot.has_nurbs) {
-          // A planar face's contribution to the volume is its area times a linear
-        // function of position, so the chord bias of its boundary polyline,
-        // -(2/3) * length * sagitta per curve, never cancels: the top and bottom
-        // caps of a cut prism disagree by exactly that much, and a
-        // reference-free volume reports the mismatch as error. Sampling the
-        // pcurves of planar faces finer keeps that bias well below the volume
-        // tolerance. Curved faces keep the model tolerance: their chord error is
-        // a consistent approximation that both sides of a cut share, and
-        // densifying them only costs points.
-        const double pcurve_tolerance =
-            std::holds_alternative<Plane3>(faces[f].surface) ? tolerance * (1.0 / 8.0)
-                                                             : tolerance;
-        samples = assemble_curved_sample_curve(slot.nurbs, slot.t0, slot.t1, pcurve_tolerance);
-        } else {
-          samples.push_back(welder.points()[slot.v0]);
-          samples.push_back(welder.points()[slot.v1]);
+        // M4d-5e: an operand coedge the cut never touched hands its stored
+        // pcurve down as a uv polyline. The volume reader integrates that
+        // polygon, so re-sampling it here would make the same face contribute
+        // two different areas to the two bodies. The stored points are used as
+        // they are, with the two welded ends proving that the polyline belongs
+        // to this piece; a piece the split carved out of a healed run has no
+        // span of its own and keeps the sampled boundary.
+        std::vector<Point2d> adopted;
+        bool has_adopted = false;
+        if (l < face.pcurve_spans.size() && piece.start < face.pcurve_spans[l].size() &&
+            face.pcurve_spans[l][piece.start].has_value()) {
+          adopted = *face.pcurve_spans[l][piece.start];
+          if (use.reversed) std::reverse(adopted.begin(), adopted.end());
+          const double slack = std::max(8.0 * tolerance, 1e-12);
+          has_adopted = adopted.size() >= 2u &&
+                        assemble_curved_distance(face_uv_eval(projection.value(), adopted.front()),
+                                                 welder.points()[slot.v0]) <= slack &&
+                        assemble_curved_distance(face_uv_eval(projection.value(), adopted.back()),
+                                                 welder.points()[slot.v1]) <= slack;
         }
-        const std::size_t seed_index =
-            use.reversed ? (piece.start + piece.count) % size : piece.start;
-        const Result<std::uint32_t> pcurve = assemble_curved_add_pcurve(
-            editor, projection.value(), samples, face.loops_uv[l][seed_index]);
-        if (!pcurve) return pcurve.error();
-        coedges.push_back(CoedgeSpec{slot.id, use.reversed, pcurve.value(), tolerance});
+        std::uint32_t pcurve = 0u;
+        if (has_adopted) {
+          pcurve = editor.add_pcurve(Pcurve2d{std::move(adopted)});
+        } else {
+          std::vector<Point3d> samples;
+          if (slot.arc) {
+            const double span = slot.t1 - slot.t0;
+            const double ratio = std::min(std::min(tolerance, 1e-6) / slot.circle.radius, 1.0);
+            const double step = 2.0 * std::acos(1.0 - ratio);
+            double count = std::ceil(span / step);
+            if (!std::isfinite(count) || count < 32.0) count = 32.0;
+            if (count > 4096.0) count = 4096.0;
+            const std::size_t segments = static_cast<std::size_t>(count);
+            samples.reserve(segments + 1);
+            for (std::size_t k = 0; k <= segments; ++k) {
+              const double fraction =
+                  static_cast<double>(k) / static_cast<double>(segments);
+              samples.push_back(slot.circle.eval(slot.t0 + span * fraction));
+            }
+          } else if (slot.has_nurbs) {
+            // A planar face's contribution to the volume is its area times a linear
+            // function of position, so the chord bias of its boundary polyline,
+            // -(2/3) * length * sagitta per curve, never cancels: the top and bottom
+            // caps of a cut prism disagree by exactly that much, and a
+            // reference-free volume reports the mismatch as error. Sampling the
+            // pcurves of planar faces finer keeps that bias well below the volume
+            // tolerance. Curved faces keep the model tolerance: their chord error is
+            // a consistent approximation that both sides of a cut share, and
+            // densifying them only costs points.
+            const double pcurve_tolerance =
+                std::holds_alternative<Plane3>(faces[f].surface) ? tolerance * (1.0 / 8.0)
+                                                                 : tolerance;
+            samples = assemble_curved_sample_curve(slot.nurbs, slot.t0, slot.t1, pcurve_tolerance);
+          } else {
+            samples.push_back(welder.points()[slot.v0]);
+            samples.push_back(welder.points()[slot.v1]);
+          }
+          const std::size_t seed_index =
+              use.reversed ? (piece.start + piece.count) % size : piece.start;
+          const Result<std::uint32_t> added = assemble_curved_add_pcurve(
+              editor, projection.value(), samples, face.loops_uv[l][seed_index]);
+          if (!added) return added.error();
+          pcurve = added.value();
+        }
+        coedges.push_back(CoedgeSpec{slot.id, use.reversed, pcurve, tolerance});
       }
       const Result<LoopId> loop = editor.add_loop(face_ids[f], coedges, l == 0);
       if (!loop) return loop.error();

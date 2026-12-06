@@ -1849,24 +1849,50 @@ inline double curved_boolean_uv_area(const std::vector<Point2d>& ring) noexcept 
   return 0.5 * twice;
 }
 
-// Reverses every ring of a fragment in place, keeping points, parameters and arc
-// spans in step.
-inline void curved_boolean_reverse_rings(std::vector<std::vector<Point3d>>& loops,
-                                         std::vector<std::vector<Point2d>>& loops_uv,
-                                         std::vector<std::vector<std::optional<CurvedArcSpan>>>&
-                                             arc_spans,
-                                         std::vector<std::vector<std::optional<NurbsCurve>>>&
-                                             curve_spans) {
+// Reverses a pcurve-span ring: reversing a loop maps segment i to old segment
+// (n - 2 - i) mod n walked backwards, exactly as
+// `split_solid_reversed_curve_spans` does for curve payloads.
+inline std::vector<std::optional<std::vector<Point2d>>> curved_boolean_reversed_pcurve_spans(
+    const std::vector<std::optional<std::vector<Point2d>>>& spans) {
+  const std::size_t count = spans.size();
+  std::vector<std::optional<std::vector<Point2d>>> reversed(count);
+  if (count < 2) return reversed;
+  for (std::size_t i = 0; i < count; ++i) {
+    const std::optional<std::vector<Point2d>>& source = spans[(2 * count - 2 - i) % count];
+    if (source.has_value()) reversed[i] = std::vector<Point2d>(source->rbegin(), source->rend());
+  }
+  return reversed;
+}
+
+// Reverses every ring of a fragment in place, keeping points, parameters, arc
+// spans, curve spans and adopted pcurves in step.
+inline void curved_boolean_reverse_rings(
+    std::vector<std::vector<Point3d>>& loops, std::vector<std::vector<Point2d>>& loops_uv,
+    std::vector<std::vector<std::optional<CurvedArcSpan>>>& arc_spans,
+    std::vector<std::vector<std::optional<NurbsCurve>>>& curve_spans,
+    std::vector<std::vector<std::optional<std::vector<Point2d>>>>& pcurve_spans) {
   const std::size_t loop_count = loops.size();
   if (loops_uv.size() != loop_count) loops_uv.resize(loop_count);
   if (arc_spans.size() != loop_count) arc_spans.resize(loop_count);
   if (curve_spans.size() != loop_count) curve_spans.resize(loop_count);
+  if (pcurve_spans.size() != loop_count) pcurve_spans.resize(loop_count);
   for (std::size_t loop = 0; loop < loop_count; ++loop) {
     split_solid_reverse_loop(loops[loop], loops_uv[loop], arc_spans[loop]);
     if (curve_spans[loop].size() == loops[loop].size()) {
       curve_spans[loop] = split_solid_reversed_curve_spans(curve_spans[loop]);
     }
+    if (pcurve_spans[loop].size() == loops[loop].size()) {
+      pcurve_spans[loop] = curved_boolean_reversed_pcurve_spans(pcurve_spans[loop]);
+    }
   }
+}
+
+inline void curved_boolean_reverse_rings(
+    std::vector<std::vector<Point3d>>& loops, std::vector<std::vector<Point2d>>& loops_uv,
+    std::vector<std::vector<std::optional<CurvedArcSpan>>>& arc_spans,
+    std::vector<std::vector<std::optional<NurbsCurve>>>& curve_spans) {
+  std::vector<std::vector<std::optional<std::vector<Point2d>>>> pcurve_spans;
+  curved_boolean_reverse_rings(loops, loops_uv, arc_spans, curve_spans, pcurve_spans);
 }
 
 inline void curved_boolean_reverse_rings(std::vector<std::vector<Point3d>>& loops,
@@ -2551,6 +2577,102 @@ inline Result<std::optional<CurvedBooleanRebasedTorus>> curved_boolean_rechart_t
   rebased.brep = rebuilt.value();
   rebased.solid = solids.front();
   return std::optional<CurvedBooleanRebasedTorus>{std::move(rebased)};
+}
+
+// M4d-5e: recovers the operand's own pcurve for every fragment segment that the
+// cut never touched. The split inserts cut endpoints, and the heal steps
+// collapse every surviving operand run to two corners plus an exact span, so the
+// operand's interior points are gone by the time the assembler runs; they are
+// read back from the source face here, in this face's chart and in the direction
+// the fragment walks the segment. A segment is matched to the one coedge of that
+// face whose edge geometry equals the span and whose stored pcurve ends at the
+// segment's own corners; a coedge without a stored pcurve, a partial run and a
+// segment with no partner stay disengaged, and those boundaries keep the sampled
+// pcurve.
+inline std::vector<std::vector<std::optional<std::vector<Point2d>>>> curved_boolean_adopt_pcurves(
+    const Brep& brep, const CurvedBooleanFaceInfo& info, const CurvedAssembledFace& face,
+    double tolerance) {
+  using assemble_curved_detail::assemble_curved_same_circle;
+  using assemble_curved_detail::assemble_curved_same_curve;
+  struct SourceRun {
+    const CircleCurve3* circle = nullptr;
+    const NurbsCurve* curve = nullptr;
+    std::vector<Point3d> positions;
+    std::vector<Point2d> points;
+  };
+  std::vector<std::vector<std::optional<std::vector<Point2d>>>> spans(face.loops.size());
+  const auto& curves = brep.geometry().curves;
+  std::vector<SourceRun> runs;
+  for (const CoedgeId id : brep.coedge_ids()) {
+    const Coedge& coedge = brep.coedge(id);
+    if (coedge.face != info.id || coedge.pcurve == kNoGeometry) continue;
+    const Edge& edge = brep.edge(coedge.edge);
+    if (edge.curve == kNoGeometry || edge.curve >= curves.size()) continue;
+    SourceRun run;
+    if (const CircleCurve3* circle = std::get_if<CircleCurve3>(&curves[edge.curve])) {
+      run.circle = circle;
+    } else if (const NurbsCurve* curve = std::get_if<NurbsCurve>(&curves[edge.curve])) {
+      run.curve = curve;
+    } else {
+      continue;
+    }
+    double previous_u = 0.0;
+    bool has_previous_u = false;
+    const Result<FaceUvRun> read =
+        face_uv_coedge_run(brep, coedge, info.projection, tolerance, previous_u, has_previous_u);
+    if (!read.has_value() || read.value().positions.size() < 2u) continue;
+    run.positions = read.value().positions;
+    run.points = read.value().points;
+    runs.push_back(std::move(run));
+  }
+  if (runs.empty()) return spans;
+  const double slack = std::max(8.0 * tolerance, 1e-12);
+  for (std::size_t loop = 0; loop < face.loops.size(); ++loop) {
+    const std::size_t count = face.loops[loop].size();
+    spans[loop].assign(count, std::nullopt);
+    if (count < 2u) continue;
+    for (std::size_t i = 0; i < count; ++i) {
+      const bool has_arc = loop < face.arc_spans.size() && i < face.arc_spans[loop].size() &&
+                           face.arc_spans[loop][i].has_value();
+      const bool has_curve = loop < face.curve_spans.size() &&
+                             i < face.curve_spans[loop].size() &&
+                             face.curve_spans[loop][i].has_value();
+      if (!has_arc && !has_curve) continue;
+      const CircleCurve3* arc_circle = has_arc ? &face.arc_spans[loop][i]->circle : nullptr;
+      const NurbsCurve* curve_span = has_curve ? &*face.curve_spans[loop][i] : nullptr;
+      const Point3d& start = face.loops[loop][i];
+      const Point3d& end = face.loops[loop][(i + 1u) % count];
+      for (const SourceRun& run : runs) {
+        if (arc_circle != nullptr) {
+          if (run.circle == nullptr ||
+              !assemble_curved_same_circle(*run.circle, *arc_circle, tolerance)) {
+            continue;
+          }
+        } else {
+          // A fragment ring that runs against the operand coedge stores the
+          // span's curve reversed; either way the points are the same curve.
+          const bool same =
+              run.curve != nullptr && assemble_curved_same_curve(*run.curve, *curve_span, tolerance);
+          const bool same_reversed =
+              run.curve != nullptr &&
+              assemble_curved_same_curve(*run.curve, curve_span->reversed(), tolerance);
+          if (!same && !same_reversed) continue;
+        }
+        const bool forward = face_uv_distance(run.positions.front(), start) <= slack &&
+                             face_uv_distance(run.positions.back(), end) <= slack;
+        const bool backward = face_uv_distance(run.positions.front(), end) <= slack &&
+                              face_uv_distance(run.positions.back(), start) <= slack;
+        if (!forward && !backward) continue;
+        if (forward) {
+          spans[loop][i] = run.points;
+        } else {
+          spans[loop][i] = std::vector<Point2d>(run.points.rbegin(), run.points.rend());
+        }
+        break;
+      }
+    }
+  }
+  return spans;
 }
 
 }  // namespace detail
@@ -3292,6 +3414,13 @@ inline Result<CurvedBooleanResult> boolean_solid_curved(const Brep& a, SolidId a
         if (assembled.loops_uv.size() != assembled.loops.size()) {
           assembled.loops_uv.resize(assembled.loops.size());
         }
+        // M4d-5e: hand every untouched segment the operand's own pcurve before
+        // the rings can be reversed or re-charted. The stored points are gone by
+        // this point in the pipeline (the split inserts cut endpoints and the
+        // heal steps collapse each surviving run to two corners plus an exact
+        // span), so they are read back from the source face here.
+        assembled.pcurve_spans =
+            detail::curved_boolean_adopt_pcurves(brep, info, assembled, tolerance);
         // Ring winding invariant: counter-clockwise about the surface normal in
         // the face's (u, v) frame. `split_face_curved` inherits the winding of
         // the source face's loops, which is only guaranteed for an unreversed
@@ -3300,7 +3429,8 @@ inline Result<CurvedBooleanResult> boolean_solid_curved(const Brep& a, SolidId a
         if (!assembled.loops_uv.empty() &&
             detail::curved_boolean_uv_area(assembled.loops_uv.front()) < 0.0) {
           detail::curved_boolean_reverse_rings(assembled.loops, assembled.loops_uv,
-                                               assembled.arc_spans, assembled.curve_spans);
+                                               assembled.arc_spans, assembled.curve_spans,
+                                               assembled.pcurve_spans);
         }
         // A fragment whose result interior lies on the side its own surface
         // normal points to needs that normal flipped, exactly as
@@ -3330,11 +3460,13 @@ inline Result<CurvedBooleanResult> boolean_solid_curved(const Brep& a, SolidId a
           // frame to mirror (its apex fan collapses), and the face flag is what
           // `curved_solid_volume` reads.
           detail::curved_boolean_reverse_rings(assembled.loops, assembled.loops_uv,
-                                               assembled.arc_spans, assembled.curve_spans);
+                                               assembled.arc_spans, assembled.curve_spans,
+                                               assembled.pcurve_spans);
           assembled.reversed = true;
         } else if (flip) {
           detail::curved_boolean_reverse_rings(assembled.loops, assembled.loops_uv,
-                                              assembled.arc_spans, assembled.curve_spans);
+                                               assembled.arc_spans, assembled.curve_spans,
+                                               assembled.pcurve_spans);
           const Plane3* plane = std::get_if<Plane3>(&assembled.surface);
           const Cylinder3* cylinder = std::get_if<Cylinder3>(&assembled.surface);
           if (plane == nullptr && cylinder == nullptr) {
@@ -3383,6 +3515,31 @@ inline Result<CurvedBooleanResult> boolean_solid_curved(const Brep& a, SolidId a
               reprojected[loop].push_back(uv.value());
               previous_u = uv.value()[0];
               has_previous = true;
+            }
+          }
+          // The adopted pcurves live in the source chart; re-express them in the
+          // flipped frame the rings were just reprojected into, with the same
+          // periodic-u roll.
+          for (std::size_t loop = 0; loop < assembled.pcurve_spans.size(); ++loop) {
+            for (std::optional<std::vector<Point2d>>& span : assembled.pcurve_spans[loop]) {
+              if (!span.has_value()) continue;
+              std::vector<Point2d> shifted;
+              shifted.reserve(span->size());
+              double previous_u = 0.0;
+              bool has_previous = false;
+              for (const Point2d& uv_point : *span) {
+                const Point3d surface_point = detail::face_uv_eval(info.projection, uv_point);
+                const Result<Point2d> uv = detail::face_uv_project(projection, surface_point,
+                                                                   previous_u, has_previous);
+                if (!uv.has_value()) {
+                  record_failure();
+                  return uv.error();
+                }
+                shifted.push_back(uv.value());
+                previous_u = uv.value()[0];
+                has_previous = true;
+              }
+              *span = std::move(shifted);
             }
           }
           assembled.loops_uv = std::move(reprojected);
