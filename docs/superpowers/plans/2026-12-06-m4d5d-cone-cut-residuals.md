@@ -55,6 +55,9 @@
 
 ## Task 2: share one cut payload across the faces of a cut edge (identities back to 1e-9)
 
+**Outcome (2026-12-06): stopped per D1's own rule - the trace is not the mechanism.**
+Payload refinement from 22 to 80958 trace points (38908 curve points) moved the volumes by ~3.5e-05 and left the identity at `-6.387e-06` relative; the reader tolerance `{1e-5, 1e-6, 1e-7}` gives byte-identical volumes; forcing `pcurve_tolerance = tolerance/8` changes nothing. The wall's uv polygons are exactly complementary (`|uv_area| 0.117490214288` in both bodies), so the residual sits in the fragment ring construction at the cone chart's seam, not in the cut sampling. Step 1 landed as written (RED at `6.3873e-06` / `6.35465e-06`; reverted before commit because the fix does not land in this milestone). Steps 3-6 are superseded: identities stay at `1e-5` (design D4 updated) and the seam work is its own task. A real bug found on the way, to fix with the mesher: `curved_boolean_chain_curve` closes open pieces (its wrap segment appends `chain[0]`), so every payload ends one chord off and the heal rejects it (`enderr = 3.019e-03`).
+
 **Why (Task 1 result, 2026-12-06):** the payload density is not the lever. The reader integrates the split's cut polygon, and the intersection and difference calls build *different* polygons for the same cut (22 cut coedges carrying 85 pcurve points in the patch body vs 275 in the hole body), so the two chord approximations do not cancel; the defect is `V_inter - (V_prism - V_diff) = -8.111e-05` (rel -6.387e-06). Refining the payload (`max(1e-9, tolerance*1e-3)` bisection) moved volumes by ~3.6e-05 and left the identity untouched, which is recorded in the ledger Task 1 section.
 
 **Files:**
