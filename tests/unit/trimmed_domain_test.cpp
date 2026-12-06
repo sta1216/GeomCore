@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <numbers>
 #include <optional>
+#include <span>
 #include <string_view>
 #include <variant>
 #include <vector>
@@ -191,6 +192,51 @@ TEST_CASE("trimmed domain: triangulation covers the ring area exactly") {
     area += 0.5 * twice;
   }
   CHECK(area == doctest::Approx(polygon_area(boundaries.value())).epsilon(1e-12));
+}
+
+TEST_CASE("trimmed domain: a ring that touches itself at a repeated vertex triangulates") {
+  // Two unit squares sharing the edge from (1, 0) to (1, 1), written as one ring
+  // of eight points: the shared edge is walked once in each direction, so the
+  // ring meets itself at the repeated vertices (1, 0) and (1, 1). A cone cut that
+  // runs out through a corner of the wall produces exactly this shape. The union
+  // of the two squares is a 2 x 1 rectangle, so a triangulation that ignores the
+  // ring's path would still cover the right area with two triangles; what makes
+  // the ring weak is that both squares' boundary segments must stay in the mesh,
+  // which is what keeps the trimmed patch conforming with its neighbours.
+  geom::TrimmedBoundary ring;
+  ring.outer = true;
+  ring.points = {{1.0, 0.0}, {1.0, 1.0}, {0.0, 1.0}, {0.0, 0.0},
+                 {1.0, 0.0}, {2.0, 0.0}, {2.0, 1.0}, {1.0, 1.0}};
+  ring.arcs.resize(ring.points.size());
+
+  const geom::Result<geom::TrimmedUvTriangulation> triangulation =
+      geom::triangulate_trimmed_domain(std::span<const geom::TrimmedBoundary>(&ring, 1));
+  REQUIRE(triangulation.has_value());
+  CHECK(triangulation.value().triangles.size() == 4u);  // two triangles per unit square
+  CHECK(triangle_area(triangulation.value()) ==
+        doctest::Approx(geom::signed_area2(ring.points)).epsilon(1e-12));
+
+  const auto has_edge = [](const geom::TrimmedUvTriangulation& mesh, const geom::Point2d& a,
+                           const geom::Point2d& b) {
+    const auto equal = [](const geom::Point2d& u, const geom::Point2d& v) {
+      return u[0] == v[0] && u[1] == v[1];
+    };
+    for (const std::array<std::uint32_t, 3>& triangle : mesh.triangles) {
+      for (std::size_t k = 0; k < 3; ++k) {
+        const geom::Point2d& u = mesh.points[triangle[k]];
+        const geom::Point2d& v = mesh.points[triangle[(k + 1) % 3]];
+        if ((equal(u, a) && equal(v, b)) || (equal(u, b) && equal(v, a))) return true;
+      }
+    }
+    return false;
+  };
+  std::size_t covered = 0u;
+  for (std::size_t i = 0; i < ring.points.size(); ++i) {
+    if (has_edge(triangulation.value(), ring.points[i], ring.points[(i + 1) % ring.points.size()])) {
+      ++covered;
+    }
+  }
+  CHECK(covered == ring.points.size());
 }
 
 TEST_CASE("trimmed domain: triangulation subtracts a hole ring") {
