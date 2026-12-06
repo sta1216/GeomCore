@@ -201,6 +201,39 @@ and the cone cap with the trace as its boundary.
   `1e-5`; the identities hold within `1e-5`; the `1e-4` window refuses; the
   tessellation and trimmed-cone-operand refusals are pinned; and the torus cutter
   refusal message is pinned.
+## M4d-5e: pcurve adoption across the boolean (2026-12-06)
+
+The cone lane's two identities were tightened to `1e-9` after the boolean began
+carrying the operand's stored pcurve onto every coedge its cut never touched.
+
+- `CurvedAssembledFace` gained `pcurve_spans`, one optional stored-pcurve polyline
+  per ring segment. `detail::curved_boolean_adopt_pcurves` fills it from the source
+  face's coedges: `face_uv_coedge_run` reads the operand pcurve back, the fragment
+  segment is matched by edge geometry (a reversed span curve is accepted) and by
+  its two corners, and step 6 of the assembler writes those points verbatim,
+  falling back to the sampler only when the stored ends miss the welded vertices
+  by more than `max(8 * tolerance, 1e-12)`.
+- The old lane could not do better because the boolean retries assembly at
+  `weld = max(64 * tolerance, 1e-9 * scale)`: an un-adopted wall was sampled at
+  `6.4e-4` and came out at 33/34 points against the operand's 257/263, while the
+  plane caps sampled at `tolerance / 8`. Different parameterisations of the same
+  operand face do not cancel in `V(diff) + V(inter) = V(prism)`.
+- Adopted point counts now match the operands: caps 1,025 and 731, walls 257 and
+  263, and the cone cut chain 673 (a cut edge, still sampled, shared by both
+  bodies).
+
+### Test evidence
+
+- `--test-case="nurbs cone boolean:*"` -> 6 cases / 239 assertions, 0 failed. The
+  difference identity measures `6.3873e-06` and the union `6.35465e-06` in the RED
+  commit `8a3583c`; both now pass the `1e-9` threshold.
+- `nurbs cone boolean: kept faces keep the operand's pcurves` compares each kept
+  coedge's 3D polyline with the operand coedge's, point for point in either
+  direction (it failed on 32 coedges before adoption).
+- `--test-case="nurbs cylinder boolean:*"` -> 10 cases / 107 assertions;
+  `--test-case="trimmed tessellation:*"` -> 15 / 32,616;
+  `--test-case="*boolean_solid_curved*"` -> 13 / 374; full Release suite ->
+  1,330 cases / 688,177 assertions, 0 failed.
 ## Reproduce
 
 ```
