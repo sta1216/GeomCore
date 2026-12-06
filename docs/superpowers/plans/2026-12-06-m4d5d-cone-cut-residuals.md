@@ -162,4 +162,11 @@ Payload refinement from 22 to 80958 trace points (38908 curve points) moved the 
 
 ## Results
 
-_Fill in when the plan executes: commit list, identity numbers, mesh numbers, window outcome, bench numbers, deviations._
+**Executed 2026-12-06, closed with a verdict instead of a fix.**
+
+- Commits: `6928697` (design + plan), `ee862c0` (ledger diagnosis, Task 2 re-target), `99d4317` (design D4 + Task 2 outcome).
+- Task 1/2 verdict: the identity residual is not trace sampling. Refining the trace from 22 to 80958 points (38908 curve points) moved the volumes by ~3.5e-05 and left the identity at `-6.387e-06` relative (union identity `-8.111e-05` absolute); reader tolerance `{1e-5, 1e-6, 1e-7}` is byte-identical; `pcurve_tolerance = tolerance/8` changes nothing. The wall's uv polygons are exactly complementary (`|uv_area| 0.117490214288` in both bodies), so the residual sits in the fragment ring construction at the cone chart's seam. Design D4 lowered the identity pins to `1e-5` accordingly (the M4d-5c pins stay), and D1's own stop rule fired.
+- Real bug found: `curved_boolean_chain_curve` closes open cut pieces (its wrap segment appends `chain[0]`), so a payload's domain end sits one trace chord from the loop's end (`enderr = 3.019e-03`) and `split_solid_heal_fragment_curves` rejects every run - the wall's cut edges keep 4-point polylines. Fix written, measured (no identity change), reverted; it belongs to the seam work.
+- Task 3 (mesher): deferred. Measured in M4d-5c: the generic trimmed path converges for slanted plane trims (15/15 trimmed cases) but not for the cone-cut teardrop wall (budget exhaustion, then the 2M cap) because the ear-clipped start fans into slivers from the cusp; a convergent mesher needs a design pass.
+- Task 4 window: `1e-4` is not the weld slack (`weld = max(64*tolerance, 1e-9*scale) = 6.4e-3` there vs ~2.5e-05 trace sag); it is a topological non-manifold trace, so the window stays `{1e-5}` (ADR-0048 and the driver comment already say so).
+- Gate: the tree has no code change since the M4d-5c gate (`877d479`, 1,329/1,329 cases; the M4d-5d commits are docs only), so that gate result still describes this tree.
