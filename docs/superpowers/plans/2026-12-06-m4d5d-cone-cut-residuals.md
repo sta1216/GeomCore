@@ -53,45 +53,47 @@
 
   Record the numbers, the scaling law, the subdivision experiment, and the reader finding in `.superpowers/sdd/m4d5d-cone-cut-residuals/progress.md`; update the design's evidence section if the law is different from the assumption.
 
-## Task 2: refine the trace to a sag bound (identities back to 1e-9)
+## Task 2: share one cut payload across the faces of a cut edge (identities back to 1e-9)
+
+**Why (Task 1 result, 2026-12-06):** the payload density is not the lever. The reader integrates the split's cut polygon, and the intersection and difference calls build *different* polygons for the same cut (22 cut coedges carrying 85 pcurve points in the patch body vs 275 in the hole body), so the two chord approximations do not cancel; the defect is `V_inter - (V_prism - V_diff) = -8.111e-05` (rel -6.387e-06). Refining the payload (`max(1e-9, tolerance*1e-3)` bisection) moved volumes by ~3.6e-05 and left the identity untouched, which is recorded in the ledger Task 1 section.
 
 **Files:**
-- Modify: `include/geom/brep/boolean_solid_curved.hpp` (`curved_boolean_chain_curve`, and the caller that hands it the traced chain).
+- Modify: `include/geom/brep/boolean_solid_curved.hpp` (where the cut pieces and payload curves are pushed) and, only if the asymmetry lives there, `include/geom/brep/split_solid.hpp` (`split_solid_heal_fragment_curves`, :452-571).
 - Test: `tests/unit/boolean_nurbs_cone_test.cpp` (identity assertions), `tests/unit/boolean_nurbs_cylinder_test.cpp` (unchanged, the guard), `tests/unit/brep_boolean_curved_test.cpp` (unchanged, the guard).
 
 **Interfaces:**
-- Consumes: the traced 3D chain (points on both surfaces) plus both face projections.
-- Produces: a payload whose 3D chord sag is below the bound; the payload stays a degree-1 NURBS.
+- Consumes: the split's cut polygons (`cuts_a`/`cuts_b`) and the per-piece payload curves (`cut_curves_a`/`cut_curves_b`).
+- Produces: for every shared cut edge, both faces' pcurves sampled from the same curve with the same parameter list, so a shared chord biases the two bodies oppositely and cancels in the identity.
 
 - [ ] **Step 1: write the failing identity assertion**
 
   In `boolean_nurbs_cone_test.cpp`, change the two `CHECK(relative_gap(...) <= 1e-5)`-style assertions (the difference and union identities) to `<= 1e-9` and add a comment naming the M4d-5c measurement. Run `.\build-rel\tests\Release\geom_tests.exe --test-case="nurbs cone boolean:*"` and record the RED output.
 
-  Expected: the difference and union cases fail at `6.3873e-06` / `6.35465e-06` (or the values the probe measured).
+  Expected: the difference and union cases fail at `6.3873e-06` / `6.35465e-06` (measured).
 
-- [ ] **Step 2: refine the trace**
+- [ ] **Step 2: measure the polygon asymmetry per body**
 
-  In `curved_boolean_chain_curve`, replace the fixed 32-step chart subdivision with a recursive refinement: for each pair of consecutive traced points, take the 3D midpoint, project it onto **both** operand surfaces, and solve the trace point (Newton / alternating projection) - if the two projections disagree by more than the sag bound, split and recurse. Stop when the 3D chord sag `|midpoint - trace_point|` is below the bound, and emit the trace points as the polyline.
+  In the probe, print for each NURBS-surface face of the intersection and of the difference body: number of coedges, for each cut coedge its pcurve point count and its edge's curve point count, and the sum of `|hypot(x,y) - radius_at_z|` over the trim points (a direct measure of which body uses the coarser chord).
 
-  Bound: a new function parameter, defaulting to `max(1e-9, tolerance * 1e-3)` (so the payload is far finer than the boolean tolerance but bounded); document it on the declaration. Keep the endpoint clamping into the chart and the duplicate-point suppression (`norm2(points.back() - point) <= tolerance`) - but drop the `tolerance`-sized dedupe for the refined points, since the refined spacing can be much smaller; dedupe at `1e-12`.
+  Expected: the difference's hole edges carry the fine payload while the intersection's patch carries the 4-point trace; the two sums differ by about the sliver that explains `-8.111e-05`.
 
-  Note: the caller has both face infos (`infos_a`/`infos_b`), so pass the pair into the refinement helper; if the trace point cannot be solved on both surfaces (tangential contact), fall back to the current chart subdivision for that segment.
+- [ ] **Step 3: make both faces share one payload**
 
-- [ ] **Step 3: run the cone lane**
+  The healing pass collapses a run only when it covers a whole source curve (slack `8*tolerance`). Find why one body's run fails to collapse (orientation handling in `split_solid_heal_fragment_curves:477-527`, or the piece list handed to it) and fix it so both bodies collapse the same run onto the same curve spans. Requirement: for every shared cut edge, both coedges' pcurves sample one curve over one parameter range.
 
-  Rebuild `build-rel` target `geom_tests` and run `--test-case="nurbs cone boolean:*"`.
+- [ ] **Step 4: run the cone lane**
 
-  Expected: 5 cases / 0 failed, identities `<= 1e-9`. Record the measured values in the ledger.
+  Rebuild `build-rel` target `geom_tests` and run `--test-case="nurbs cone boolean:*"`. Expected: 5 cases / 0 failed, identities `<= 1e-9`; record the measured values in the ledger. If the residual remains, report the numbers and stop - do not change anything else in the same step.
 
-- [ ] **Step 4: guard the neighbouring lanes**
+- [ ] **Step 5: guard the neighbouring lanes**
 
   Run `--test-case="nurbs cylinder boolean:*"` and `--test-case="nurbs boolean:*"` and `--test-case="brep: boolean_solid_curved*"`.
 
-  Expected: green, and the cylinder identities unchanged (`2.05e-12` / `6.11e-11`). If the refined trace changes them, that is a bug in the refinement's dedupe, not an acceptable shift.
+  Expected: green, and the cylinder identities unchanged (`2.05e-12` / `6.11e-11`).
 
-- [ ] **Step 5: commit**
+- [ ] **Step 6: commit**
 
-  `git commit -m "fix(brep): refine the traced cut curve to the volume tolerance"`.
+  `git commit -m "fix(brep): share one cut payload across the faces of a cut edge"`.
 
 ## Task 3: per-vertex uv in the trimmed mesher (watertight cone results)
 
