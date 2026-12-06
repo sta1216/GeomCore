@@ -72,6 +72,23 @@ tolerance, which is what makes a closed-form volume assertion possible.
   on the first half of a tight-tolerance curve and left the rest as one chord: a
   teardrop cap measured 6.4% short and the prism volume 2.1% high.
 
+### Pcurve sharing
+
+`CurvedAssembledFace` also carries `pcurve_spans`, one optional stored-pcurve
+polyline per ring segment, expressed in the face's chart and walked the way the
+loop traverses the segment. The boolean driver reads the operand coedge's stored
+pcurve back with `face_uv_coedge_run` for every segment the cut never touched
+(matched by edge geometry, accepting a reversed span curve, and pinned by the
+segment's own corners) and the assembler writes those points as the coedge's
+pcurve verbatim, falling back to the sampler only when the stored ends do not
+evaluate onto the piece's welded vertices. The volume reader integrates that
+stored polygon, so re-sampling the same operand face at another tolerance makes it
+contribute two different areas to the two bodies of a boolean: carrying the
+operand's own polygon across is what lets the cone/prism difference and union
+identities hold at `1e-9` relative, where they used to miss by `6.4e-6`. Cut edges
+still sample, but their parameterisation no longer decides an area that must
+cancel between the bodies.
+
 ### Generators
 
 New `include/geom/brep/curved_section.hpp`:
@@ -247,3 +264,8 @@ tests and the benchmark use `1e-7` and assert `1e-6`.
   `2,869.749 / 3,098.937 / 3,447.730` ms, volume
   `1,680.507 / 1,787.143 / 1,877.014` ms on six faces and twelve edges), and the
   cut curve survives as one degree-one NURBS edge shared by both fragments.
+- After M4d-5e the boolean stores the operand's own pcurve on every coedge its
+  cut never touched (`pcurve_spans`, see Assembly), so keeping an operand face
+  no longer re-samples its boundary: the cone/prism difference and union volume
+  identities hold at `1e-9` relative where they missed by `6.4e-6`, and a direct
+  cross-body check asserts the kept pcurves are the operand's point for point.

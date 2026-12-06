@@ -109,3 +109,26 @@ design/plan note, and a one-paragraph entry in
 ## Out of scope
 
 The trimmed-face mesher (M4d-5c Ruling D2) and the `1e-4` window (D4).
+
+## Design note (as built)
+
+`CurvedAssembledFace` gained `pcurve_spans` (one optional uv polyline per ring
+segment, in the face chart, walked the way the loop traverses the segment).
+`harvest` fills it with `detail::curved_boolean_adopt_pcurves`, which reads the
+source coedge's stored pcurve back through `face_uv_coedge_run` and matches a
+fragment segment to the one coedge of that face whose edge geometry agrees (a
+reversed span curve included) and whose run ends are the segment's own corners.
+The three `curved_boolean_reverse_rings` sites and
+`split_solid_canonicalize_all_arc_loop` carry the spans through winding
+normalization, flips and canonical rotation; a flipped plane re-projects them
+into its new frame with the same periodic-u roll as the ring uv. Step 6 writes
+the stored points as the coedge pcurve verbatim when both welded ends evaluate
+onto the piece's vertices (slack `8 * tolerance`) and samples otherwise, so cut
+pieces and carved sub-runs keep their current parameterisation.
+
+The observable reason the naive fix could not work is the boolean's own assembly
+tolerance: it assembles at `weld = max(64 * tolerance, 1e-9 * scale)` after the
+`1e-5` pass stops on NURBS chains, so an un-adopted wall came out at 33/34 points
+against the operand's 257/263 while the plane lanes sampled at `tolerance / 8`.
+Adoption makes the two bodies share the operand's polygon regardless of the
+assembly tolerance, which is what the `1e-9` identities need.
