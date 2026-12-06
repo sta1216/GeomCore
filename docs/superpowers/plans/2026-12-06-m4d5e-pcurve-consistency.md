@@ -22,6 +22,55 @@ exact pcurve (same points, same order); for cut edges, both bodies of the cut
 store the same pcurve parameterisation. Acceptance: the cone identities go back
 to `1e-9`, and the cylinder/plane lanes keep their current thresholds.
 
+## Task 0: entry checks (done at planning time)
+
+Per `docs/superpowers/checklists/milestone-entry.md`.
+
+**Gate 1 - refusal surface** (path in `include/geom/brep/` unless noted):
+
+| site | condition | fate |
+|---|---|---|
+| `boolean_solid_curved.hpp:2216-2218` | cone cutter deferred | removed in M4d-5c |
+| `boolean_solid_curved.hpp:2197-2200` | operand must be plane/cylinder | widened in M4d-5c |
+| `boolean_solid_curved.hpp:2718-2722` | cone operand needs an all-plane partner | widened in M4d-5c (message kept) |
+| `boolean_solid_curved.hpp:2912` | pre-check refuses a flipped cut fragment | Cone3 skipped since M4d-5c; untouched here |
+| `boolean_solid_curved.hpp:3311-3333` | harvest has no flip rule for the kind | Cone3 added in M4d-5c; untouched here |
+| `boolean_solid_curved.hpp:3463-3476` | welder refuses a non-manifold trace | keep; D4 window stays `{1e-5}` |
+| `tessellate.hpp:2284-2297` | non-rectilinear trim | keep; ADR-0027, D2 deferred |
+| `split_solid.hpp:452` | heal adopts a source curve only when the run covers it | keep; adoption here does not rely on it |
+| `assemble_curved.hpp:1147-1150` | pcurve resampled at `tolerance/8` (plane) / `tolerance` (curved) | **target of this milestone** |
+
+**Gate 2 - acceptance feasibility.**
+
+- "identities 1e-9" is proven only if both bodies store the same point list for
+  every non-cut coedge. Measured floor today: `6.39e-06` relative / `8.11e-05`
+  absolute, produced by the two different polygons of one untouched cap; equal
+  point lists differ only by summation order (1e-15 scale). The cross-body test
+  is the proof, Task 2 makes it pass. If a residual survives Task 2, the
+  escalation is sharing the cut-edge pcurve too (Task 2's second half) and the
+  ledger records the new floor.
+- "lanes keep their thresholds" is measured green today; the one regression risk
+  is dropping the plane `/8` rule, covered by Task 3's cap adoption.
+- Out of scope: the cut-edge trace sag (`6.4e-03` at `tolerance`), which is why
+  the cut-edge identity stays at `1e-5`.
+
+**Gate 3 - ADR triggers.** ADR-0027 (trimmed tessellation) has a live trigger
+since M4d-5c; this milestone does not change the mesher, only the pcurve
+payload, so the ADR gains the sharing note in Task 4. ADR-0033/0036 (trimmed
+holes, cone sag) are unaffected: the tessellator is untouched.
+
+**Gate 4 - representation contract.**
+
+- Authoritative quantity: the stored pcurve polygon of a coedge
+  (`face_uv.hpp` `FaceUvRun::from_pcurve`); the volume reader integrates it and
+  the boundary NURBS curve is only the payload source.
+- Invariants that depend on it: every volume identity
+  (`V(diff)+V(inter)=V(prism)`, `V(union)=V(prism)+V(cone)-V(inter)`) and any
+  mass-property comparison across bodies.
+- Rule: an untouched operand coedge must carry the operand's exact point list
+  into both results; re-sampling at any tolerance is a different polygon and a
+  different number.
+
 ## Tasks
 
 1. **RED test.** In `tests/unit/boolean_nurbs_cone_test.cpp` restore the two
