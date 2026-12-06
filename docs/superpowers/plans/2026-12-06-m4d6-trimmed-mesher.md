@@ -574,3 +574,50 @@ git commit -m "docs(brep): record the trimmed curved-face mesher (M4d-6)"
 - [ ] **Step 7: Write the completion lines and start the review**
 
 Record `Task N: complete (commits base..head, tests: cmd -> last line)` for Tasks 1-6 in `.superpowers/sdd/m4d6-trimmed-mesher/progress.md`, then produce the final review package over `65ef6aa..HEAD` (or the M4d-6 base commit) with the executing-plans `review-package` script, and hand it to the fresh reviewer.
+
+## Status as delivered (2026-12-06)
+
+- **Task 1 (RED)** - delivered, commit `1a0959a`. The cone acceptance case
+  (`nurbs cone boolean: the result is meshed and weighed`) and the pinch domain
+  case failed for the expected reasons before the implementation.
+- **Task 2 (pinch normalisation)** - delivered, commit `76a7f47`. A ring that
+  touches itself at one vertex is split into simple pieces that share the
+  contact coordinates; a hole touching the outer ring is refused with
+  `trimmed domain: hole touches the outer ring`.
+- **Task 3 (quality kernel)** - delivered, commit `55a927d`.
+  `include/geom/brep/trimmed_monotone.hpp` triangulates a single-ring domain by
+  convex decomposition through visible diagonals plus constrained Lawson flips;
+  a polygon with holes falls back to the existing ear clipper. Deviation from
+  the plan's "y-monotone sweep" is recorded in the ledger with its reason (a
+  status structure cannot stay ordered across bridged duplicate vertices, and a
+  full sweep needs interior Steiner points that the triangle-index contract
+  forbids).
+- **Task 4 (mesh non-rectilinear faces)** - **stopped, not delivered.** The
+  rectilinear gate was rewritten as planned and the refinement queue became a
+  sag-priority queue, but the holed wall face's initial triangulation is one fan
+  from a hole-bridge corner, and sag refinement cannot converge on it: three
+  strategies were measured (LIFO queue, priority queue, per-triangle centroid
+  insertion) and each exhausted its budget, the last one even at a 1,000,000
+  split budget. A bridged multi-ring decomposition was also implemented and
+  blocked on the same overlap. The actual fix is a triangulation with short
+  initial chords (structured/clipped grid or constrained-Delaunay refinement);
+  it is a milestone of its own and is not in M4d-6.
+- **Task 5 (mass gate)** - **partially delivered.** `mass_add_trimmed_face` no
+  longer refuses a curved ring; a simple ring is integrated as sampled, so the
+  prism, the cone and the union weigh correctly
+  (`12.698388503495968 / 0.82100287935623406 / 12.764081183345823`). The
+  difference and intersection bodies still fail on one `Cone3` face because its
+  trim ring overlaps itself along a tangency: the ring is not a simple polygon,
+  so no triangulation of it exists. Evidence and decision: ADR-0049 and the
+  M4d-7 spec (`2026-12-06-m4d7-non-simple-trim-rings-design.md`).
+- **Task 6 (gate)** - the full Release suite is green on the delivered tree
+  (1337 cases | 1337 passed | 0 failed, 688,215 assertions, 1,649 s; cone lane
+  7 cases | 7 passed, 253 assertions), and the ledger carries the completion
+  lines. The Task 1 acceptance case was rewritten in Task 6 into
+  `nurbs cone boolean: the mesh and the weight are still deferred`: it pins the
+  two refusals (`tessellate: trimmed curved face boundary is not rectilinear`
+  or its hole variant, and `mass_properties: trimmed curved face boundary is not
+  rectilinear`) so the suite is green and the gap is explicit; it flips to
+  `REQUIRE(mesh)` / `REQUIRE(mass)` when M4d-7 lands. The acceptance identities
+  of Task 5 are **not** met and the milestone closes as partially delivered with
+  a handoff for M4d-7.
