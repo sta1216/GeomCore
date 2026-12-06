@@ -524,3 +524,65 @@ TEST_CASE("trimmed domain: a cone lateral face yields one boundary spanning the 
   }
   CHECK(0.5 * twice_area == doctest::Approx(4.0 * kPi).epsilon(1e-12));
 }
+
+TEST_CASE("trimmed domain: a many-vertex star triangulates monotonically with the same area") {
+  std::vector<geom::Point2d> ring;
+  constexpr std::size_t kSpokes = 200;
+  for (std::size_t i = 0; i < kSpokes; ++i) {
+    const double angle = 2.0 * std::numbers::pi * static_cast<double>(i) / static_cast<double>(kSpokes);
+    const double radius = (i % 2u == 0u) ? 3.0 : 1.0;
+    ring.push_back(geom::Point2d{radius * std::cos(angle), radius * std::sin(angle)});
+  }
+  geom::TrimmedBoundary boundary;
+  boundary.outer = true;
+  boundary.points = ring;
+  boundary.arcs.resize(ring.size());
+
+  const geom::Result<geom::TrimmedUvTriangulation> mesh =
+      geom::triangulate_trimmed_domain(std::span<const geom::TrimmedBoundary>(&boundary, 1));
+  REQUIRE(mesh.has_value());
+  CHECK(mesh.value().triangles.size() == ring.size() - 2u);
+  CHECK(triangle_area(mesh.value()) == doctest::Approx(std::fabs(geom::signed_area2(ring))));
+
+  const geom::Result<geom::TrimmedUvTriangulation> again =
+      geom::triangulate_trimmed_domain(std::span<const geom::TrimmedBoundary>(&boundary, 1));
+  REQUIRE(again.has_value());
+  CHECK(again.value().triangles == mesh.value().triangles);
+  CHECK(again.value().points.size() == mesh.value().points.size());
+}
+
+TEST_CASE("trimmed domain: a star with a hole keeps the domain area") {
+  std::vector<geom::Point2d> outer;
+  constexpr std::size_t kSpokes = 120;
+  for (std::size_t i = 0; i < kSpokes; ++i) {
+    const double angle = 2.0 * std::numbers::pi * static_cast<double>(i) / static_cast<double>(kSpokes);
+    const double radius = (i % 2u == 0u) ? 2.0 : 1.2;
+    outer.push_back(geom::Point2d{radius * std::cos(angle), radius * std::sin(angle)});
+  }
+  geom::TrimmedBoundary ring_outer;
+  ring_outer.outer = true;
+  ring_outer.points = outer;
+  ring_outer.arcs.resize(outer.size());
+  geom::TrimmedBoundary ring_hole;
+  ring_hole.points = {{-0.3, -0.3}, {0.3, -0.3}, {0.3, 0.3}, {-0.3, 0.3}};
+  ring_hole.arcs.resize(ring_hole.points.size());
+
+  const std::array<geom::TrimmedBoundary, 2> rings{ring_outer, ring_hole};
+  const geom::Result<geom::TrimmedUvTriangulation> mesh = geom::triangulate_trimmed_domain(rings);
+  REQUIRE(mesh.has_value());
+  // A hole takes area away from the domain.
+  CHECK(triangle_area(mesh.value()) ==
+        doctest::Approx(std::fabs(geom::signed_area2(outer)) -
+                        std::fabs(geom::signed_area2(ring_hole.points))));
+}
+
+TEST_CASE("trimmed domain: the monotone kernel triangulates without the ear fallback") {
+  geom::Polygon2d polygon;
+  polygon.ring_starts = {0u, 6u};
+  polygon.vertices = {{0.0, 0.0}, {4.0, 0.0}, {4.0, 4.0}, {3.0, 1.0}, {1.0, 1.0}, {0.0, 4.0}};
+  const std::optional<geom::Triangulation2> triangulation =
+      geom::detail::triangulate_polygon2_monotone(polygon);
+  REQUIRE(triangulation.has_value());
+  CHECK(triangulation->ok);
+  CHECK(triangulation->triangles.size() == 4u);
+}

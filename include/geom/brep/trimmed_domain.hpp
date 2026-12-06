@@ -2,6 +2,7 @@
 
 #include <geom/brep/face_uv.hpp>
 #include <geom/cgeom/polygon2.hpp>
+#include <geom/brep/trimmed_monotone.hpp>
 #include <geom/cgeom/triangulate2.hpp>
 #include <geom/core/result.hpp>
 #include <geom/numeric/predicates2.hpp>
@@ -726,7 +727,8 @@ inline Result<TrimmedUvTriangulation> triangulate_trimmed_domain(
       return Error{status, "triangulate_trimmed_domain: polygon is invalid", 0u, 0u};
     }
 
-    const Triangulation2 triangulation = triangulate_polygon2(polygon);
+    const std::optional<Triangulation2> monotone = detail::triangulate_polygon2_monotone(polygon);
+    const Triangulation2 triangulation = monotone ? *monotone : triangulate_polygon2(polygon);
     if (!triangulation.ok) {
       return Error{Errc::degenerate, "triangulate_trimmed_domain: triangulation failed", 0u, 0u};
     }
