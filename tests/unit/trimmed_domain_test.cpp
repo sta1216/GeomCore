@@ -525,6 +525,49 @@ TEST_CASE("trimmed domain: a cone lateral face yields one boundary spanning the 
   CHECK(0.5 * twice_area == doctest::Approx(4.0 * kPi).epsilon(1e-12));
 }
 
+TEST_CASE("trimmed domain: an apex-row window edge across the seam keeps the chart") {
+  // A cone cut by a slanted wall hands back its apex row as one explicit
+  // full-period segment between the two seam copies of the apex (u = 0 and
+  // u = 2*pi). Both copies are the same 3D point, so the segment is the chart
+  // window's closing edge; unwrapping it onto its twin collapses the window into
+  // a sliver along the seam and the ring then bounds the complement of the
+  // trimmed region. The window has to survive.
+  const geom::Brep cone = geom::make_cone(geom::Point3d{0.0, 0.0, 0.0},
+                                          geom::Vec3d{0.0, 0.0, 1.0}, 1.0, 2.0, 1e-9)
+                              .value();
+  geom::FaceId lateral{};
+  for (const geom::FaceId id : cone.face_ids()) {
+    const geom::Face& face = cone.face(id);
+    if (face.surface < cone.geometry().surfaces.size() &&
+        std::holds_alternative<geom::Cone3>(cone.geometry().surfaces[face.surface])) {
+      lateral = id;
+      break;
+    }
+  }
+  REQUIRE_FALSE(lateral.is_null());
+  const double v_apex = 1.0 / std::tan(std::atan2(1.0, 2.0));
+
+  geom::FaceUvLoop loop;
+  loop.outer = true;
+  loop.points = {{2.0 * kPi, 0.0}, {2.0 * kPi, v_apex}, {0.0, v_apex}, {0.0, 0.0}};
+  loop.arcs.resize(loop.points.size());
+  const geom::Result<geom::TrimmedBoundary> ring =
+      build_ring_direct(loop, uv_projection(cone, lateral), lateral);
+  REQUIRE(ring.has_value());
+  std::size_t apex_points = 0u;
+  for (const geom::Point2d& point : ring.value().points) {
+    if (point[1] == v_apex) ++apex_points;
+  }
+  CHECK(apex_points == 2u);
+  double twice_area = 0.0;
+  for (std::size_t i = 0; i < ring.value().points.size(); ++i) {
+    const geom::Point2d& a = ring.value().points[i];
+    const geom::Point2d& b = ring.value().points[(i + 1u) % ring.value().points.size()];
+    twice_area += a[0] * b[1] - b[0] * a[1];
+  }
+  CHECK(0.5 * std::abs(twice_area) == doctest::Approx(4.0 * kPi).epsilon(1e-12));
+}
+
 TEST_CASE("trimmed domain: a many-vertex star triangulates monotonically with the same area") {
   std::vector<geom::Point2d> ring;
   constexpr std::size_t kSpokes = 200;
@@ -590,7 +633,10 @@ TEST_CASE("trimmed domain: a ring that crosses itself splits into simple pieces"
   double signed_area = 0.0;
   double magnitude = 0.0;
   for (const std::vector<geom::Point2d>& piece : *pieces) {
-    CHECK(piece.size() == 3u);
+    // The piece walks out of the crossing and back into it, so the pinch vertex
+    // closes the piece explicitly: four points, three distinct corners.
+    CHECK(piece.size() == 4u);
+    CHECK(geom::detail::trimmed_points_close(piece.front(), piece.back()));
     signed_area += geom::signed_area2(piece);
     magnitude += std::fabs(geom::signed_area2(piece));
   }

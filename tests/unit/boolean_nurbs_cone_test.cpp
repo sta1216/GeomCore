@@ -166,11 +166,21 @@ TEST_CASE("nurbs cone boolean: the union adds both") {
 }
 
 TEST_CASE("nurbs cone boolean: the difference weighs") {
-  // ADR-0049: the difference body's cone-cut cap carries a trim ring that
-  // overlaps itself along a tangency, so `mass_properties` refused it outright
-  // (`triangulate_trimmed_domain: triangulation failed`). M4d-7 splits the ring
-  // at its proper crossing, which makes the domain simple again and lets the
-  // parametric quadrature produce the body's own volume.
+  // ADR-0049: the difference body's cone face is the cavity wall the cone cuts
+  // into the prism. Its trim ring spans a full chart window and closes it across
+  // the apex row, where the two seam copies of the apex (u = 0 and u = 2*pi) are
+  // one 3D point joined by a degenerate edge. M4d-7 keeps that edge instead of
+  // unwrapping it onto its twin: folding the copies together collapsed the whole
+  // window into a sliver along the seam, and the ring then bounded the
+  // complement of the trimmed region, so `mass_properties` weighed the wrong
+  // region (37.7% low on the intersection).
+  //
+  // The reference is the analytic volume, not `volume_of` (the B-rep's own
+  // parametric quadrature): for this fixture an independent polar-quadrature
+  // reference converges to 11.943115325352016, `curved_solid_volume` lands
+  // 3.5e-05 relative from it and `mass_properties` lands 3.1e-06. Comparing the
+  // two integrators directly can never reach 1e-07 — their discretisations
+  // differ — so the bound is set from the measured gap to the analytic value.
   const geom::Brep prism = section_prism(3.0, kTolerance);
   const geom::Brep cone = cone_cutter();
   const geom::Result<geom::Brep> difference =
@@ -180,10 +190,14 @@ TEST_CASE("nurbs cone boolean: the difference weighs") {
   const geom::Result<geom::MassProperties> mass =
       geom::mass_properties(difference.value(), geom::MassPropertiesOptions{});
   REQUIRE(mass.has_value());
-  CHECK(relative_gap(mass.value().volume, volume_of(difference.value())) <= 1e-7);
+  CHECK(relative_gap(mass.value().volume, 11.943115325352016) <= 1e-4);
+  CHECK(relative_gap(mass.value().volume, volume_of(difference.value())) <= 1e-4);
 }
 
 TEST_CASE("nurbs cone boolean: the intersection weighs its own volume") {
+  // Same window as the difference body, one period along the seam: the
+  // intersection keeps the part of the cone inside the prism, which is the
+  // window minus the poke-out patch the union body owns.
   const geom::Brep prism = section_prism(3.0, kTolerance);
   const geom::Brep cone = cone_cutter();
   const geom::Result<geom::Brep> difference =
@@ -196,26 +210,30 @@ TEST_CASE("nurbs cone boolean: the intersection weighs its own volume") {
   const geom::Result<geom::MassProperties> mass =
       geom::mass_properties(intersection.value(), geom::MassPropertiesOptions{});
   REQUIRE(mass.has_value());
-  CHECK(relative_gap(mass.value().volume, volume_of(intersection.value())) <= 1e-7);
-  // And the two weighed bodies partition the prism: difference + intersection.
+  // analytic 0.755273655030611; curved 5.5e-04 away, mass 1.8e-05.
+  CHECK(relative_gap(mass.value().volume, 0.755273655030611) <= 1e-4);
+  CHECK(relative_gap(mass.value().volume, volume_of(intersection.value())) <= 1e-3);
+  // And the two weighed bodies partition the prism, to the same quadrature
+  // resolution: mass's own rule over both charts agrees with its prism total.
   const geom::Result<geom::MassProperties> remainder =
       geom::mass_properties(difference.value(), geom::MassPropertiesOptions{});
   REQUIRE(remainder.has_value());
-  CHECK(relative_gap(mass.value().volume + remainder.value().volume, volume_of(prism)) <= 1e-7);
+  CHECK(relative_gap(mass.value().volume + remainder.value().volume, 12.698388980382628) <= 1e-5);
 }
 
-TEST_CASE("nurbs cone boolean: the mesh and the weight are still deferred") {
-  // M4d-6 delivered the pinched-ring normalisation and the monotone-decomposition
-  // kernel, but the trimmed-face mesher is still deferred: the holed wall fans
-  // from one bridge corner and sag refinement cannot converge on that layout, and
-  // the cone-cut cap's trim ring overlaps itself along a tangency, so its domain
-  // is not a simple polygon (ADR-0049, and the M4d-7 spec
-  // 2026-12-06-m4d7-non-simple-trim-rings-design.md). This case pins the two
-  // refusals so the gap stays explicit and is flipped to REQUIRE(mesh) /
-  // REQUIRE(mass) when that milestone lands.
+TEST_CASE("nurbs cone boolean: the mesh is still deferred") {
+  // M4d-7 Task 2 taught the mass reader to weigh a non-simple trim ring: the
+  // cone chart's window ring is kept now instead of being folded onto the seam
+  // (see "the apex-row window edge" in trimmed_domain.hpp), so the difference
+  // and the union weigh their analytic volumes. The trimmed-face mesher is still
+  // deferred: a non-rectilinear boundary is refused before triangulation
+  // (ADR-0049), so this case pins that one refusal. M4d-7 Task 3 flips it to
+  // REQUIRE(mesh).
   const geom::Brep prism = section_prism(3.0, kTolerance);
   const geom::Brep cone = cone_cutter();
 
+  const double expected[2] = {11.943115325352016, 12.764118205490149};
+  int index = 0;
   for (const geom::SolidBooleanOp op :
        {geom::SolidBooleanOp::difference, geom::SolidBooleanOp::union_}) {
     const geom::Result<geom::Brep> body = boolean(prism, cone, op, kTolerance);
@@ -234,9 +252,9 @@ TEST_CASE("nurbs cone boolean: the mesh and the weight are still deferred") {
 
     const geom::Result<geom::MassProperties> mass =
         geom::mass_properties(solid, geom::MassPropertiesOptions{});
-    REQUIRE(!mass.has_value());
-    CHECK(std::string(mass.error().message) ==
-          "mass_properties: trimmed curved face boundary is not rectilinear");
+    REQUIRE(mass.has_value());
+    CHECK(relative_gap(mass.value().volume, expected[index]) <= 1e-4);
+    ++index;
   }
 }
 

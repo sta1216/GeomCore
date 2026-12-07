@@ -205,6 +205,24 @@ inline bool trimmed_collapsed_v(const FaceUvProjection& projection, double v) {
   return false;
 }
 
+// A collapsed row (a cone apex, a sphere pole) is one 3D point for every
+// azimuth, so a ring may carry the chart window's closing edge as an explicit
+// full-period step between two copies of that point (u = 0 next to u = 2*pi).
+// Unwrapping such a step lands exactly one period from its reference, which is
+// the tie `trimmed_unwrap_u` resolves by folding, and folding the two copies
+// onto each other collapses the whole window into a sliver along the seam: the
+// ring then bounds the complement of the trimmed region and every area taken
+// from it is wrong. Keep the loop's own branch across that step instead.
+inline bool trimmed_collapsed_period_step(const FaceUvProjection& projection, const Point2d& from,
+                                          const Point2d& to) noexcept {
+  if (!trimmed_collapsed_v(projection, from[1]) || !trimmed_collapsed_v(projection, to[1])) {
+    return false;
+  }
+  const double step = std::abs(to[0] - from[0]);
+  const double periods = std::round(step / kTrimmedTwoPi);
+  return periods >= 1.0 && std::abs(step - periods * kTrimmedTwoPi) <= kTrimmedArcMergeTolerance;
+}
+
 inline void trimmed_expand_collapsed_side(TrimmedBoundary& ring,
                                           const FaceUvProjection& projection) {
   struct Item {
@@ -289,7 +307,9 @@ inline Result<TrimmedBoundary> trimmed_build_ring(const FaceUvLoop& loop,
   for (const TrimmedRingRun& run : runs) {
     if (!run.arc) {
       Point2d end = loop.points[(run.last_segment + 1u) % n];
-      if (periodic_u) end[0] = trimmed_unwrap_u(end[0], previous_u);
+      if (periodic_u && !trimmed_collapsed_period_step(projection, ring.points.back(), end)) {
+        end[0] = trimmed_unwrap_u(end[0], previous_u);
+      }
       ring.points.push_back(end);
       ring.arcs.push_back(std::nullopt);
       previous_u = end[0];
@@ -331,7 +351,9 @@ inline Result<TrimmedBoundary> trimmed_build_ring(const FaceUvLoop& loop,
     // vertex is unwrapped against the running branch before the closeness test,
     // so a raw loop u that sits 2*pi away cannot look like a distinct point.
     Point2d end = loop.points[(run.last_segment + 1u) % n];
-    if (periodic_u) end[0] = trimmed_unwrap_u(end[0], previous_u);
+    if (periodic_u && !trimmed_collapsed_period_step(projection, ring.points.back(), end)) {
+      end[0] = trimmed_unwrap_u(end[0], previous_u);
+    }
     if (!trimmed_points_close(ring.points.back(), end)) {
       ring.points.push_back(end);
       ring.arcs.push_back(std::nullopt);
@@ -358,8 +380,12 @@ inline Result<TrimmedBoundary> trimmed_build_ring(const FaceUvLoop& loop,
   ring.points.pop_back();  // implicitly closed ring: drop the repeated first point
 
   // Re-unwrap the ring so no consecutive u step jumps across the periodic seam.
+  // A collapsed-row period step is the window edge, not a seam jump.
   if (periodic_u) {
     for (std::size_t k = 1u; k < ring.points.size(); ++k) {
+      if (trimmed_collapsed_period_step(projection, ring.points[k - 1u], ring.points[k])) {
+        continue;
+      }
       ring.points[k][0] = trimmed_unwrap_u(ring.points[k][0], ring.points[k - 1u][0]);
     }
   }
@@ -474,6 +500,120 @@ inline bool trimmed_split_pinched_ring(const TrimmedBoundary& ring,
     }
   }
   return false;
+}
+
+// A proper crossing: both segments put their endpoints strictly on opposite
+// sides of the other, so the intersection lies in the interior of both. The
+// orientation predicates decide the sides exactly, and the point is then solved
+// from the crossing pair the predicates have already certified.
+inline std::optional<Point2d> trimmed_proper_crossing(const Point2d& a, const Point2d& b,
+                                                      const Point2d& c, const Point2d& d) {
+  const int o1 = sign_orient2d(a[0], a[1], b[0], b[1], c[0], c[1]);
+  const int o2 = sign_orient2d(a[0], a[1], b[0], b[1], d[0], d[1]);
+  const int o3 = sign_orient2d(c[0], c[1], d[0], d[1], a[0], a[1]);
+  const int o4 = sign_orient2d(c[0], c[1], d[0], d[1], b[0], b[1]);
+  if (!(o1 * o2 < 0 && o3 * o4 < 0)) return std::nullopt;
+  const double rx = b[0] - a[0];
+  const double ry = b[1] - a[1];
+  const double sx = d[0] - c[0];
+  const double sy = d[1] - c[1];
+  const double denominator = rx * sy - ry * sx;
+  if (!(denominator != 0.0)) return std::nullopt;
+  const double t = ((c[0] - a[0]) * sy - (c[1] - a[1]) * sx) / denominator;
+  Point2d out{};
+  out[0] = a[0] + t * rx;
+  out[1] = a[1] + t * ry;
+  return out;
+}
+
+// ADR-0049: a trimmed ring can meet itself along a zero-width tangency, which in
+// uv means one of its segments properly crosses another (typically the closing
+// segment across the cut curve). Every consumer needs simple rings, so the ring
+// is cut at the crossing: the crossing point is inserted after both crossed
+// vertices, which makes the walk visit it twice, and `trimmed_split_pinched_ring`
+// then separates the two loops. The pieces keep the caller's coordinates, so the
+// contact points stay identical and the domain is their signed sum. Returns
+// nullopt when a crossing cannot be resolved (a piece still crosses itself, or
+// the recursion bound is reached), so the caller can refuse with its own message.
+inline std::optional<std::vector<std::vector<Point2d>>> trimmed_split_self_intersections_impl(
+    const std::vector<Point2d>& ring, int depth) {
+  const std::size_t n = ring.size();
+  if (n < 4u) return std::vector<std::vector<Point2d>>{ring};
+  if (depth <= 0) return std::nullopt;
+  for (std::size_t i = 0; i < n; ++i) {
+    for (std::size_t j = i + 1u; j < n; ++j) {
+      const std::size_t next_i = (i + 1u) % n;
+      const std::size_t next_j = (j + 1u) % n;
+      if (next_i == j || next_j == i) continue;  // neighbour or closing segment
+      const std::optional<Point2d> crossing =
+          trimmed_proper_crossing(ring[i], ring[next_i], ring[j], ring[next_j]);
+      if (!crossing.has_value()) continue;
+      std::vector<Point2d> walk;
+      walk.reserve(n + 2u);
+      for (std::size_t k = 0; k < n; ++k) {
+        walk.push_back(ring[k]);
+        if (k == i || k == j) walk.push_back(*crossing);
+      }
+      TrimmedBoundary patch;
+      patch.outer = true;
+      patch.points = std::move(walk);
+      patch.arcs.assign(patch.points.size(), std::nullopt);
+      std::vector<TrimmedBoundary> pieces;
+      if (!trimmed_split_pinched_ring(patch, pieces)) return std::nullopt;
+      std::vector<std::vector<Point2d>> out;
+      for (const TrimmedBoundary& piece : pieces) {
+        std::optional<std::vector<std::vector<Point2d>>> deeper =
+            trimmed_split_self_intersections_impl(piece.points, depth - 1);
+        if (!deeper.has_value()) return std::nullopt;
+        for (std::vector<Point2d>& sub : *deeper) out.push_back(std::move(sub));
+      }
+      return out;
+    }
+  }
+  return std::vector<std::vector<Point2d>>{ring};
+}
+
+// A trimmed ring can carry hundreds of collinear chord samples and zero-width
+// spikes where two branches meet (ADR-0049: the cone chart's base run against the
+// cut curve). They do not change the region, but they hide the real crossing from
+// the segment tests and inflate the piece count, so they are dropped before the
+// split. Removing points never flips the ring's orientation.
+inline std::vector<Point2d> trimmed_simplify_ring(const std::vector<Point2d>& ring) {
+  std::vector<Point2d> dropped;
+  dropped.reserve(ring.size());
+  for (const Point2d& point : ring) {
+    if (!dropped.empty() && same_xy(dropped.back(), point)) continue;
+    dropped.push_back(point);
+  }
+  if (dropped.size() >= 2u && same_xy(dropped.front(), dropped.back())) dropped.pop_back();
+  std::vector<Point2d> spikeless;
+  spikeless.reserve(dropped.size());
+  const std::size_t m = dropped.size();
+  for (std::size_t i = 0; i < m; ++i) {
+    if (m >= 3u && same_xy(dropped[(i + m - 1u) % m], dropped[(i + 1u) % m])) continue;
+    spikeless.push_back(dropped[i]);
+  }
+  if (spikeless.size() < 3u) return spikeless;
+  std::vector<Point2d> straight;
+  straight.reserve(spikeless.size());
+  const std::size_t k = spikeless.size();
+  for (std::size_t i = 0; i < k; ++i) {
+    const Point2d& previous = spikeless[(i + k - 1u) % k];
+    const Point2d& current = spikeless[i];
+    const Point2d& next = spikeless[(i + 1u) % k];
+    if (sign_orient2d(previous[0], previous[1], current[0], current[1], next[0], next[1]) == 0) {
+      continue;
+    }
+    straight.push_back(current);
+  }
+  return straight.size() >= 3u ? straight : spikeless;
+}
+
+inline std::optional<std::vector<std::vector<Point2d>>> trimmed_split_self_intersections(
+    const std::vector<Point2d>& ring) {
+  const std::vector<Point2d> simplified = trimmed_simplify_ring(ring);
+  if (simplified.size() < 4u) return std::vector<std::vector<Point2d>>{simplified};
+  return trimmed_split_self_intersections_impl(simplified, 16);
 }
 
 }  // namespace detail

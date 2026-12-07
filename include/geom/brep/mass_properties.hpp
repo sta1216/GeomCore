@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -486,22 +487,6 @@ inline Result<void> mass_add_trimmed_face(const Brep& brep, FaceId id, const Sur
   const Result<std::vector<TrimmedBoundary>> boundaries = trimmed_face_boundaries(
       brep, id, projection.value(), options.curved_sampling_deflection);
   if (!boundaries.has_value()) return boundaries.error();
-  std::vector<TrimmedBoundary> simplified;
-  simplified.reserve(boundaries.value().size());
-  for (const TrimmedBoundary& boundary : boundaries.value()) {
-    TrimmedBoundary domain = boundary;
-    mass_snap_rectilinear_ring(domain.points, options.curved_sampling_deflection);
-    if (!tessellate_ring_rectilinear(domain.points)) {
-      return Error{Errc::unsupported,
-                   "mass_properties: trimmed curved face boundary is not rectilinear", id.index(),
-                   0u};
-    }
-    domain.points = mass_simplify_rectilinear_ring(domain.points);
-    domain.arcs.assign(domain.points.size(), std::nullopt);
-    simplified.push_back(std::move(domain));
-  }
-  const Result<TrimmedUvTriangulation> triangulation = triangulate_trimmed_domain(simplified);
-  if (!triangulation.has_value()) return triangulation.error();
   // The uv edges of a rectilinear trimmed domain are exact parameter lines, and
   // the corner simplification above removes their samples, so the integrated
   // region is independent of curved_sampling_deflection; only the interior
@@ -511,9 +496,79 @@ inline Result<void> mass_add_trimmed_face(const Brep& brep, FaceId id, const Sur
   // floor made the default fixture take about 31 s during review). It does not
   // cap the measured accuracy (4.4e-10 relative at radius 1, 4.4e-11 at 10).
   const double step = std::max(std::sqrt(8.0 * options.curved_sampling_deflection), 5e-2);
-  return mass_integrate_trimmed_parametric(surface, triangulation.value().points,
-                                           triangulation.value().triangles,
-                                           brep.face(id).reversed, reference, step, acc);
+
+  // A curved trim ring stays usable by the quadrature: the parametric rule only
+  // needs a triangulated uv domain, not a rectilinear one. A ring that crosses
+  // itself at a tangency (ADR-0049) is split first, and the domain is then the
+  // signed sum of the pieces - the piece that winds against the face is the
+  // zero-width sliver between the two branches and is subtracted.
+  struct DomainPiece {
+    std::vector<Point2d> points;
+    bool negative = false;
+  };
+  std::vector<TrimmedBoundary> rectilinear;
+  std::vector<DomainPiece> curved;
+  for (const TrimmedBoundary& boundary : boundaries.value()) {
+    TrimmedBoundary snapped = boundary;
+    mass_snap_rectilinear_ring(snapped.points, options.curved_sampling_deflection);
+    if (tessellate_ring_rectilinear(snapped.points)) {
+      snapped.points = mass_simplify_rectilinear_ring(snapped.points);
+      snapped.arcs.assign(snapped.points.size(), std::nullopt);
+      rectilinear.push_back(std::move(snapped));
+      continue;
+    }
+    // A ring that is only approximately rectilinear keeps its own samples: the
+    // box snapping above would move a genuine curved branch onto the box lines.
+    // The stored winding is not the contract (`triangulate_trimmed_domain`
+    // normalises it); the `outer` flag is. A piece adds when it winds with its
+    // parent ring and the parent is an outer ring, and subtracts otherwise.
+    const bool parent_positive = boundary.outer;
+    const double parent_area = signed_area2(boundary.points);
+    const bool parent_ccw =
+        (parent_area > 0.0) || (parent_area == 0.0 && parent_positive);
+    const std::optional<std::vector<std::vector<Point2d>>> pieces =
+        detail::trimmed_split_self_intersections(boundary.points);
+    if (!pieces.has_value()) {
+      return Error{Errc::unsupported,
+                   "mass_properties: trimmed face boundary crosses itself", id.index(), 0u};
+    }
+    for (std::vector<Point2d> piece : *pieces) {
+      const double area = signed_area2(piece);
+      if (!(std::fabs(area) > 0.0)) continue;
+      DomainPiece entry;
+      // The ring's own winding decides the contribution: an outer ring winds with
+      // the face, a hole ring against it, and the split's sliver piece against its
+      // parent. Negate the integral when the piece winds against the face.
+      const bool piece_ccw = area > 0.0;
+      const bool same_winding = piece_ccw == parent_ccw;
+      entry.negative = parent_positive != same_winding;
+      if (!(area > 0.0)) std::reverse(piece.begin(), piece.end());
+      entry.points = std::move(piece);
+      curved.push_back(std::move(entry));
+    }
+  }
+  if (!rectilinear.empty()) {
+    const Result<TrimmedUvTriangulation> triangulation = triangulate_trimmed_domain(rectilinear);
+    if (!triangulation.has_value()) return triangulation.error();
+    const Result<void> integrated = mass_integrate_trimmed_parametric(
+        surface, triangulation.value().points, triangulation.value().triangles,
+        brep.face(id).reversed, reference, step, acc);
+    if (!integrated.has_value()) return integrated.error();
+  }
+  for (const DomainPiece& piece : curved) {
+    TrimmedBoundary ring;
+    ring.outer = true;
+    ring.points = piece.points;
+    ring.arcs.assign(piece.points.size(), std::nullopt);
+    const std::array<TrimmedBoundary, 1> single{ring};
+    const Result<TrimmedUvTriangulation> triangulation = triangulate_trimmed_domain(single);
+    if (!triangulation.has_value()) return triangulation.error();
+    const Result<void> integrated = mass_integrate_trimmed_parametric(
+        surface, triangulation.value().points, triangulation.value().triangles,
+        brep.face(id).reversed != piece.negative, reference, step, acc);
+    if (!integrated.has_value()) return integrated.error();
+  }
+  return {};
 }
 
 inline Result<MassUvDomain> mass_cylinder_domain(const Brep& brep, FaceId id,
