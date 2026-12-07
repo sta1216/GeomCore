@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdint>
 #include <map>
+#include <ostream>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -109,10 +110,11 @@ TEST_CASE("nurbs cone boolean: intersects the prism") {
   // the trace. The intersection's volume must be a part of the cone's; the
   // identities in the next two cases pin the rest.
   //
-  // The result is not tessellated yet: the trim on the wall is slanted, and
-  // ADR-0027 refuses a non-rectilinear trim until the generic trimmed-face
-  // mesher converges on a NURBS wall. Pinned here so a change of that decision
-  // shows up as a test change rather than as silent drift.
+  // The result is not tessellated yet: the cone chart's window ring is still
+  // folded onto the seam (M4d-7b Part A), so the constrained Delaunay path
+  // refuses that face and the ear-clip fallback cannot triangulate the ring it
+  // leaves behind. Pinned here so a change of that decision shows up as a test
+  // change rather than as silent drift.
   const geom::Brep prism = section_prism(3.0, kTolerance);
   const geom::Brep cone = cone_cutter();
   const geom::Result<geom::Brep> result =
@@ -127,9 +129,9 @@ TEST_CASE("nurbs cone boolean: intersects the prism") {
   const geom::Result<geom::TriMesh> mesh =
       geom::tessellate(result.value(), geom::TessellationOptions{});
   REQUIRE(!mesh.has_value());
-  CHECK(mesh.error().code == geom::Errc::unsupported);
+  CHECK(mesh.error().code == geom::Errc::degenerate);
   CHECK(std::string_view(mesh.error().message) ==
-        "tessellate: trimmed curved face boundary is not rectilinear");
+        "triangulate_trimmed_domain: triangulation failed");
 }
 
 TEST_CASE("nurbs cone boolean: the difference keeps the rest") {
@@ -225,10 +227,12 @@ TEST_CASE("nurbs cone boolean: the mesh is still deferred") {
   // M4d-7 Task 2 taught the mass reader to weigh a non-simple trim ring: the
   // cone chart's window ring is kept now instead of being folded onto the seam
   // (see "the apex-row window edge" in trimmed_domain.hpp), so the difference
-  // and the union weigh their analytic volumes. The trimmed-face mesher is still
-  // deferred: a non-rectilinear boundary is refused before triangulation
-  // (ADR-0049), so this case pins that one refusal. M4d-7 Task 3 flips it to
-  // REQUIRE(mesh).
+  // and the union weigh their analytic volumes. The trimmed-face mesher now
+  // reaches these bodies too (M4d-7b: the constrained Delaunay path replaces the
+  // rectilinear refusal), but the sag-driven refinement still runs out of budget
+  // on the wall patch, so the bodies stay deferred until the sweep-based
+  // refinement lands. This case pins that refusal: never the old rectilinear
+  // one, and never a mesh. M4d-7b Task 5 flips it to REQUIRE(mesh).
   const geom::Brep prism = section_prism(3.0, kTolerance);
   const geom::Brep cone = cone_cutter();
 
@@ -243,12 +247,9 @@ TEST_CASE("nurbs cone boolean: the mesh is still deferred") {
     const geom::Result<geom::TriMesh> coarse =
         geom::tessellate(solid, geom::TessellationOptions{.deflection = 1e-3});
     REQUIRE(!coarse.has_value());
-    CHECK(coarse.error().code == geom::Errc::unsupported);
-    // The refused face differs by body: the difference leaves a hole in the wall's
-    // domain, the union leaves the whole boundary non-rectilinear.
+    CHECK(coarse.error().code == geom::Errc::numeric_failure);
     const std::string refusal{coarse.error().message};
-    CHECK((refusal == "tessellate: trimmed curved face boundary is not rectilinear" ||
-           refusal == "tessellate: trimmed curved face hole boundary is not rectilinear"));
+    CHECK(refusal == "tessellate: trimmed face refinement budget is exhausted");
 
     const geom::Result<geom::MassProperties> mass =
         geom::mass_properties(solid, geom::MassPropertiesOptions{});

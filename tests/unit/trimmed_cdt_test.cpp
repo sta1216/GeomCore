@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <map>
 #include <optional>
+#include <ostream>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -51,6 +52,13 @@ std::map<std::pair<std::uint32_t, std::uint32_t>, std::size_t> mesh_edges(
   return edges;
 }
 
+// The same order `mesh_edges` stores, so a lookup by the ring's own (i, i + 1)
+// pair finds the edge.
+std::pair<std::uint32_t, std::uint32_t> mesh_edge_key(std::uint32_t a, std::uint32_t b) {
+  if (a > b) std::swap(a, b);
+  return {a, b};
+}
+
 }  // namespace
 
 TEST_CASE("trimmed cdt: a quad domain meshes with every constraint edge once") {
@@ -67,7 +75,7 @@ TEST_CASE("trimmed cdt: a quad domain meshes with every constraint edge once") {
   const auto edges = mesh_edges(mesh.value());
   for (std::uint32_t i = 0; i < 4u; ++i) {
     const std::uint32_t j = (i + 1u) % 4u;
-    const auto found = edges.find({i, j});
+    const auto found = edges.find(mesh_edge_key(i, j));
     REQUIRE(found != edges.end());
     CHECK(found->second == 1u);
   }
@@ -83,7 +91,7 @@ TEST_CASE("trimmed cdt: a straight run keeps its samples in the prefix") {
   boundary.points = {{0.0, 0.0}, {1.0, 0.0}, {2.0, 0.0}, {2.0, 1.0}, {0.0, 1.0}};
   boundary.arcs.assign(boundary.points.size(), std::nullopt);
   const geom::Result<geom::TrimmedUvTriangulation> mesh =
-      geom::detail::triangulate_trimmed_domain_cdt({boundary}, 0.0);
+      geom::detail::triangulate_trimmed_domain_cdt(std::vector<geom::TrimmedBoundary>{boundary}, 0.0);
   REQUIRE(mesh.has_value());
   REQUIRE(mesh.value().points.size() == 5u);
   CHECK(mesh.value().triangles.size() == 2u);
@@ -115,7 +123,7 @@ TEST_CASE("trimmed cdt: an interior target adds points and leaves the boundary a
   const auto edges = mesh_edges(refined.value());
   for (std::uint32_t i = 0; i < 4u; ++i) {
     const std::uint32_t j = (i + 1u) % 4u;
-    const auto found = edges.find({i, j});
+    const auto found = edges.find(mesh_edge_key(i, j));
     REQUIRE(found != edges.end());
     CHECK(found->second == 1u);
   }
@@ -137,7 +145,7 @@ TEST_CASE("trimmed cdt: a ring needs three points") {
   boundary.points = {{0.0, 0.0}, {1.0, 0.0}};
   boundary.arcs.assign(boundary.points.size(), std::nullopt);
   const geom::Result<geom::TrimmedUvTriangulation> mesh =
-      geom::detail::triangulate_trimmed_domain_cdt({boundary}, 0.0);
+      geom::detail::triangulate_trimmed_domain_cdt(std::vector<geom::TrimmedBoundary>{boundary}, 0.0);
   REQUIRE(!mesh.has_value());
   CHECK(mesh.error().code == geom::Errc::degenerate);
   CHECK(std::string_view(mesh.error().message) == "trimmed_cdt: a ring needs at least three points");
@@ -149,7 +157,7 @@ TEST_CASE("trimmed cdt: a straight ring is refused") {
   boundary.points = {{0.0, 0.0}, {1.0, 0.0}, {2.0, 0.0}, {3.0, 0.0}};
   boundary.arcs.assign(boundary.points.size(), std::nullopt);
   const geom::Result<geom::TrimmedUvTriangulation> mesh =
-      geom::detail::triangulate_trimmed_domain_cdt({boundary}, 0.0);
+      geom::detail::triangulate_trimmed_domain_cdt(std::vector<geom::TrimmedBoundary>{boundary}, 0.0);
   REQUIRE(!mesh.has_value());
   CHECK(mesh.error().code == geom::Errc::degenerate);
   CHECK(std::string_view(mesh.error().message) == "trimmed_cdt: a ring is a straight line");

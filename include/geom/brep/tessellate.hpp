@@ -17,6 +17,7 @@
 #include <geom/brep/face_uv.hpp>
 #include <geom/brep/topology.hpp>
 #include <geom/cgeom/polygon2.hpp>
+#include <geom/brep/trimmed_cdt.hpp>
 #include <geom/brep/trimmed_domain.hpp>
 #include <geom/core/result.hpp>
 #include <geom/cgeom/triangulate2.hpp>
@@ -1312,9 +1313,16 @@ struct TessellateTrimmedRing {
 };
 
 // Triangulates one trimmed polygon (outer ring first, then holes) and maps the
-// uv triangle indices back to the shared position pool.
+// uv triangle indices back to the shared position pool. A positive
+// `interior_edge` asks the constrained-Delaunay mesher for well-shaped triangles
+// with interior edges no longer than that in uv, which is what makes the
+// post-refinement converge; without it the caller gets the ear clipper. The CDT
+// is a preference, never a requirement: any failure (a numeric predicate, a
+// constraint recovery, the point cap) falls back to `triangulate_trimmed_domain`,
+// so no caller regresses.
 inline Result<std::vector<std::array<std::uint32_t, 3>>>
-tessellate_trimmed_polygon_triangles(std::vector<TessellateTrimmedRing> rings, FaceId id) {
+tessellate_trimmed_polygon_triangles(std::vector<TessellateTrimmedRing> rings, FaceId id,
+                                     double interior_edge = -1.0) {
   std::vector<TrimmedBoundary> boundaries;
   TessellateTrimmedRingLayout layout;
   std::vector<std::uint32_t> positions;
@@ -1335,11 +1343,33 @@ tessellate_trimmed_polygon_triangles(std::vector<TessellateTrimmedRing> rings, F
       layout.ring_of[layout.ring_begin[ring] + sample] = ring;
     }
   }
-  const Result<TrimmedUvTriangulation> triangulation = triangulate_trimmed_domain(boundaries);
-  if (!triangulation.has_value()) return triangulation.error();
+  std::optional<TrimmedUvTriangulation> triangulation;
+  if (interior_edge >= 0.0) {
+    Result<TrimmedUvTriangulation> cdt =
+        detail::triangulate_trimmed_domain_cdt(boundaries, interior_edge);
+    // This layout maps the pool to 3D through the ring samples alone, so a
+    // triangle that names an interior Steiner point is a mesh this path cannot
+    // place. A positive target is the only way to get one, and the caller passes
+    // zero: treat it as a refusal rather than indexing past `positions`.
+    if (cdt.has_value()) {
+      bool placeable = true;
+      for (const std::array<std::uint32_t, 3>& triangle : cdt.value().triangles) {
+        if (triangle[0] >= positions.size() || triangle[1] >= positions.size() ||
+            triangle[2] >= positions.size()) {
+          placeable = false;
+          break;
+        }
+      }
+      if (placeable) triangulation = std::move(cdt.value());
+    }
+  }
+  if (!triangulation.has_value()) {
+    Result<TrimmedUvTriangulation> plain = triangulate_trimmed_domain(boundaries);
+    if (!plain.has_value()) return plain.error();
+    triangulation = std::move(plain.value());
+  }
   const Result<std::vector<std::array<std::uint32_t, 3>>> expanded =
-      tessellate_expand_trimmed_runs(triangulation.value().points, layout,
-                                     triangulation.value().triangles, id);
+      tessellate_expand_trimmed_runs(triangulation->points, layout, triangulation->triangles, id);
   if (!expanded.has_value()) return expanded.error();
   std::vector<std::array<std::uint32_t, 3>> result;
   result.reserve(expanded.value().size());
@@ -2053,6 +2083,9 @@ inline Result<void> tessellate_refine_trimmed_edges(
     }
   }
   std::size_t splits = 0;
+  // Refinement is bounded so a chordal triangulation cannot grow without
+  // limit. Hitting the budget is a failure, not a silent stop: the caller must
+  // not accept a mesh whose chord error was never resolved.
   const std::size_t split_budget = 8 * triangles.size() + 64;
   std::vector<std::uint64_t> queue;
   for (const auto& entry : adjacency) {
@@ -2060,9 +2093,6 @@ inline Result<void> tessellate_refine_trimmed_edges(
     queue.push_back(entry.first);
   }
   while (!queue.empty()) {
-    // Refinement is bounded so a chordal triangulation cannot grow without
-    // limit. Hitting the budget is a failure, not a silent stop: the caller must
-    // not accept a mesh whose chord error was never resolved.
     if (splits >= split_budget) {
       return Error{Errc::numeric_failure,
                    "tessellate: trimmed face refinement budget is exhausted", id.index(), 0u};
@@ -2267,11 +2297,6 @@ inline Result<void> tessellate_trimmed_face(TessellateState& state, const Brep& 
                  id.index(), static_cast<std::uint32_t>(outer_count)};
   }
 
-  // A trimmed curved face is meshed here only when every ring is rectilinear:
-  // the boundary-aligned strips cover it exactly. Slanted trims and
-  // non-rectilinear holes are rejected before triangulation, independently of the
-  // deflection, so a coarse deflection cannot silently turn them into a chordal,
-  // non-manifold patch.
   std::vector<TessellateTrimmedRing> outer;
   std::vector<TessellateTrimmedRing> holes;
   for (TessellateTrimmedRing& ring : rings) {
@@ -2281,22 +2306,49 @@ inline Result<void> tessellate_trimmed_face(TessellateState& state, const Brep& 
       holes.push_back(std::move(ring));
     }
   }
-  if (!tessellate_ring_rectilinear(outer.front().points)) {
-    if (!tessellate_canonicalise_ring_runs(outer.front().points)) {
-      return Error{Errc::unsupported,
-                   "tessellate: trimmed curved face boundary is not rectilinear", id.index(), 0u};
+
+  // A trimmed curved face is covered exactly by the boundary-aligned strips when
+  // every ring is rectilinear. A slanted trim or a non-rectilinear hole cannot be
+  // covered that way, and meshing it as chords would silently break the deflection
+  // bound, so such a face takes the constrained-Delaunay path below: its boundary
+  // samples are the mesher's constraints (never split, so the wireframe stays
+  // bit-identical to the neighbouring faces) and only the interior is refined.
+  // `strips` decides between the two paths. The original outer ring is only kept
+  // when canonicalisation rewrote it, because a hole can still disqualify the
+  // strip path afterwards.
+  bool strips = tessellate_ring_rectilinear(outer.front().points);
+  std::optional<TessellateTrimmedRing> original_outer;
+  if (!strips) {
+    // Canonicalising rewrites edges that are already within the snap tolerance of
+    // rectilinear, so it is tried on a copy: a ring it cannot canonicalise must
+    // reach the mesher untouched.
+    TessellateTrimmedRing candidate = outer.front();
+    if (tessellate_canonicalise_ring_runs(candidate.points)) {
+      original_outer = std::move(outer.front());
+      outer.front() = std::move(candidate);
+      strips = true;
     }
   }
-  tessellate_snap_rectilinear_ring(outer.front().points);
-  tessellate_quantise_ring_coordinates(outer.front().points);
-  for (TessellateTrimmedRing& hole : holes) {
-    if (!tessellate_ring_rectilinear(hole.points)) {
-      return Error{Errc::unsupported,
-                   "tessellate: trimmed curved face hole boundary is not rectilinear", id.index(),
-                   0u};
+  if (strips) {
+    for (const TessellateTrimmedRing& hole : holes) {
+      if (tessellate_ring_rectilinear(hole.points)) continue;
+      strips = false;
+      break;
     }
-    tessellate_snap_rectilinear_ring(hole.points);
-    tessellate_quantise_ring_coordinates(hole.points);
+    if (!strips && original_outer.has_value()) {
+      // A hole disqualifies the strip path, so the canonicalised outer ring must
+      // not reach the mesher: its samples are the wireframe the neighbouring
+      // faces see, and the mesher needs them all.
+      outer.front() = std::move(*original_outer);
+    }
+  }
+  if (strips) {
+    tessellate_snap_rectilinear_ring(outer.front().points);
+    tessellate_quantise_ring_coordinates(outer.front().points);
+    for (TessellateTrimmedRing& hole : holes) {
+      tessellate_snap_rectilinear_ring(hole.points);
+      tessellate_quantise_ring_coordinates(hole.points);
+    }
   }
 
   // A cheap upper bound on the triangles the generic path can emit is checked
@@ -2389,73 +2441,80 @@ inline Result<void> tessellate_trimmed_face(TessellateState& state, const Brep& 
         assigned_holes[static_cast<std::size_t>(which)].push_back(hole);
       }
 
-      // A hole row forces the strip bands to cross the piece's seam and cut walls.
-      // Both pieces that meet on a wall must use the same split vertices, so the
-      // row samples are created once and inserted into every piece wall.
-      std::vector<double> levels;
-      for (const TessellateTrimmedRing& hole : holes) {
-        const std::size_t hole_count = hole.points.size();
-        for (std::size_t i = 0; i < hole_count; ++i) {
-          const Point2d& a = hole.points[i];
-          const Point2d& b = hole.points[(i + 1) % hole_count];
-          if (std::fabs(a[1] - b[1]) <= kStripEps && std::fabs(a[0] - b[0]) > kStripEps) {
-            levels.push_back(a[1]);
+      if (strips) {
+        // A hole row forces the strip bands to cross the piece's seam and cut walls.
+        // Both pieces that meet on a wall must use the same split vertices, so the
+        // row samples are created once and inserted into every piece wall.
+        std::vector<double> levels;
+        for (const TessellateTrimmedRing& hole : holes) {
+          const std::size_t hole_count = hole.points.size();
+          for (std::size_t i = 0; i < hole_count; ++i) {
+            const Point2d& a = hole.points[i];
+            const Point2d& b = hole.points[(i + 1) % hole_count];
+            if (std::fabs(a[1] - b[1]) <= kStripEps && std::fabs(a[0] - b[0]) > kStripEps) {
+              levels.push_back(a[1]);
+            }
           }
         }
-      }
-      std::sort(levels.begin(), levels.end());
-      levels.erase(std::unique(levels.begin(), levels.end(),
-                               [](double a, double b) { return b - a <= kStripEps; }),
-                   levels.end());
-      std::vector<std::pair<double, std::uint32_t>> seam_samples;
-      std::vector<std::pair<double, std::uint32_t>> cut_samples;
-      for (const double level : levels) {
-        if (level <= v_min + tolerance || level >= v_max - tolerance) continue;
-        const Result<std::uint32_t> seam =
-            tessellate_append_point(state, face_uv_eval(projection, Point2d{u_min, level}));
-        if (!seam.has_value()) return seam.error();
-        seam_samples.emplace_back(level, seam.value());
-        const Result<std::uint32_t> cut_index =
-            tessellate_append_point(state, face_uv_eval(projection, Point2d{cut_wall, level}));
-        if (!cut_index.has_value()) return cut_index.error();
-        cut_samples.emplace_back(level, cut_index.value());
-      }
-      for (std::size_t piece = 0; piece < 2; ++piece) {
-        TessellateTrimmedRing& ring = pieces.value()[piece];
-        const PieceBounds& box = bounds[piece];
-        const double seam_u = std::fabs(box.u0 - cut_wall) <= tolerance ? box.u1 : box.u0;
-        const double cut_u = std::fabs(box.u0 - cut_wall) <= tolerance ? box.u0 : box.u1;
-        tessellate_insert_wall_samples(ring, seam_u, seam_samples);
-        tessellate_insert_wall_samples(ring, cut_u, cut_samples);
-      }
-
-      bool ok = true;
-      for (std::size_t piece = 0; piece < 2; ++piece) {
-        std::vector<std::array<std::uint32_t, 3>> part;
-        const Result<bool> strip = tessellate_trimmed_strip_triangles_impl(
-            state, projection, pieces.value()[piece], assigned_holes[piece], levels, id, part);
-        if (!strip.has_value()) return strip.error();
-        if (!strip.value()) {
-          ok = false;
-          break;
+        std::sort(levels.begin(), levels.end());
+        levels.erase(std::unique(levels.begin(), levels.end(),
+                                 [](double a, double b) { return b - a <= kStripEps; }),
+                     levels.end());
+        std::vector<std::pair<double, std::uint32_t>> seam_samples;
+        std::vector<std::pair<double, std::uint32_t>> cut_samples;
+        for (const double level : levels) {
+          if (level <= v_min + tolerance || level >= v_max - tolerance) continue;
+          const Result<std::uint32_t> seam =
+              tessellate_append_point(state, face_uv_eval(projection, Point2d{u_min, level}));
+          if (!seam.has_value()) return seam.error();
+          seam_samples.emplace_back(level, seam.value());
+          const Result<std::uint32_t> cut_index =
+              tessellate_append_point(state, face_uv_eval(projection, Point2d{cut_wall, level}));
+          if (!cut_index.has_value()) return cut_index.error();
+          cut_samples.emplace_back(level, cut_index.value());
         }
-        triangles.insert(triangles.end(), part.begin(), part.end());
+        for (std::size_t piece = 0; piece < 2; ++piece) {
+          TessellateTrimmedRing& ring = pieces.value()[piece];
+          const PieceBounds& box = bounds[piece];
+          const double seam_u = std::fabs(box.u0 - cut_wall) <= tolerance ? box.u1 : box.u0;
+          const double cut_u = std::fabs(box.u0 - cut_wall) <= tolerance ? box.u0 : box.u1;
+          tessellate_insert_wall_samples(ring, seam_u, seam_samples);
+          tessellate_insert_wall_samples(ring, cut_u, cut_samples);
+        }
+
+        bool ok = true;
+        for (std::size_t piece = 0; piece < 2; ++piece) {
+          std::vector<std::array<std::uint32_t, 3>> part;
+          const Result<bool> strip = tessellate_trimmed_strip_triangles_impl(
+              state, projection, pieces.value()[piece], assigned_holes[piece], levels, id, part);
+          if (!strip.has_value()) return strip.error();
+          if (!strip.value()) {
+            ok = false;
+            break;
+          }
+          triangles.insert(triangles.end(), part.begin(), part.end());
+        }
+        stripped = ok;
+        if (!stripped) triangles.clear();
       }
-      stripped = ok;
-      if (!stripped) triangles.clear();
-    } else {
+    } else if (strips) {
       const Result<bool> strip = tessellate_trimmed_strip_triangles(
           state, projection, outer.front(), holes, id, triangles);
       if (!strip.has_value()) return strip.error();
       stripped = strip.value();
       if (!stripped) triangles.clear();
     }
-  } else {
+  } else if (strips) {
     const Result<bool> strip = tessellate_trimmed_strip_triangles(
         state, projection, outer.front(), id, triangles);
     if (!strip.has_value()) return strip.error();
     stripped = strip.value();
   }
+  // The mesher's interior edge target: no length bound, because the deflection is
+  // enforced by the sag-driven refinement below; the constrained-Delaunay mesh is
+  // there to make the triangulation well shaped so that refinement converges at all.
+  // A positive target would only add interior samples the refinement has to move.
+  constexpr double kMesherInteriorEdge = 0.0;
   if (!stripped) {
     triangles.clear();
     if (!pieces.has_value() && projection.periodic_u()) {
@@ -2467,7 +2526,7 @@ inline Result<void> tessellate_trimmed_face(TessellateState& state, const Brep& 
         polygon.push_back(pieces.value()[piece]);
         for (const TessellateTrimmedRing& hole : assigned_holes[piece]) polygon.push_back(hole);
         const Result<std::vector<std::array<std::uint32_t, 3>>> part =
-            tessellate_trimmed_polygon_triangles(std::move(polygon), id);
+            tessellate_trimmed_polygon_triangles(std::move(polygon), id, kMesherInteriorEdge);
         if (!part.has_value()) return part.error();
         triangles.insert(triangles.end(), part.value().begin(), part.value().end());
       }
@@ -2476,7 +2535,7 @@ inline Result<void> tessellate_trimmed_face(TessellateState& state, const Brep& 
       polygon.push_back(std::move(outer.front()));
       for (const TessellateTrimmedRing& hole : holes) polygon.push_back(hole);
       const Result<std::vector<std::array<std::uint32_t, 3>>> part =
-          tessellate_trimmed_polygon_triangles(std::move(polygon), id);
+          tessellate_trimmed_polygon_triangles(std::move(polygon), id, kMesherInteriorEdge);
       if (!part.has_value()) return part.error();
       triangles = std::move(part.value());
     }

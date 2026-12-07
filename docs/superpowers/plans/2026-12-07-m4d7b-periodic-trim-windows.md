@@ -37,10 +37,14 @@ Two facts carry over from M4d-7 and must not be re-litigated:
   `geom` is header-only, so this runs the real `TEST_CASE`s.
 
 ```
-cl /nologo /std:c++20 /EHsc /O2 /I D:\ai_geometry\include
+cl /nologo /std:c++20 /EHsc /O2 /DNDEBUG /I D:\ai_geometry\include
    /I D:\ai_geometry\build-rel\_deps\doctest-src
    tests\support\test_main.cpp <one test file> /Fe:<name>.exe
 ```
+
+`/DNDEBUG` matters: CI builds `RelWithDebInfo` and Release, where `delaunay2`'s
+general-position assertions are compiled out, so a fast loop without it would
+abort on input the real build accepts.
 
 The full build and the lanes are still required before each commit:
 

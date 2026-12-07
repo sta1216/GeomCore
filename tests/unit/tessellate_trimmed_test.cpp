@@ -356,20 +356,26 @@ TEST_CASE("trimmed tessellation: a projection failure is an error, not a skip") 
         "tessellate: trimmed face projection failed during refinement");
 }
 
-TEST_CASE("trimmed tessellation: a slanted trim reports the trimmed-path error") {
-  // The ellipse boundary is not rectilinear in the uv chart, so this domain is
-  // rejected deterministically before triangulation, independent of the
-  // deflection. The error must describe the trimmed path, never the analytic
-  // primitive.
+TEST_CASE("trimmed tessellation: a slanted trim reaches the trimmed mesher") {
+  // The ellipse boundary is not rectilinear in the uv chart, so this domain used
+  // to be refused before triangulation. It now reaches the trimmed mesher: the
+  // coarse deflections mesh, while the tight ones exhaust the sag-driven
+  // refinement budget until the sweep-based refinement lands (M4d-7b Part C).
+  // Neither outcome may ever surface the analytic primitive's error.
   for (const bool upper : {true, false}) {
     const geom::Brep brep = slanted_cylinder(upper);
     REQUIRE(geom::validate_topology(brep).ok());
-    for (const double deflection : {1e-2, 1e-3, 0.5, 1.0}) {
+    for (const double deflection : {0.5, 1.0}) {
+      const auto mesh = geom::tessellate(brep, geom::TessellationOptions{deflection, 0.35});
+      REQUIRE(mesh.has_value());
+      CHECK(!mesh.value().triangles.empty());
+    }
+    for (const double deflection : {1e-2, 1e-3}) {
       const auto mesh = geom::tessellate(brep, geom::TessellationOptions{deflection, 0.35});
       REQUIRE(!mesh.has_value());
-      CHECK(mesh.error().code == geom::Errc::unsupported);
+      CHECK(mesh.error().code == geom::Errc::numeric_failure);
       CHECK(std::string(mesh.error().message) ==
-            "tessellate: trimmed curved face boundary is not rectilinear");
+            "tessellate: trimmed face refinement budget is exhausted");
       CHECK(std::string(mesh.error().message) != "tessellate: cylinder face is missing a cap circle");
     }
   }
