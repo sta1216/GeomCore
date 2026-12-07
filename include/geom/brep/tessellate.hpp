@@ -410,6 +410,9 @@ inline Result<std::vector<std::array<std::uint32_t, 3>>> tessellate_expand_trimm
       const std::uint32_t c = triangle[(edge + 2u) % 3u];
       if (layout.ring_of[a] != layout.ring_of[b]) continue;
       const std::uint32_t ring = layout.ring_of[a];
+      // An interior Steiner point carries the sentinel ring, so an edge that ends
+      // at one spans no boundary run and is left as it is.
+      if (ring >= layout.ring_begin.size()) continue;
       const std::uint32_t begin = layout.ring_begin[ring];
       const std::uint32_t ring_count = layout.ring_count[ring];
       std::optional<std::vector<std::uint32_t>> run =
@@ -1319,10 +1322,12 @@ struct TessellateTrimmedRing {
 // post-refinement converge; without it the caller gets the ear clipper. The CDT
 // is a preference, never a requirement: any failure (a numeric predicate, a
 // constraint recovery, the point cap) falls back to `triangulate_trimmed_domain`,
-// so no caller regresses.
+// so no caller regresses. The mesher's interior Steiner points are placed on the
+// surface here, so a positive target is usable.
 inline Result<std::vector<std::array<std::uint32_t, 3>>>
-tessellate_trimmed_polygon_triangles(std::vector<TessellateTrimmedRing> rings, FaceId id,
-                                     double interior_edge = -1.0) {
+tessellate_trimmed_polygon_triangles(std::vector<TessellateTrimmedRing> rings,
+                                     TessellateState& state, const FaceUvProjection& projection,
+                                     FaceId id, double interior_edge = -1.0) {
   std::vector<TrimmedBoundary> boundaries;
   TessellateTrimmedRingLayout layout;
   std::vector<std::uint32_t> positions;
@@ -1347,26 +1352,24 @@ tessellate_trimmed_polygon_triangles(std::vector<TessellateTrimmedRing> rings, F
   if (interior_edge >= 0.0) {
     Result<TrimmedUvTriangulation> cdt =
         detail::triangulate_trimmed_domain_cdt(boundaries, interior_edge);
-    // This layout maps the pool to 3D through the ring samples alone, so a
-    // triangle that names an interior Steiner point is a mesh this path cannot
-    // place. A positive target is the only way to get one, and the caller passes
-    // zero: treat it as a refusal rather than indexing past `positions`.
-    if (cdt.has_value()) {
-      bool placeable = true;
-      for (const std::array<std::uint32_t, 3>& triangle : cdt.value().triangles) {
-        if (triangle[0] >= positions.size() || triangle[1] >= positions.size() ||
-            triangle[2] >= positions.size()) {
-          placeable = false;
-          break;
-        }
-      }
-      if (placeable) triangulation = std::move(cdt.value());
-    }
+    if (cdt.has_value()) triangulation = std::move(cdt.value());
   }
   if (!triangulation.has_value()) {
     Result<TrimmedUvTriangulation> plain = triangulate_trimmed_domain(boundaries);
     if (!plain.has_value()) return plain.error();
     triangulation = std::move(plain.value());
+  }
+  // The mesher keeps every ring sample first in its pool and appends its interior
+  // Steiner points after them, so a pool index at or beyond the sample count is a
+  // point this path has not placed yet. Placing it keeps the mapping below valid.
+  // Its edges belong to no ring, so the run expander must leave them alone.
+  const std::uint32_t interior_ring = static_cast<std::uint32_t>(layout.ring_begin.size());
+  while (positions.size() < triangulation->points.size()) {
+    const Result<std::uint32_t> appended =
+        tessellate_append_point(state, face_uv_eval(projection, triangulation->points[positions.size()]));
+    if (!appended.has_value()) return appended.error();
+    positions.push_back(appended.value());
+    layout.ring_of.push_back(interior_ring);
   }
   const Result<std::vector<std::array<std::uint32_t, 3>>> expanded =
       tessellate_expand_trimmed_runs(triangulation->points, layout, triangulation->triangles, id);
@@ -2592,11 +2595,14 @@ inline Result<void> tessellate_trimmed_face(TessellateState& state, const Brep& 
     if (!strip.has_value()) return strip.error();
     stripped = strip.value();
   }
-  // The mesher's interior edge target: no length bound, because the deflection is
-  // enforced by the sag-driven refinement below; the constrained-Delaunay mesh is
-  // there to make the triangulation well shaped so that refinement converges at all.
-  // A positive target would only add interior samples the refinement has to move.
-  constexpr double kMesherInteriorEdge = 0.0;
+  // The mesher's interior edge target. A boundary-only mesh has interior edges
+  // that span the whole patch, so refinement has to subdivide the chart from
+  // scratch and its bounded split budget is spent long before the sag drops under
+  // the deflection; seeding the mesh at the chord the deflection allows leaves it
+  // only a few edges to fix. The floor keeps a very small deflection from asking
+  // for a hundred thousand samples nobody needs, the ceiling leaves a coarse
+  // deflection to the ear clipper.
+  const double mesher_edge = std::clamp(std::sqrt(8.0 * deflection), 1e-2, 0.5);
   if (!stripped) {
     triangles.clear();
     if (!pieces.has_value() && projection.periodic_u()) {
@@ -2608,16 +2614,18 @@ inline Result<void> tessellate_trimmed_face(TessellateState& state, const Brep& 
         polygon.push_back(pieces.value()[piece]);
         for (const TessellateTrimmedRing& hole : assigned_holes[piece]) polygon.push_back(hole);
         const Result<std::vector<std::array<std::uint32_t, 3>>> part =
-            tessellate_trimmed_polygon_triangles(std::move(polygon), id, kMesherInteriorEdge);
+            tessellate_trimmed_polygon_triangles(std::move(polygon), state, projection, id, mesher_edge);
         if (!part.has_value()) return part.error();
         triangles.insert(triangles.end(), part.value().begin(), part.value().end());
       }
     } else {
       std::vector<TessellateTrimmedRing> polygon;
-      polygon.push_back(std::move(outer.front()));
+      // A copy, not a move: the constrained-edge list below is built from `outer`,
+      // and a moved-from ring would leave every boundary edge refinable.
+      polygon.push_back(outer.front());
       for (const TessellateTrimmedRing& hole : holes) polygon.push_back(hole);
       const Result<std::vector<std::array<std::uint32_t, 3>>> part =
-          tessellate_trimmed_polygon_triangles(std::move(polygon), id, kMesherInteriorEdge);
+          tessellate_trimmed_polygon_triangles(std::move(polygon), state, projection, id, mesher_edge);
       if (!part.has_value()) return part.error();
       triangles = std::move(part.value());
     }

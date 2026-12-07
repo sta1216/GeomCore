@@ -356,6 +356,45 @@ TEST_CASE("trimmed tessellation: a projection failure is an error, not a skip") 
         "tessellate: trimmed face projection failed during refinement");
 }
 
+TEST_CASE("trimmed tessellation: a slanted trim refines to the deflection" * doctest::skip(true)) {
+  // M4d-7b Part C acceptance, skipped until the refinement converges: on this
+  // domain the sag-driven sweep still exhausts its split budget at 1e-3. The
+  // budget is a function of the seed, and the measured chords disagree with the
+  // 3D distance between their own endpoints, so the refined-length estimate is
+  // the suspect, not the budget.
+  // Enable this case when the sweep lands; it is the contract the mesher owes.
+  for (const bool upper : {true, false}) {
+    const geom::Brep brep = slanted_cylinder(upper);
+    REQUIRE(geom::validate_topology(brep).ok());
+    const geom::Result<geom::TriMesh> mesh =
+        geom::tessellate(brep, geom::TessellationOptions{1e-3, 0.35});
+    REQUIRE(mesh.has_value());
+    CHECK(!mesh.value().triangles.empty());
+
+    // Watertight: every undirected edge is shared by exactly two triangles.
+    std::map<std::pair<std::uint32_t, std::uint32_t>, std::size_t> edges;
+    for (const std::array<std::uint32_t, 3>& triangle : mesh.value().triangles) {
+      for (int k = 0; k < 3; ++k) {
+        std::uint32_t a = triangle[k];
+        std::uint32_t b = triangle[(k + 1) % 3];
+        if (a > b) std::swap(a, b);
+        ++edges[{a, b}];
+      }
+    }
+    std::size_t open = 0;
+    for (const auto& edge : edges) {
+      if (edge.second != 2u) ++open;
+    }
+    CHECK(open == 0u);
+
+    // The refined mesh follows the surface: its enclosed volume agrees with the
+    // B-rep's own parametric quadrature.
+    const auto exact = geom::detail::curved_solid_volume(brep, brep.solid_ids().front(), 1e-6);
+    REQUIRE(exact.has_value());
+    CHECK(std::abs(mesh_volume(mesh.value()) - exact.value()) / exact.value() <= 1e-3);
+  }
+}
+
 TEST_CASE("trimmed tessellation: a slanted trim reaches the trimmed mesher") {
   // The ellipse boundary is not rectilinear in the uv chart, so this domain used
   // to be refused before triangulation. It now reaches the trimmed mesher: the
