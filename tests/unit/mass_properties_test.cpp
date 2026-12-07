@@ -659,14 +659,21 @@ TEST_CASE("mass properties: a trimmed curved face with a rectilinear hole") {
   CHECK(again.value().centroid[1] == mass.value().centroid[1]);
 }
 
-TEST_CASE("mass properties: a slanted trim is still refused") {
-  // An oblique cut leaves an ellipse in uv, which is not rectilinear.
+TEST_CASE("mass properties: a slanted trim is integrated, not refused") {
+  // An oblique cut leaves an ellipse in uv, which is not rectilinear. Before
+  // M4d-7 the curved trim path refused this face with "not rectilinear"; the
+  // refusal is gone, so the body weighs.
   const geom::Brep brep = slanted_trim_brep();
   const auto mass = geom::mass_properties(brep, geom::MassPropertiesOptions{1e-9, 24, 1e-5});
-  REQUIRE(!mass.has_value());
-  CHECK(mass.error().code == geom::Errc::unsupported);
-  CHECK(std::string(mass.error().message) ==
-        "mass_properties: trimmed curved face boundary is not rectilinear");
+  REQUIRE(mass.has_value());
+  // The cut cap arrives as a fixed 36-point loop (it does not refine even at a
+  // 1e-9 deflection), so this body's faces disagree along the cut by about 6e-3
+  // of cap area: the smooth volume is pi, mass comes out 2.2e-3 below it and
+  // curved_solid_volume 2.0e-3 above it. No integrator can be exact on a body
+  // whose own faces disagree, so the bound here is a bracket, not an identity.
+  const double pi = 3.14159265358979323846;
+  CHECK(std::abs(mass.value().volume - pi) <= 3e-3);
+  CHECK(mass.value().volume < pi);
 }
 
 TEST_CASE("mass properties: trimmed sampling deflection is validated") {
