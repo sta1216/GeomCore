@@ -2207,20 +2207,61 @@ inline Result<void> tessellate_refine_trimmed_edges(
   return {};
 }
 
-// Triangulates a trimmed analytic face from its boundary samples. Every loop of
-// the face is projected through `projection`, unwrapped along the ring so the
-// seam stays connected, normalised to outer CCW / holes CW, and handed to
-// `triangulate_trimmed_domain`. The uv triangle vertices map back to the shared
-// position pool, so a trim curve welds to the adjacent faces.
-inline Result<void> tessellate_trimmed_face(TessellateState& state, const Brep& brep, FaceId id,
-                                            const FaceUvProjection& projection,
-                                            double deflection) {
-  const Face& face = brep.face(id);
-  if (face.first_loop.is_null()) {
-    return Error{Errc::degenerate, "tessellate: face has no loop", id.index(), 0u};
-  }
+// Two uv samples this close are the same point of the chart.
+inline constexpr double kTrimmedSampleEps = 1e-12;
 
-  std::vector<TessellateTrimmedRing> rings;
+// Inserts the chart window's far corner where a ring runs into a collapsed row.
+//
+// A cone apex or a sphere pole maps a whole boundary row onto one 3D vertex, so
+// projecting that vertex yields no azimuth of its own: it lands on the seam and
+// the window's other corner, a full period away, never appears. The two corners
+// are the azimuths of the run that arrives and the run that leaves, which is the
+// same expansion the mass path applies when it builds its own rings.
+inline void tessellate_expand_collapsed_ring(TessellateTrimmedRing& ring,
+                                             const FaceUvProjection& projection) {
+  const std::size_t count = ring.points.size();
+  if (count < 3u) return;
+  std::vector<Point2d> points;
+  std::vector<std::uint32_t> positions;
+  points.reserve(count + 4u);
+  positions.reserve(count + 4u);
+  for (std::size_t i = 0; i < count; ++i) {
+    const Point2d& previous = ring.points[(i + count - 1u) % count];
+    const Point2d& point = ring.points[i];
+    const Point2d& next = ring.points[(i + 1u) % count];
+    if (!trimmed_collapsed_v(projection, point[1])) {
+      points.push_back(point);
+      positions.push_back(ring.positions[i]);
+      continue;
+    }
+    if (std::abs(previous[1] - point[1]) > kTrimmedSampleEps) {
+      points.push_back(Point2d{previous[0], point[1]});
+      positions.push_back(ring.positions[i]);
+    }
+    points.push_back(point);
+    positions.push_back(ring.positions[i]);
+    if (std::abs(next[1] - point[1]) > kTrimmedSampleEps &&
+        std::abs(next[0] - point[0]) > kTrimmedSampleEps) {
+      points.push_back(Point2d{next[0], point[1]});
+      positions.push_back(ring.positions[i]);
+    }
+  }
+  ring.points = std::move(points);
+  ring.positions = std::move(positions);
+}
+
+// Samples every loop of a trimmed face into the face's chart, one ring per loop.
+// The ring points are the loop's uv samples in boundary order, unwrapped across
+// the seam when the chart is periodic, and `positions` carries the shared 3D pool
+// index of every sample, so the mesh can be mapped back to that pool without
+// re-sampling. A sample is kept even when it repeats the previous position: on a
+// collapsed row two samples of one vertex are one point in space but two corners
+// of the chart window, and dropping the far corner would close the window onto
+// itself.
+inline Result<void> tessellate_trimmed_rings(TessellateState& state, const Brep& brep, FaceId id,
+                                            const FaceUvProjection& projection, double deflection,
+                                            std::vector<TessellateTrimmedRing>& rings) {
+  const Face& face = brep.face(id);
   const std::size_t loop_limit = brep.loops().size();
   const std::size_t coedge_limit = brep.coedges().size();
   LoopId loop_id = face.first_loop;
@@ -2250,13 +2291,31 @@ inline Result<void> tessellate_trimmed_face(TessellateState& state, const Brep& 
       const std::span<const std::uint32_t> order = samples.value();
       for (std::size_t k = 0; k < order.size(); ++k) {
         const std::uint32_t index = coedge.reversed ? order[order.size() - 1 - k] : order[k];
-        if (!ring.positions.empty() && ring.positions.back() == index) continue;
-        const Result<Point2d> uv =
-            face_uv_project(projection, state.mesh.positions[index], previous_u, has_previous_u);
-        if (!uv.has_value()) return uv.error();
-        Point2d value = uv.value();
+        const Result<Point2d> raw_uv =
+            face_uv_project(projection, state.mesh.positions[index], 0.0, false);
+        if (!raw_uv.has_value()) return raw_uv.error();
+        Point2d value = raw_uv.value();
         if (projection.periodic_u() && has_previous_u) {
-          value[0] = face_uv_unwrap(value[0], previous_u);
+          // A whole-period step between neighbours is not a seam crossing to unwrap
+          // away: it is the chart window's far corner on a collapsed row, where the
+          // loop steps from one seam copy of a vertex to the other. Keeping the raw
+          // value opens the window; unwrapping it would fold the window onto the
+          // seam and leave a ring that bounds the chart's complement.
+          const double step = value[0] - previous_u;
+          const double turns = std::round(step / (2.0 * kPi));
+          if (!(trimmed_collapsed_v(projection, value[1]) &&
+                std::abs(step - turns * 2.0 * kPi) <= kTrimmedSampleEps && turns != 0.0)) {
+            value[0] = face_uv_unwrap(value[0], previous_u);
+          }
+        }
+        // A collapsed row holds two seam copies of one 3D point, and the chart puts
+        // them on opposite sides: the repeated position is a real corner of the
+        // window, not a redundant sample. Only a sample that repeats the position
+        // AND the uv point is dropped.
+        if (!ring.positions.empty() && ring.positions.back() == index &&
+            std::abs(value[0] - ring.points.back()[0]) <= kTrimmedSampleEps &&
+            std::abs(value[1] - ring.points.back()[1]) <= kTrimmedSampleEps) {
+          continue;
         }
         previous_u = value[0];
         has_previous_u = true;
@@ -2268,7 +2327,9 @@ inline Result<void> tessellate_trimmed_face(TessellateState& state, const Brep& 
     if (coedge_id.is_null()) {
       return Error{Errc::invalid_topology, "tessellate: loop is not closed", id.index(), 0u};
     }
-    if (!ring.points.empty() && ring.positions.front() == ring.positions.back()) {
+    if (!ring.points.empty() && ring.positions.front() == ring.positions.back() &&
+        std::abs(ring.points.front()[0] - ring.points.back()[0]) <= kTrimmedSampleEps &&
+        std::abs(ring.points.front()[1] - ring.points.back()[1]) <= kTrimmedSampleEps) {
       ring.points.pop_back();
       ring.positions.pop_back();
     }
@@ -2276,6 +2337,7 @@ inline Result<void> tessellate_trimmed_face(TessellateState& state, const Brep& 
       return Error{Errc::degenerate, "tessellate: trimmed loop has fewer than three samples",
                    id.index(), 0u};
     }
+    if (projection.periodic_u()) tessellate_expand_collapsed_ring(ring, projection);
     const int winding = ring_orientation2(ring.points);
     if (winding == 0) {
       return Error{Errc::degenerate, "tessellate: trimmed loop has no area", id.index(), 0u};
@@ -2287,6 +2349,26 @@ inline Result<void> tessellate_trimmed_face(TessellateState& state, const Brep& 
     rings.push_back(std::move(ring));
     loop_id = loop.next;
   }
+  return {};
+}
+
+// Triangulates a trimmed analytic face from its boundary samples. Every loop of
+// the face is projected through `projection`, unwrapped along the ring so the
+// seam stays connected, normalised to outer CCW / holes CW, and handed to
+// `triangulate_trimmed_domain`. The uv triangle vertices map back to the shared
+// position pool, so a trim curve welds to the adjacent faces.
+inline Result<void> tessellate_trimmed_face(TessellateState& state, const Brep& brep, FaceId id,
+                                            const FaceUvProjection& projection,
+                                            double deflection) {
+  const Face& face = brep.face(id);
+  if (face.first_loop.is_null()) {
+    return Error{Errc::degenerate, "tessellate: face has no loop", id.index(), 0u};
+  }
+
+  std::vector<TessellateTrimmedRing> rings;
+  const Result<void> sampled =
+      tessellate_trimmed_rings(state, brep, id, projection, deflection, rings);
+  if (!sampled.has_value()) return sampled.error();
 
   std::size_t outer_count = 0;
   for (const TessellateTrimmedRing& ring : rings) {

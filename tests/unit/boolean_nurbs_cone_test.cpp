@@ -110,11 +110,11 @@ TEST_CASE("nurbs cone boolean: intersects the prism") {
   // the trace. The intersection's volume must be a part of the cone's; the
   // identities in the next two cases pin the rest.
   //
-  // The result is not tessellated yet: the cone chart's window ring is still
-  // folded onto the seam (M4d-7b Part A), so the constrained Delaunay path
-  // refuses that face and the ear-clip fallback cannot triangulate the ring it
-  // leaves behind. Pinned here so a change of that decision shows up as a test
-  // change rather than as silent drift.
+  // The result is not tessellated yet: the cone chart's window ring now spans the
+  // chart (M4d-7b Part A), so the constrained Delaunay path accepts that face and
+  // the mesh only stops in the sag refinement, which still runs out of budget on
+  // this body (M4d-7b Part C). Pinned here so a change of that decision shows up
+  // as a test change rather than as silent drift.
   const geom::Brep prism = section_prism(3.0, kTolerance);
   const geom::Brep cone = cone_cutter();
   const geom::Result<geom::Brep> result =
@@ -129,9 +129,9 @@ TEST_CASE("nurbs cone boolean: intersects the prism") {
   const geom::Result<geom::TriMesh> mesh =
       geom::tessellate(result.value(), geom::TessellationOptions{});
   REQUIRE(!mesh.has_value());
-  CHECK(mesh.error().code == geom::Errc::degenerate);
+  CHECK(mesh.error().code == geom::Errc::numeric_failure);
   CHECK(std::string_view(mesh.error().message) ==
-        "triangulate_trimmed_domain: triangulation failed");
+        "tessellate: trimmed face refinement budget is exhausted");
 }
 
 TEST_CASE("nurbs cone boolean: the difference keeps the rest") {

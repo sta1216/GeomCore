@@ -5,6 +5,7 @@
 #include <geom/brep/face_uv.hpp>
 #include <geom/brep/primitives.hpp>
 #include <geom/cgeom/polygon2.hpp>
+#include <geom/brep/tessellate.hpp>
 #include <geom/brep/trimmed_domain.hpp>
 #include <geom/core/result.hpp>
 
@@ -516,6 +517,58 @@ TEST_CASE("trimmed domain: a cone lateral face yields one boundary spanning the 
     else CHECK(point[1] == 0.0);
   }
   CHECK(apex_points == 2u);
+  double twice_area = 0.0;
+  for (std::size_t i = 0; i < ring.points.size(); ++i) {
+    const geom::Point2d& a = ring.points[i];
+    const geom::Point2d& b = ring.points[(i + 1u) % ring.points.size()];
+    twice_area += a[0] * b[1] - b[0] * a[1];
+  }
+  CHECK(0.5 * twice_area == doctest::Approx(4.0 * kPi).epsilon(1e-12));
+}
+
+TEST_CASE("trimmed tessellation: a cone window ring keeps both apex copies") {
+  // The window ring of a cone's lateral chart runs along the base rim and closes
+  // up the two seam meridians to the collapsed apex row. Both apex copies are the
+  // same 3D point, so the shared sample in the middle is dropped unless the
+  // sampler keeps it: the ring then folds onto the seam and bounds the complement
+  // of the chart instead of the chart window. This is the tessellator's side of
+  // the ring the mass path already expands.
+  const geom::Brep cone = geom::make_cone(geom::Point3d{0.0, 0.0, 0.0},
+                                          geom::Vec3d{0.0, 0.0, 1.0}, 1.0, 2.0, 1e-9)
+                              .value();
+  geom::FaceId lateral{};
+  for (const geom::FaceId id : cone.face_ids()) {
+    const geom::Face& face = cone.face(id);
+    if (face.surface < cone.geometry().surfaces.size() &&
+        std::holds_alternative<geom::Cone3>(cone.geometry().surfaces[face.surface])) {
+      lateral = id;
+      break;
+    }
+  }
+  REQUIRE_FALSE(lateral.is_null());
+
+  const auto projection = geom::detail::face_uv_projection(cone, cone.face(lateral), 1e-2);
+  REQUIRE(projection.has_value());
+  geom::detail::TessellateState state;
+  state.edges.resize(cone.edges().size());
+  state.vertices.assign(cone.vertices().size(), 0u);
+  state.vertex_sampled.assign(cone.vertices().size(), 0);
+  std::vector<geom::detail::TessellateTrimmedRing> rings;
+  const geom::Result<void> built =
+      geom::detail::tessellate_trimmed_rings(state, cone, lateral, projection.value(), 1e-2, rings);
+  REQUIRE(built.has_value());
+  REQUIRE(rings.size() == 1u);
+  const geom::detail::TessellateTrimmedRing& ring = rings.front();
+  REQUIRE(ring.points.size() == ring.positions.size());
+  REQUIRE(ring.points.size() >= 3u);
+
+  const double v_apex = 1.0 / std::tan(std::atan2(1.0, 2.0));
+  std::size_t apex_points = 0u;
+  for (const geom::Point2d& point : ring.points) {
+    if (std::abs(point[1] - v_apex) <= 1e-12) ++apex_points;
+  }
+  CHECK(apex_points == 2u);
+
   double twice_area = 0.0;
   for (std::size_t i = 0; i < ring.points.size(); ++i) {
     const geom::Point2d& a = ring.points[i];
