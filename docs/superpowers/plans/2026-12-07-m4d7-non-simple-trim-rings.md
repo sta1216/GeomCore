@@ -66,3 +66,32 @@ Files: `include/geom/brep/tessellate.hpp` (band layout), `tests/unit/tessellate_
    paragraph; this plan gains `## Status as delivered`; M4d-6's plan gets a
    pointer.
 3. Commit, ledger completion lines, push `sdd/m4d5b`.
+## Status as delivered (2026-12-07)
+
+Task 1 and Task 2 are delivered on `sdd/m4d5b`:
+
+- `c31696c` accepts the M4d-7 design and records this plan.
+- `8d27c55` is the RED commit: the splitter tests fail with C2039 at
+  `tests/unit/trimmed_domain_test.cpp:587` and `:606`.
+- `e5243c6` fixes the real cause of the mass residual. The residual was not a
+  mis-signed piece and not the step floor: `trimmed_build_ring` unwrapped a loop
+  vertex across the cone's collapsed apex row, where a whole-period tie rounds
+  the wrong way, so the ring folded onto the seam sliver and bounded the
+  poke-out patch instead of the cavity wall. `trimmed_collapsed_period_step`
+  keeps that step, the cone ring is `n=365 twice_area=+17.887450558`, and the
+  lane reports `30 cases | 30 passed | 561 assertions`.
+- Mass now agrees with the independent analytic reference to `3.1e-6` on the
+  difference and `1.8e-5` on the intersection. The tests pin those analytic
+  values at `1e-4` and keep `curved_solid_volume` as a `1e-3` cross-check, because
+  the two integrators differ by `5.5e-4` on the small body and the original
+  `1e-7` mass-vs-curved bound was unreachable in principle.
+
+Tasks 3 and 4 are **not** delivered here. The Part 2 mesher was written and
+validated (a constrained-Delaunay mesher in `include/geom/brep/trimmed_cdt.hpp`,
+685- and 681-triangle exact-area meshes of the holed wall and the cone chart),
+but wiring it into `tessellate` exposed a different blocker than this plan
+assumed: the tessellator builds the cone chart's window ring with its collapsed
+apex row merged, so the ring wraps the chart and is not a simple polygon. That
+work, plus the refinement convergence and watertightness it needs, is scoped in
+`docs/superpowers/specs/2026-12-07-m4d7b-periodic-trim-windows-design.md`
+(M4d-7b). The M4d-7 Task 3/4 text above stays as the record of what was planned.

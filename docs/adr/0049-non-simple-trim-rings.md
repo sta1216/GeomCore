@@ -83,3 +83,30 @@ non-simple one.
   (splitting the ring along the contact, a chart band with an explicit hole per
   branch, or a boundary-first arrangement) must keep the M4d-5e pcurve
   invariants: both bodies of a cut edge keep one shared parameterisation.
+## Update (2026-12-07): where the deferred half actually stands
+
+M4d-7 delivered the mass half and corrected this record:
+
+- The 19.5% mass residual was not a mis-signed piece and not the integration
+  step floor. `trimmed_build_ring` unwrapped a loop vertex across the cone's
+  collapsed apex row, where the whole-period tie in `trimmed_unwrap_u` rounds the
+  wrong way, so the trim ring folded onto the seam sliver: it bounded the
+  poke-out patch instead of the cavity wall. `trimmed_collapsed_period_step`
+  preserves the step, and the three bodies now weigh `11.943078304435467`,
+  `0.75528732779898622` and `12.764081183345537` against the independent
+  analytic `11.943115325352016`, `0.755273655030611` and `12.764118205490149`.
+- The "non-simple ring" this ADR records for the difference and intersection
+  bodies was an artifact of that fold, so the ring-splitting capability is a
+  guard rather than the fix. It stays because a genuinely pinched ring can still
+  reach the mass path.
+- Acceptance is the analytic reference at `1e-4`, with
+  `detail::curved_solid_volume` as a `1e-3` cross-check, because the two
+  integrators agree only to `5.5e-4` on the small intersection body. The design's
+  original `1e-7` mass-vs-curved bound was unreachable in principle.
+- The trimmed-face **mesher** is still deferred, and the reason is narrower than
+  this ADR states: a constrained-Delaunay mesher now meshes the holed wall and
+  the cone chart exactly, but the tessellator hands it a cone-chart ring whose
+  collapsed apex row has merged both seam copies, so the ring wraps the chart and
+  is not a simple polygon. The refinement-convergence gap remains too. Both are
+  scoped in
+  `docs/superpowers/specs/2026-12-07-m4d7b-periodic-trim-windows-design.md`.
