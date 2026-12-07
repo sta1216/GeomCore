@@ -93,6 +93,7 @@ set(GEOM_TEST_SOURCES
   unit/brep_split_solid_test.cpp
   unit/brep_mesh_inside_test.cpp
   unit/trimmed_domain_test.cpp
+  unit/trimmed_cdt_test.cpp
   unit/tessellate_trimmed_test.cpp
   unit/chamfer_test.cpp
   unit/fillet_test.cpp
