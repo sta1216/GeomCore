@@ -576,6 +576,40 @@ TEST_CASE("trimmed domain: a star with a hole keeps the domain area") {
                         std::fabs(geom::signed_area2(ring_hole.points))));
 }
 
+TEST_CASE("trimmed domain: a ring that crosses itself splits into simple pieces") {
+  // ADR-0049: the cone-cut cap's trim ring overlaps itself along a zero-width
+  // tangency, which in uv means the ring's closing edge properly crosses the cut
+  // curve. A bowtie is the smallest witness: edge 0->1 crosses edge 2->3 at
+  // (1, 1). The split inserts that point after both crossed vertices, so the
+  // walk visits it twice and `trimmed_pinch_pieces` can cut the ring there.
+  const std::vector<geom::Point2d> ring{{0.0, 0.0}, {2.0, 2.0}, {2.0, 0.0}, {0.0, 2.0}};
+  const std::optional<std::vector<std::vector<geom::Point2d>>> pieces =
+      geom::detail::trimmed_split_self_intersections(ring);
+  REQUIRE(pieces.has_value());
+  REQUIRE(pieces->size() == 2u);
+  double signed_area = 0.0;
+  double magnitude = 0.0;
+  for (const std::vector<geom::Point2d>& piece : *pieces) {
+    CHECK(piece.size() == 3u);
+    signed_area += geom::signed_area2(piece);
+    magnitude += std::fabs(geom::signed_area2(piece));
+  }
+  // The pieces are the two halves of the crossing, with opposite windings: their
+  // signed areas cancel exactly and each has area 1.
+  CHECK(std::fabs(signed_area) <= 1e-12);
+  CHECK(magnitude == doctest::Approx(2.0).epsilon(1e-12));
+}
+
+TEST_CASE("trimmed domain: a simple ring is not split") {
+  const std::vector<geom::Point2d> ring{{0.0, 0.0}, {1.0, 0.0}, {1.0, 1.0}, {0.0, 1.0}};
+  const std::optional<std::vector<std::vector<geom::Point2d>>> pieces =
+      geom::detail::trimmed_split_self_intersections(ring);
+  REQUIRE(pieces.has_value());
+  REQUIRE(pieces->size() == 1u);
+  CHECK((*pieces)[0].size() == 4u);
+  CHECK(geom::signed_area2((*pieces)[0]) == doctest::Approx(1.0).epsilon(1e-12));
+}
+
 TEST_CASE("trimmed domain: the monotone kernel triangulates without the ear fallback") {
   geom::Polygon2d polygon;
   polygon.ring_starts = {0u, 6u};

@@ -165,6 +165,45 @@ TEST_CASE("nurbs cone boolean: the union adds both") {
   CHECK(relative_gap(volume_of(united.value()), expected) <= 1e-9);
 }
 
+TEST_CASE("nurbs cone boolean: the difference weighs") {
+  // ADR-0049: the difference body's cone-cut cap carries a trim ring that
+  // overlaps itself along a tangency, so `mass_properties` refused it outright
+  // (`triangulate_trimmed_domain: triangulation failed`). M4d-7 splits the ring
+  // at its proper crossing, which makes the domain simple again and lets the
+  // parametric quadrature produce the body's own volume.
+  const geom::Brep prism = section_prism(3.0, kTolerance);
+  const geom::Brep cone = cone_cutter();
+  const geom::Result<geom::Brep> difference =
+      boolean(prism, cone, geom::SolidBooleanOp::difference, kTolerance);
+  REQUIRE(difference.has_value());
+  REQUIRE(geom::validate_topology(difference.value()).ok());
+  const geom::Result<geom::MassProperties> mass =
+      geom::mass_properties(difference.value(), geom::MassPropertiesOptions{});
+  REQUIRE(mass.has_value());
+  CHECK(relative_gap(mass.value().volume, volume_of(difference.value())) <= 1e-7);
+}
+
+TEST_CASE("nurbs cone boolean: the intersection weighs its own volume") {
+  const geom::Brep prism = section_prism(3.0, kTolerance);
+  const geom::Brep cone = cone_cutter();
+  const geom::Result<geom::Brep> difference =
+      boolean(prism, cone, geom::SolidBooleanOp::difference, kTolerance);
+  const geom::Result<geom::Brep> intersection =
+      boolean(prism, cone, geom::SolidBooleanOp::intersection, kTolerance);
+  REQUIRE(difference.has_value());
+  REQUIRE(intersection.has_value());
+  REQUIRE(geom::validate_topology(intersection.value()).ok());
+  const geom::Result<geom::MassProperties> mass =
+      geom::mass_properties(intersection.value(), geom::MassPropertiesOptions{});
+  REQUIRE(mass.has_value());
+  CHECK(relative_gap(mass.value().volume, volume_of(intersection.value())) <= 1e-7);
+  // And the two weighed bodies partition the prism: difference + intersection.
+  const geom::Result<geom::MassProperties> remainder =
+      geom::mass_properties(difference.value(), geom::MassPropertiesOptions{});
+  REQUIRE(remainder.has_value());
+  CHECK(relative_gap(mass.value().volume + remainder.value().volume, volume_of(prism)) <= 1e-7);
+}
+
 TEST_CASE("nurbs cone boolean: the mesh and the weight are still deferred") {
   // M4d-6 delivered the pinched-ring normalisation and the monotone-decomposition
   // kernel, but the trimmed-face mesher is still deferred: the holed wall fans
