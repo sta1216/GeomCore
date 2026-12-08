@@ -155,10 +155,19 @@ and every face is oriented correctly. Not one vertex is welded twice and every
 open edge ends at positions that exist once. All 324 bad edges sit on the cap's
 plane `z = 0.6`, where the cap meets the wall patch and the cone, and every one
 of them is covered by a triangle of the neighbouring group: the seam is sewn at
-the corner vertices and not between them. The open edges are T-junctions from
-two different sampling densities on one shared curve, not a weld or a duplicate
-face, so Part C's first task is to make both sides read the same samples
-(`tessellate_edge_positions`) instead of one re-sampling its pcurve.
+the corner vertices and not between them.
+
+Measured with one shared `TessellateState` (the real path), the two sides already
+share `673` of the wall's `693` sample ids, so this is not a welding problem: the
+wall's ring carries `17` cut-curve samples the cap never gets, and a run the cap
+chords as `(a, b)` is `(a, m, b)` on the wall. The two sides draw one curve from
+two sources - the cut curve at the boolean's `1e-5` sampling, the real coedges
+through `tessellate_edge_positions` at the current deflection (`676` samples at
+`5e-1`, `707` at `1e-3`) - so the seam agrees at the corners and disagrees
+between them. Part C's first task is therefore to give the cut run one source:
+snap a cut sample onto a pool position within a weld tolerance and drop it
+otherwise, or build the cut run from the edge samples it lies on, or split the
+longer chord at the neighbouring vertex. None of those touch the mesher.
 
 One mechanism is confirmed. `constrained` is built from consecutive ring
 samples (`include/geom/brep/tessellate.hpp`, the `add_ring_uvs` lambda), but the
