@@ -280,3 +280,21 @@ which is the measurement that pointed here.
 - Sphere and torus cutters (the pole case is covered by Part A's mechanism but
   has no test fixture yet); NURBS x NURBS trims; closed cut chains; rings that
   span more than one period; mesh quality beyond the deflection bound.
+
+### Measured per-face charts (2026-12-08)
+
+Projecting every face's ring in its own chart with its own real tolerance:
+
+- wall (NURBS patch): `n=693 area=0.1175 crossings=0 bbox=[0.0268,0.9732]x[0.2,0.4024]`
+  - a simple closed curve strictly inside the patch, so the trimmed region is
+  the patch minus the island, and the mesher currently triangulates the island
+  (698 triangles for a 693-gon, seven of them overlapping).
+- cap (plane): `n=676 area=1.07563 crossings=0` - the ring is the domain.
+- cone: `n=28 area=1.66057 crossings=3 bbox=[-3.0245,3.1191]x[0,1.6]` - the
+  intersection body's chart window ring still crosses itself, so Part A fixed
+  the difference and union charts but not this one.
+
+The window rule therefore needs one more constraint the earlier text did not
+have: the window's samples must equal the samples the neighbouring faces take
+on the same shell edges (they come from `tessellate_edge_positions`), or the
+fix trades one open edge for another. Four invented corners are not enough.
