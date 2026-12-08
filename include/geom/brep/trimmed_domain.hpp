@@ -53,6 +53,12 @@ inline constexpr double kTrimmedTolerance = 1e-12;
 // scaled by the circle radius.
 inline constexpr double kTrimmedArcMergeTolerance = 1e-9;
 
+// Above this many vertices the monotone decomposer is not worth its cost: it
+// shaves one ear per split, so a non-convex ring costs about n^3 (measured
+// 2026-12-08: 1 ms at 640 vertices, 39 s at 800, no return at 3508). Above the
+// gate the ear clipper is the scalable path (3508 vertices in 3.8 s).
+inline constexpr std::size_t kTrimmedMonotoneMaxVertices = 512u;
+
 inline bool trimmed_point_finite(const Point2d& p) noexcept {
   return std::isfinite(p[0]) && std::isfinite(p[1]);
 }
@@ -867,7 +873,10 @@ inline Result<TrimmedUvTriangulation> triangulate_trimmed_domain(
       return Error{status, "triangulate_trimmed_domain: polygon is invalid", 0u, 0u};
     }
 
-    const std::optional<Triangulation2> monotone = detail::triangulate_polygon2_monotone(polygon);
+    const std::optional<Triangulation2> monotone =
+        polygon.vertices.size() <= detail::kTrimmedMonotoneMaxVertices
+            ? detail::triangulate_polygon2_monotone(polygon)
+            : std::nullopt;
     const Triangulation2 triangulation = monotone ? *monotone : triangulate_polygon2(polygon);
     if (!triangulation.ok) {
       return Error{Errc::degenerate, "triangulate_trimmed_domain: triangulation failed", 0u, 0u};

@@ -7,9 +7,10 @@
 // polygon, which is exact but can only follow the boundary: every interior edge
 // is a chord of the ring, so a domain with a long trim curve produces slivers
 // along it and long interior triangles across the rest. This header meshes the
-// same domain through `cdt2` instead: the ring points are the fixed vertex set,
+// same domain through `cdt2` instead. The ring points are the fixed vertex set,
 // the ring segments are constraint edges, and interior Steiner points are added
-// in bounded rounds until the interior edge length is under `max_edge_uv`.
+// in bounded rounds as midpoints of interior edges that are still longer than
+// `max_edge_uv`.
 //
 // Two invariants keep the result usable by the trimmed face mesher:
 //
@@ -18,9 +19,8 @@
 //     that prefix by index, so a welded ring vertex must not be dropped here.
 //   * A constraint edge is never split by a Steiner point. The ring samples are
 //     the samples the neighbouring faces see; splitting one would break the
-//     shared-pcurve contract of M4d-5e. Every candidate Steiner point is
-//     therefore kept at least a quarter of its target length away from every
-//     ring segment.
+//     shared-pcurve contract of M4d-5e. Every Steiner point is therefore a
+//     midpoint of an interior edge, never of a ring chord.
 //
 // The caller keeps the ear-clip triangulator as the fallback: any error from
 // this path (a constraint the recovery cannot place, an exponent span, a point
@@ -30,10 +30,9 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <limits>
 #include <optional>
 #include <span>
-#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 #include <geom/primitives/point.hpp>
@@ -51,6 +50,10 @@ namespace detail {
 // what keeps a coarse request from allocating unboundedly.
 inline constexpr std::size_t kTrimmedCdtMaxPoints = 200000u;
 inline constexpr std::size_t kTrimmedCdtMaxTriangles = 2000000u;
+// Above this many ring samples the mesher is not worth its superlinear cost:
+// the caller's ear clipper tiles a 3508 point ring in 3.8 s and a planar face
+// needs no interior points to follow its surface.
+inline constexpr std::size_t kTrimmedCdtSizeGate = 1024u;
 // Refinement is batched: each round triangulates once with every point queued
 // by the round before, which is why a handful of rounds reaches a near-uniform
 // interior.
@@ -61,29 +64,6 @@ inline constexpr std::size_t kTrimmedCdtMaxTriangles = 2000000u;
 inline constexpr double kTrimmedCdtSliver = 1e-12;
 
 inline constexpr int kTrimmedCdtRounds = 6;
-
-// Circumcentre and circumradius of a triangle. Returns false when the triangle
-// is degenerate or the circumcircle is not representable as a finite double
-// pair, which is exactly when the refinement test cannot say anything.
-inline bool trimmed_cdt_circumcircle(const Point2d& a, const Point2d& b, const Point2d& c,
-                                     Point2d& centre, double& radius) noexcept {
-  const double d = 2.0 * (a[0] * (b[1] - c[1]) + b[0] * (c[1] - a[1]) + c[0] * (a[1] - b[1]));
-  if (!(std::fabs(d) > 1e-300)) return false;
-  const double aa = a[0] * a[0] + a[1] * a[1];
-  const double bb = b[0] * b[0] + b[1] * b[1];
-  const double cc = c[0] * c[0] + c[1] * c[1];
-  const double ux = (aa * (b[1] - c[1]) + bb * (c[1] - a[1]) + cc * (a[1] - b[1])) / d;
-  const double uy = (aa * (c[0] - b[0]) + bb * (a[0] - c[0]) + cc * (b[0] - a[0])) / d;
-  const double dx = a[0] - ux;
-  const double dy = a[1] - uy;
-  const double r2 = dx * dx + dy * dy;
-  if (!std::isfinite(ux) || !std::isfinite(uy) || !std::isfinite(r2) || !(r2 > 0.0)) {
-    return false;
-  }
-  centre = Point2d{ux, uy};
-  radius = std::sqrt(r2);
-  return true;
-}
 
 // True when `point` lies on the 3D segment `from`->`to`, strictly between the
 // ends. A sample of a straight trim run satisfies this exactly up to rounding;
@@ -122,39 +102,6 @@ inline bool trimmed_cdt_between(const Point2d& from, const Point2d& point,
   return ax * bx + ay * by > 0.0;
 }
 
-// Distance from `p` to the segment `a`-`b`. The ring guards use it to keep
-// Steiner points off the constraint edges.
-inline double trimmed_cdt_segment_distance(const Point2d& a, const Point2d& b,
-                                           const Point2d& p) noexcept {
-  const double dx = b[0] - a[0];
-  const double dy = b[1] - a[1];
-  const double length2 = dx * dx + dy * dy;
-  if (!(length2 > 0.0)) {
-    const double ex = p[0] - a[0];
-    const double ey = p[1] - a[1];
-    return std::sqrt(ex * ex + ey * ey);
-  }
-  double t = ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / length2;
-  t = t < 0.0 ? 0.0 : (t > 1.0 ? 1.0 : t);
-  const double ex = p[0] - (a[0] + t * dx);
-  const double ey = p[1] - (a[1] + t * dy);
-  return std::sqrt(ex * ex + ey * ey);
-}
-
-// Distance from `p` to the nearest ring segment.
-inline double trimmed_cdt_ring_distance(const std::vector<std::vector<Point2d>>& rings,
-                                        const Point2d& p) noexcept {
-  double best = std::numeric_limits<double>::infinity();
-  for (const std::vector<Point2d>& ring : rings) {
-    const std::size_t count = ring.size();
-    for (std::size_t i = 0; i < count; ++i) {
-      const double distance = trimmed_cdt_segment_distance(ring[i], ring[(i + 1u) % count], p);
-      if (distance < best) best = distance;
-    }
-  }
-  return best;
-}
-
 // Symbolic perturbation that puts the mesh input in general position.
 //
 // `cdt2` (through `delaunay2`) requires general position: it asserts when an
@@ -187,43 +134,6 @@ inline bool trimmed_cdt_in_domain(const std::vector<std::vector<Point2d>>& rings
   }
   return true;
 }
-
-// A hash grid over the Steiner points added so far. Two candidate points closer
-// than one cell cannot both be queued: the rounds are what makes the mesh
-// uniform, and a duplicate would only inflate the point set.
-class TrimmedCdtGrid {
- public:
-  explicit TrimmedCdtGrid(double cell) : cell_(cell > 0.0 ? cell : 1.0) {}
-
-  bool add(const Point2d& p) {
-    const std::int64_t ix = static_cast<std::int64_t>(std::floor(p[0] / cell_));
-    const std::int64_t iy = static_cast<std::int64_t>(std::floor(p[1] / cell_));
-    for (std::int64_t dx = -1; dx <= 1; ++dx) {
-      for (std::int64_t dy = -1; dy <= 1; ++dy) {
-        const auto it = cells_.find(trimmed_cdt_key(ix + dx, iy + dy));
-        if (it == cells_.end()) continue;
-        for (const std::uint32_t index : it->second) {
-          if (trimmed_points_close(points_[index], p)) return false;
-        }
-      }
-    }
-    const std::uint64_t key = trimmed_cdt_key(ix, iy);
-    const std::uint32_t index = static_cast<std::uint32_t>(points_.size());
-    points_.push_back(p);
-    cells_[key].push_back(index);
-    return true;
-  }
-
- private:
-  static std::uint64_t trimmed_cdt_key(std::int64_t x, std::int64_t y) noexcept {
-    return (static_cast<std::uint64_t>(x) * 0x9E3779B97F4A7C15ull) ^
-           (static_cast<std::uint64_t>(y) * 0xC2B2AE3D27D4EB4Full);
-  }
-
-  double cell_ = 1.0;
-  std::vector<Point2d> points_;
-  std::unordered_map<std::uint64_t, std::vector<std::uint32_t>> cells_;
-};
 
 // Triangulates the trimmed domain with constraint edges on every ring segment
 // and interior Steiner points down to `max_edge_uv`.
@@ -279,6 +189,15 @@ inline Result<TrimmedUvTriangulation> triangulate_trimmed_domain_cdt(
   if (result.points.size() > kTrimmedCdtMaxPoints) {
     return Error{Errc::numeric_failure, "trimmed_cdt: ring samples exceed the point limit", 0u,
                  static_cast<std::uint32_t>(kTrimmedCdtMaxPoints)};
+  }
+  // The CDT's cost is superlinear in the ring size (measured 2026-12-08: a 3508
+  // point ring had not returned after 240 s, while the ear clipper tiles the same
+  // ring in 3.8 s), and a planar cap does not need interior points to follow its
+  // surface. Above the gate the caller's ear-clip fallback is the scalable path,
+  // so refusing here is a routing decision, not a failure.
+  if (result.points.size() > kTrimmedCdtSizeGate) {
+    return Error{Errc::numeric_failure, "trimmed_cdt: the ring exceeds the mesher size gate", 0u,
+                 static_cast<std::uint32_t>(kTrimmedCdtSizeGate)};
   }
 
   // The triangulator is seeded from the convex hull of its input, and a hull
@@ -376,8 +295,26 @@ inline Result<TrimmedUvTriangulation> triangulate_trimmed_domain_cdt(
 
   const double target = std::isfinite(max_edge_uv) && max_edge_uv > 0.0 ? max_edge_uv : 0.0;
 
+  // A ring chord is a constraint edge and must never be bisected: the ring
+  // samples are the samples the neighbouring faces see (M4d-5e), so the
+  // refinement only splits edges the triangulation added.
+  const auto edge_key = [](std::uint32_t a, std::uint32_t b) {
+    const std::uint32_t low = a < b ? a : b;
+    const std::uint32_t high = a < b ? b : a;
+    return (static_cast<std::uint64_t>(low) << 32) | static_cast<std::uint64_t>(high);
+  };
+  std::unordered_set<std::uint64_t> constrained;
+
   std::vector<Point2d> cdt_points;
   std::vector<std::array<std::uint32_t, 3>> triangles;
+  // The kept triangles in `cdt2`'s own point indexing, so the refinement can
+  // read their edges and the constraint set without mapping back through the
+  // ring's pool positions.
+  std::vector<std::array<std::uint32_t, 3>> mesh_triangles;
+
+  for (const CdtConstraint& constraint : constraints) {
+    constrained.insert(edge_key(constraint.a, constraint.b));
+  }
   for (int round = 0; round <= kTrimmedCdtRounds; ++round) {
     // The mesh input is perturbed, the geometry is not: see
     // `trimmed_cdt_perturb`. The copy is rebuilt every round because the round
@@ -398,6 +335,7 @@ inline Result<TrimmedUvTriangulation> triangulate_trimmed_domain_cdt(
     // therefore exact, and it reads the unperturbed points because the perturbed
     // ones only exist to decide ties inside `cdt2`.
     triangles.clear();
+    mesh_triangles.clear();
     triangles.reserve(mesh.value().triangles.size());
     for (const std::array<std::uint32_t, 3>& triangle : mesh.value().triangles) {
       const Point2d& a = pristine_points[triangle[0]];
@@ -418,6 +356,7 @@ inline Result<TrimmedUvTriangulation> triangulate_trimmed_domain_cdt(
       if (!trimmed_cdt_in_domain(rings, outer_index, centroid)) continue;
       triangles.push_back(
           {mesh_index[triangle[0]], mesh_index[triangle[1]], mesh_index[triangle[2]]});
+      mesh_triangles.push_back(triangle);
     }
     if (triangles.empty()) {
       return Error{Errc::numeric_failure, "trimmed_cdt: the domain covered no triangle", 0u, 0u};
@@ -428,23 +367,40 @@ inline Result<TrimmedUvTriangulation> triangulate_trimmed_domain_cdt(
     }
     if (!(target > 0.0) || round == kTrimmedCdtRounds) break;
 
-    // Queue one Steiner point per triangle whose circumcircle is larger than
-    // the target and whose circumcentre is a safe interior point: inside the
-    // domain and far enough from every ring segment that it cannot land on one.
-    TrimmedCdtGrid grid(target / 8.0);
+    // Bisect the longest interior edge of every triangle that is still larger
+    // than the target. A ring chord is never bisected. The circumcentre is the
+    // wrong operator here: a thin triangle's circumcentre lies far outside it, so
+    // splitting there makes two thin triangles and each round doubles the count
+    // (measured: 81 * n triangles for every ring density, median triangle five
+    // thousandths wide and 0.063 long).
+    std::unordered_set<std::uint64_t> split;
     std::vector<Point2d> queued;
-    for (const std::array<std::uint32_t, 3>& triangle : triangles) {
-      Point2d centre{};
-      double radius = 0.0;
-      if (!trimmed_cdt_circumcircle(result.points[triangle[0]], result.points[triangle[1]],
-                                    result.points[triangle[2]], centre, radius)) {
-        continue;
+    for (const std::array<std::uint32_t, 3>& triangle : mesh_triangles) {
+      std::uint32_t longest_a = 0u;
+      std::uint32_t longest_b = 0u;
+      double longest_length = 0.0;
+      bool found = false;
+      for (int k = 0; k < 3; ++k) {
+        const std::uint32_t a = triangle[k];
+        const std::uint32_t b = triangle[(k + 1) % 3];
+        if (constrained.count(edge_key(a, b)) != 0u) continue;
+        const Point2d& p = pristine_points[a];
+        const Point2d& q = pristine_points[b];
+        const double length = std::hypot(q[0] - p[0], q[1] - p[1]);
+        if (!found || length > longest_length) {
+          found = true;
+          longest_length = length;
+          longest_a = a;
+          longest_b = b;
+        }
       }
-      if (!(radius > 0.5 * target)) continue;
-      if (!trimmed_cdt_in_domain(rings, outer_index, centre)) continue;
-      if (!(trimmed_cdt_ring_distance(rings, centre) >= 0.25 * target)) continue;
-      if (!grid.add(centre)) continue;
-      queued.push_back(centre);
+      if (!found || !(longest_length > target)) continue;
+      if (!split.insert(edge_key(longest_a, longest_b)).second) continue;
+      const Point2d& p = pristine_points[longest_a];
+      const Point2d& q = pristine_points[longest_b];
+      const Point2d midpoint{0.5 * (p[0] + q[0]), 0.5 * (p[1] + q[1])};
+      if (!trimmed_cdt_in_domain(rings, outer_index, midpoint)) continue;
+      queued.push_back(midpoint);
     }
     if (queued.empty()) break;
     if (mesh_points.size() + queued.size() > kTrimmedCdtMaxPoints) {
