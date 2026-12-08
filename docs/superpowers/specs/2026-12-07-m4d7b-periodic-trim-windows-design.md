@@ -1,7 +1,8 @@
 # M4d-7b: periodic trim windows and the mesher's convergence - design
 
-Status: proposed (2026-12-07). Predecessors: M4d-7 Tasks 1-2 (delivered),
-M4d-6 (trimmed curved-face mesher, partially delivered), ADR-0049.
+Status: proposed (2026-12-07); Part C split to M4d-7c (2026-12-08).
+Predecessors: M4d-7 Tasks 1-2 (delivered), M4d-6 (trimmed curved-face mesher,
+partially delivered), ADR-0049.
 
 ## Intent
 
@@ -189,6 +190,24 @@ once in a closed trimmed triangulation is on its boundary, whatever the ring
 says) is the candidate fix and is necessary, but it was measured on its own and
 did not make the bodies mesh, so it lands together with the watertightness work
 rather than before it.
+
+### Part C splits into M4d-7c (2026-12-08)
+
+The convergence work stops on cost, not on geometry: the difference body's cap
+rings carry 3508 samples from the teardrop section (they may not be dropped,
+they are the shared wireframe), the monotone decomposer in
+`trimmed_monotone.hpp` costs 0.001 s at n=640 and 39.1 s at n=800 (508 s of CPU
+at n=3508 without finishing), and the CDT over-refines a 200-point unit disc at
+`h=0.1` to 16200 triangles and 8201 points where about 725 are due. The ear
+clipper alone tiles the 3508-point ring in 3.844 s with a 6.8e-7 area error, so
+the ring is sound and only the paths are slow.
+
+Those numbers, the size gate, the h-targeted refinement and the acceptance
+budgets are the subject of
+`docs/superpowers/specs/2026-12-08-m4d7c-trimmed-mesh-scale-design.md`. What
+stays here is delivered: Parts A and B, the sliver rule, the unperturbed-point
+filter, and the mass numbers. Task 4 of this spec (Part C) and Task 5's flip of
+the deferred case move to M4d-7c.
 
 
 ## Rejected alternatives
