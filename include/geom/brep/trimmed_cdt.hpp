@@ -35,6 +35,8 @@
 #include <span>
 #include <unordered_map>
 #include <utility>
+
+#include <geom/primitives/point.hpp>
 #include <vector>
 
 #include <geom/brep/trimmed_domain.hpp>
@@ -75,6 +77,31 @@ inline bool trimmed_cdt_circumcircle(const Point2d& a, const Point2d& b, const P
   centre = Point2d{ux, uy};
   radius = std::sqrt(r2);
   return true;
+}
+
+// True when `point` lies on the 3D segment `from`->`to`, strictly between the
+// ends. A sample of a straight trim run satisfies this exactly up to rounding;
+// a sample that is straight in the face's uv plane but curved in space does not,
+// and such a sample must stay a mesh vertex: the neighbouring face of the same
+// 3D curve may see it as curved too, and a chord that one side collapses while
+// the other keeps is a T-junction along a shared edge.
+inline bool trimmed_cdt_on_segment3(const Point3d& from, const Point3d& point,
+                                    const Point3d& to) noexcept {
+  const double ax = to[0] - from[0];
+  const double ay = to[1] - from[1];
+  const double az = to[2] - from[2];
+  const double length_square = ax * ax + ay * ay + az * az;
+  if (!(length_square > 0.0)) return false;
+  const double px = point[0] - from[0];
+  const double py = point[1] - from[1];
+  const double pz = point[2] - from[2];
+  const double along = (px * ax + py * ay + pz * az) / length_square;
+  if (!(along > 0.0 && along < 1.0)) return false;
+  const double dx = px - along * ax;
+  const double dy = py - along * ay;
+  const double dz = pz - along * az;
+  const double tolerance = 1e-12 * std::sqrt(length_square);
+  return dx * dx + dy * dy + dz * dz <= tolerance * tolerance;
 }
 
 // True when `point` lies strictly between `from` and `to` along their common
@@ -198,8 +225,16 @@ class TrimmedCdtGrid {
 // `max_edge_uv` is a length in the face's uv plane; a non-positive value meshes
 // the ring without interior refinement, which is what a caller that only needs a
 // valid topology asks for.
+//
+// `ring_points` is the 3D position of every ring sample, in the same order as
+// `result.points` (the caller's pool prefix). It decides which samples a
+// straight run may drop: dropping is only allowed when the sample is collinear
+// with its neighbours in SPACE, because uv collinearity is a property of one
+// face's chart and two faces of the same 3D edge can disagree about it. An empty
+// span falls back to the uv test.
 inline Result<TrimmedUvTriangulation> triangulate_trimmed_domain_cdt(
-    std::span<const TrimmedBoundary> boundaries, double max_edge_uv) {
+    std::span<const TrimmedBoundary> boundaries, double max_edge_uv,
+    std::span<const Point3d> ring_points = {}) {
   std::size_t outer_index = boundaries.size();
   std::size_t outer_count = 0;
   for (std::size_t i = 0; i < boundaries.size(); ++i) {
@@ -251,19 +286,30 @@ inline Result<TrimmedUvTriangulation> triangulate_trimmed_domain_cdt(
   std::vector<std::uint32_t> mesh_index;  // mesh point index -> pool index
   std::vector<std::vector<std::uint32_t>> mesh_ring;  // per ring, mesh-point indices
   mesh_ring.reserve(rings.size());
+  const bool has_ring_points = ring_points.size() == result.points.size();
   std::size_t pool_base = 0;
   for (const std::vector<Point2d>& ring : rings) {
     const std::size_t count = ring.size();
-    const auto redundant = [&](std::size_t i) {
-      const Point2d& prev = ring[(i + count - 1u) % count];
-      const Point2d& point = ring[i];
-      const Point2d& next = ring[(i + 1u) % count];
-      return sign_orient2d(prev[0], prev[1], point[0], point[1], next[0], next[1]) == 0 &&
-             trimmed_cdt_between(prev, point, next);
+    // A sample is droppable when it lies strictly between its two neighbours
+    // both in uv and, when the caller supplied positions, in space. The second
+    // test is what keeps a run that only looks straight in this chart: the
+    // neighbouring face of the same edge would keep those samples, and a chord
+    // that one side collapses while the other keeps is a T-junction.
+    const auto droppable = [&](std::size_t prev, std::size_t point, std::size_t next) {
+      const Point2d& from = ring[prev];
+      const Point2d& at = ring[point];
+      const Point2d& to = ring[next];
+      if (sign_orient2d(from[0], from[1], at[0], at[1], to[0], to[1]) != 0 ||
+          !trimmed_cdt_between(from, at, to)) {
+        return false;
+      }
+      if (!has_ring_points) return true;
+      return trimmed_cdt_on_segment3(ring_points[pool_base + prev], ring_points[pool_base + point],
+                                     ring_points[pool_base + next]);
     };
     std::size_t start = count;
     for (std::size_t i = 0; i < count; ++i) {
-      if (!redundant(i)) {
+      if (!droppable((i + count - 1u) % count, i, (i + 1u) % count)) {
         start = i;
         break;
       }
@@ -277,11 +323,7 @@ inline Result<TrimmedUvTriangulation> triangulate_trimmed_domain_cdt(
     std::size_t cursor = (start + 1u) % count;
     while (cursor != start) {
       const std::size_t next = (cursor + 1u) % count;
-      const Point2d& from = ring[previous];
-      const Point2d& point = ring[cursor];
-      const Point2d& to = ring[next];
-      if (sign_orient2d(from[0], from[1], point[0], point[1], to[0], to[1]) == 0 &&
-          trimmed_cdt_between(from, point, to)) {
+      if (droppable(previous, cursor, next)) {
         cursor = next;
         continue;
       }

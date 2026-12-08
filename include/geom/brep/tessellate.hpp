@@ -1350,8 +1350,16 @@ tessellate_trimmed_polygon_triangles(std::vector<TessellateTrimmedRing> rings,
   }
   std::optional<TrimmedUvTriangulation> triangulation;
   if (interior_edge >= 0.0) {
+    // The samples' 3D positions, in the same order as the mesher's pool prefix:
+    // the mesher may only drop a sample that is collinear with its neighbours in
+    // SPACE, so that both faces of a shared edge collapse the same run.
+    std::vector<Point3d> ring_points;
+    ring_points.reserve(positions.size());
+    for (const std::uint32_t position : positions) {
+      ring_points.push_back(state.mesh.positions[position]);
+    }
     Result<TrimmedUvTriangulation> cdt =
-        detail::triangulate_trimmed_domain_cdt(boundaries, interior_edge);
+        detail::triangulate_trimmed_domain_cdt(boundaries, interior_edge, ring_points);
     if (cdt.has_value()) triangulation = std::move(cdt.value());
   }
   if (!triangulation.has_value()) {
