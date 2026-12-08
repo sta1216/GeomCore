@@ -275,6 +275,50 @@ filter was tried instead of the centroid test and changed nothing on this face
 (the island is simply connected, so both filters keep the same triangles),
 which is the measurement that pointed here.
 
+
+### The doubled chords were slivers, and the hull filter never ran (2026-12-08)
+
+The nine doubled boundary chords on the wall of the intersection body were not
+pocket triangles: they were the edges of a fan of slivers along the seam row,
+whose samples are collinear in the patch chart (all at `v = 0.2`) but curved in
+space (an arc at `z = 0.6000`). Such a triangle passes the orientation test with
+an area around `1e-20` once the mesh points are symbolically perturbed, so the
+wall mesh had 698 triangles for a 693-gon that admits 691, and each chord of the
+row was used twice.
+
+The domain filter now reads unperturbed geometry (`pristine_points`, kept in step
+with `mesh_points`) and drops a triangle whose height is under
+`kTrimmedCdtSliver` of its own longest edge. The perturbation is left with its
+one honest job: deciding a cocircular tie inside `cdt2`.
+
+The hull-side filter that was supposed to remove pocket triangles never fired: a
+counter showed it kept 0 of 759, 674 and 49 triangles, and the function always
+fell through to the centroid test. Its premise fails on a convex ring, whose
+chords are its own hull edges, so the flood seeds every boundary triangle and
+covers the whole mesh. It was reverted rather than kept as dead code.
+
+Measured after the change:
+
+- `probe_mesh`: wall `693 samples -> 691 triangles` (exactly `n - 2`), cap
+  `676 -> 674`, cone `28 -> 26`, every one with `ring_area == mesh_area` and no
+  ring sample missing from the mesh.
+- `probe_weld` on the intersection body at `5e-1`: `1560 triangles`,
+  `782 positions`, `open edges: 0`, `non-manifold: 0` (19 open after the 3D drop,
+  324 before it).
+- `probe_tess` at `5e-1`: the intersection body now meshes (`ok tris=1560
+  open=0`); the difference still stops in the ear-clip fallback
+  (`triangulate_trimmed_domain: triangulation failed`) and the union on a planar
+  face (`tessellate: planar face triangulation failed`); at `1e-3` the
+  intersection stops in refinement (`budget is exhausted`) and the union in the
+  sag check (`does not follow the surface`).
+
+Known and open: an eleven-gon whose bottom row is exactly collinear triangulates
+into nine triangles that cover its square twice (`1.0` of area for a `0.5`
+square). The cone lane does not contain such a ring today, so this is a latent
+defect rather than a live one; the first step for whoever takes it is to print
+that triangulation and decide whether constraint recovery or the centroid filter
+is at fault.
+
 ## Out of scope
 
 - Sphere and torus cutters (the pole case is covered by Part A's mechanism but
