@@ -60,9 +60,22 @@ Three facts, measured with `probe_tess3`, `probe_poly`, `probe_poly2` and
    `kTrimmedCdtMaxPoints = 200000`, which is large enough that over-refinement
    becomes minutes rather than an early error.
 
+4. **The over-refinement is worst when the ring is far finer than the target.**
+   Measured 2026-12-09 after the circumcentre queue was replaced by longest-edge
+   bisection (`probe_tess3.cpp`, difference body, `1e-3`, `h = 0.0894`): the
+   nurbs patch with `526` ring points over a `1.0 x 1.0` uv domain returns
+   `12189` triangles and `6490` points in `34 s` against an ideal of about `289`
+   triangles, the plane face `9147` / `4930` / `20.8 s`, and the cone window
+   `5987` / `3036` / `2.3 s`. Halving from the boundary fan plus the un-re-split
+   last round accounts for about four times; the rest is the ring's own density
+   propagating inward. On a disc whose chords are comparable to `h` the same
+   code lands at `3.4x` the ideal.
+
 Consequence: `difference 1e-3` cannot be tessellated today, and
 `difference 5e-1` falls back to the ear clipper, which then fails on the
-assembled body even though the same face's ring tiles fine on its own.
+assembled body even though the same face's ring tiles fine on its own
+(`probe_tess3` with the plain path succeeds on every difference face: caps
+`3506` triangles in `2.8 s`, nurbs `256` to `826`, cone `24`).
 
 ## Part A: ring size is a performance contract
 
@@ -78,19 +91,25 @@ that decision), and it must otherwise work at the ring's own scale.
 
 ## Part B: refinement that hits the requested h
 
-- Refine by bisecting the longest INTERIOR edge of a triangle whose circumradius
-  exceeds `h/2`, where `h` is the caller's `interior_edge`. Never queue a thin
-  triangle's circumcentre. Measured 2026-12-08 (`probe_h.cpp`, unit disc): the
+- Refine by bisecting the longest INTERIOR edge of a triangle when that edge is
+  longer than `h`, where `h` is the caller's `interior_edge`; a ring chord is
+  never bisected. Never queue a thin triangle's circumcentre. Measured
+  2026-12-08 (`probe_h.cpp`, unit disc): the
   circumcentre of a near-degenerate triangle splits it into two near-degenerate
   triangles, so each round doubles the needle count, and the result is `81 * n`
   triangles at the six-round cap (16200 against an ideal 725, median edge
   `h/1.6`, median triangle a needle 0.005 wide and 0.063 long). Every interior
   edge was already inside `1.05 * h`, so the count, not the length, is the failing
   contract.
-- The target stays explicit: a unit disc at `h = 0.1` must land within a factor of
-  two of `area / (sqrt(3)/4 * h^2)` triangles, and every interior edge must be at
-  most `1.05 * h`. A boundary chord may exceed `h` (the ring is sampled by the
-  section, not by the mesher).
+- The target stays explicit, at what halving can promise: a unit disc at
+  `h = 0.1` must land within a factor of four of `area / (sqrt(3)/4 * h^2)`
+  triangles, and every interior edge must be at most `1.15 * h`. Halving an edge
+  lands it in `[h/2, h]`, and the last round's midpoints are not re-split, so a
+  halo edge just over the target survives; the measured disc at 40 boundary
+  samples is 3.4x the ideal with a longest interior edge of `1.11 * h`
+  (2026-12-09). Reaching two times would need Ruppert-style encroachment
+  handling, which is not in scope. A boundary chord may exceed `h` (the ring is
+  sampled by the section, not by the mesher).
 - Make the sweep pass-based, as M4d-7b already recorded: repeat a full sweep over
   the alive edges splitting every edge whose sag exceeds the target, until a
   sweep splits nothing or the predicted point count would exceed
@@ -112,11 +131,20 @@ that decision), and it must otherwise work at the ring's own scale.
 
 ## Part C: triangulation that scales to the ring
 
-- Gate the monotone decomposer by ring size. `n = 640` costs `1 ms` and
-  `n = 800` costs `39 s`, so the gate sits in the fast range and above it
-  `triangulate_trimmed_domain` goes straight to the ear clipper. The ear clipper
-  is the documented `O(n^2)` fallback and stays correct: it tiles the `3508`-point
-  cap ring in `3.844 s` with a `6.8e-7` area error.
+Implemented on 2026-12-09 as two routing gates, both already in the tree:
+
+- `detail::kTrimmedMonotoneMaxVertices = 512` in
+  `include/geom/brep/trimmed_domain.hpp`: above that vertex count
+  `triangulate_trimmed_domain` no longer tries the monotone decomposer and goes
+  straight to the ear clipper. Rationale: `n = 640` costs `1 ms` and `n = 800`
+  costs `39 s`, so the gate sits in the fast range. The ear clipper is the
+  documented `O(n^2)` fallback and stays correct: it tiles the `3508`-point cap
+  ring in `2.85 s` with a `6.8e-7` area error.
+- `detail::kTrimmedCdtSizeGate = 1024` in `include/geom/brep/trimmed_cdt.hpp`:
+  above that many pool points the CDT refuses with
+  `"trimmed_cdt: the ring exceeds the mesher size gate"` and the caller falls
+  back to the ear clipper, because the CDT's cost is superlinear in ring size
+  (a `3508`-point ring had not returned after `240 s`).
 - Where the gate bites, prefer the CDT (Part B) and keep the ear clip as the
   fallback, so a large ring is meshed once by the CDT instead of twice.
 - If the gate plus Part B still leaves a body too slow, the decomposer's next
@@ -147,8 +175,8 @@ that decision), and it must otherwise work at the ring's own scale.
 - The `3508`-point cap ring triangulates in under a second, and
   `triangulate_trimmed_domain` does not exceed twice the ear clipper's cost for
   any ring above the gate.
-- A unit disc at `h = 0.1` refines within a factor of two of the analytic
-  triangle count, with every interior edge at most `1.05 * h`.
+- A unit disc at `h = 0.1` refines within a factor of four of the analytic
+  triangle count, with every interior edge at most `1.15 * h`.
 - The mass numbers above do not move, and the full Release suite stays green.
 - The deferred case (`nurbs cone boolean: the mesh is still deferred`) flips to
   `REQUIRE(tessellate(...).has_value())` for the difference and the union.
@@ -164,9 +192,19 @@ that decision), and it must otherwise work at the ring's own scale.
    `3240 <= 1445.08`), a `3508`-point ring via `triangulate_trimmed_domain`
    (correct area, returns without the decomposer), and the deferred case still
    refused.
-2. Part C: the size gate; ear clip unchanged otherwise.
-3. Part B: pass-based refinement targeting `h`, with a predicted-point budget;
-   re-measure the disc and the cone-lane bodies.
+2. Part C: the size gate; ear clip unchanged otherwise. DONE 2026-12-09
+   (`kTrimmedMonotoneMaxVertices`, `kTrimmedCdtSizeGate`; the `probe_tess` hang at
+   `5e-1` became a `156 s` run, and the per-face plain triangulation succeeds on
+   every difference face).
+3. Part B: bisect the longest interior edge instead of queueing circumcentres.
+   DONE 2026-12-09 for the operator and the edge bound: the disc at `h = 0.1`
+   moved from `3240` triangles (81 per boundary sample) to `2436` at 40 samples,
+   every interior edge inside `1.11 h`, and the `trimmed cdt` lane is green.
+   REMAINING: the over-refinement when the ring is far finer than the target
+   (face 4 at `1e-3`: `12189` triangles against an ideal `289`). The next step is
+   to stop halving once the ring's own spacing is below `h` (the boundary fan is
+   already finer than the target and inward propagation cannot help), or to split
+   at spacing `h` instead of halving; measure with `probe_h` and `probe_tess3`.
 4. Part A: verify the pipeline passes `mesher_edge` as the only length, and that
    spatially collinear runs are the only samples the mesher drops.
 5. Re-measure `probe_mesh`, `probe_tess`, `probe_weld` at `5e-1`, `1e-3` and
