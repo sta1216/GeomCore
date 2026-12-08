@@ -298,3 +298,18 @@ The window rule therefore needs one more constraint the earlier text did not
 have: the window's samples must equal the samples the neighbouring faces take
 on the same shell edges (they come from `tessellate_edge_positions`), or the
 fix trades one open edge for another. Four invented corners are not enough.
+### Correction: the wall's ring is the band, not an island (2026-12-08)
+
+The side patch spans the whole prism side in `v` (`[0, 1]` over `z` in
+`[0, 3]`), so the ring's `v` in `[0.200000, 0.402385]` is the band between
+`z = 0.6000` and `z = 1.2072` and its `u` in `[0.026831, 0.973169]` is the two
+vertical side edges: the ring is the band's own boundary and no window rule
+applies to this face. The open edges come from the triangle count instead - a
+693-gon has 691 triangles, the constrained mesh returns 698 with nine boundary
+chords used twice, and the flood-fill filter returned the same 698, so the extra
+triangles originate inside `cdt2` or in the input handling of
+`include/geom/brep/trimmed_cdt.hpp`, not in the domain filter. Three
+measurements move to the top of Task 3: the summed area of the CDT output
+against the ring polygon's area, the triangles that overlap (a boundary chord
+used twice is the fingerprint), and the intersection body's cone chart, whose
+ring still crosses itself three times.
