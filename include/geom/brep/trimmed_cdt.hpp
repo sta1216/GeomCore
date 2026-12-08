@@ -380,20 +380,109 @@ inline Result<TrimmedUvTriangulation> triangulate_trimmed_domain_cdt(
     }
 
     // The constrained mesh covers the convex hull, so the domain filter is what
-    // turns it into a triangulation of the trimmed region. Constraint edges are
-    // mesh edges, so no triangle can straddle a ring segment: filtering by the
-    // centroid is exact.
+    // turns it into a triangulation of the trimmed region. A centroid test is not
+    // enough: where the trim curve dips inward between two samples, the triangle
+    // filling that pocket has a centroid inside the band and is kept, so its
+    // boundary chord ends up used by two triangles. Mark the OUTSIDE instead -
+    // every triangle reachable from a convex-hull edge without crossing a ring
+    // edge - and drop it; the hull edges are exactly the mesh edges used once.
     triangles.clear();
     triangles.reserve(mesh.value().triangles.size());
-    for (const std::array<std::uint32_t, 3>& triangle : mesh.value().triangles) {
-      const Point2d& a = mesh_points[triangle[0]];
-      const Point2d& b = mesh_points[triangle[1]];
-      const Point2d& c = mesh_points[triangle[2]];
-      if (sign_orient2d(a[0], a[1], b[0], b[1], c[0], c[1]) <= 0) continue;
+    const std::vector<std::array<std::uint32_t, 3>>& mesh_triangles = mesh.value().triangles;
+    const auto edge_key = [](std::uint32_t from, std::uint32_t to) {
+      const std::uint32_t low = from < to ? from : to;
+      const std::uint32_t high = from < to ? to : from;
+      return (static_cast<std::uint64_t>(low) << 32) | static_cast<std::uint64_t>(high);
+    };
+    std::unordered_set<std::uint64_t> ring_edges;
+    ring_edges.reserve(constraints.size() * 2u);
+    for (const CdtConstraint& constraint : constraints) {
+      ring_edges.insert(edge_key(constraint.a, constraint.b));
+    }
+    std::unordered_map<std::uint64_t, std::vector<std::uint32_t>> edge_uses;
+    edge_uses.reserve(mesh_triangles.size() * 2u);
+    for (std::size_t t = 0; t < mesh_triangles.size(); ++t) {
+      for (std::size_t k = 0; k < 3u; ++k) {
+        edge_uses[edge_key(mesh_triangles[t][k], mesh_triangles[t][(k + 1u) % 3u])].push_back(
+            static_cast<std::uint32_t>(t));
+      }
+    }
+    std::vector<bool> outside(mesh_triangles.size(), false);
+    std::vector<std::uint32_t> stack;
+    for (std::size_t t = 0; t < mesh_triangles.size(); ++t) {
+      for (std::size_t k = 0; k < 3u; ++k) {
+        const std::uint64_t edge = edge_key(mesh_triangles[t][k], mesh_triangles[t][(k + 1u) % 3u]);
+        if (edge_uses[edge].size() != 1u) continue;
+        outside[t] = true;
+        stack.push_back(static_cast<std::uint32_t>(t));
+        break;
+      }
+    }
+    const auto across = [&](std::uint32_t t, const auto& visit) {
+      for (std::size_t k = 0; k < 3u; ++k) {
+        const std::uint64_t edge = edge_key(mesh_triangles[t][k], mesh_triangles[t][(k + 1u) % 3u]);
+        if (ring_edges.count(edge) != 0u) continue;
+        const auto found = edge_uses.find(edge);
+        if (found == edge_uses.end()) continue;
+        for (const std::uint32_t other : found->second) {
+          if (other != t) visit(other);
+        }
+      }
+    };
+    while (!stack.empty()) {
+      const std::uint32_t t = stack.back();
+      stack.pop_back();
+      across(t, [&](std::uint32_t other) {
+        if (outside[other]) return;
+        outside[other] = true;
+        stack.push_back(other);
+      });
+    }
+    // A hole's interior is bounded by ring edges, so the hull flood cannot reach
+    // it: drop every remaining component whose first triangle tests outside.
+    std::vector<bool> seen(mesh_triangles.size(), false);
+    for (std::size_t seed = 0; seed < mesh_triangles.size(); ++seed) {
+      if (outside[seed] || seen[seed]) continue;
+      std::vector<std::uint32_t> component{static_cast<std::uint32_t>(seed)};
+      seen[seed] = true;
+      for (std::size_t head = 0; head < component.size(); ++head) {
+        across(component[head], [&](std::uint32_t other) {
+          if (seen[other] || outside[other]) return;
+          seen[other] = true;
+          component.push_back(other);
+        });
+      }
+      const std::array<std::uint32_t, 3>& tri = mesh_triangles[component.front()];
+      const Point2d& a = mesh_points[tri[0]];
+      const Point2d& b = mesh_points[tri[1]];
+      const Point2d& c = mesh_points[tri[2]];
       const Point2d centroid{(a[0] + b[0] + c[0]) / 3.0, (a[1] + b[1] + c[1]) / 3.0};
-      if (!trimmed_cdt_in_domain(rings, outer_index, centroid)) continue;
+      if (trimmed_cdt_in_domain(rings, outer_index, centroid)) continue;
+      for (const std::uint32_t t : component) outside[t] = true;
+    }
+    for (std::size_t t = 0; t < mesh_triangles.size(); ++t) {
+      if (outside[t]) continue;
+      const Point2d& a = mesh_points[mesh_triangles[t][0]];
+      const Point2d& b = mesh_points[mesh_triangles[t][1]];
+      const Point2d& c = mesh_points[mesh_triangles[t][2]];
+      if (sign_orient2d(a[0], a[1], b[0], b[1], c[0], c[1]) <= 0) continue;
       triangles.push_back(
-          {mesh_index[triangle[0]], mesh_index[triangle[1]], mesh_index[triangle[2]]});
+          {mesh_index[mesh_triangles[t][0]], mesh_index[mesh_triangles[t][1]],
+           mesh_index[mesh_triangles[t][2]]});
+    }
+    if (triangles.empty()) {
+      // A mesh with no hull edge is not a mesh this filter can reason about:
+      // fall back to the centroid test rather than refusing the domain.
+      for (const std::array<std::uint32_t, 3>& triangle : mesh_triangles) {
+        const Point2d& a = mesh_points[triangle[0]];
+        const Point2d& b = mesh_points[triangle[1]];
+        const Point2d& c = mesh_points[triangle[2]];
+        if (sign_orient2d(a[0], a[1], b[0], b[1], c[0], c[1]) <= 0) continue;
+        const Point2d centroid{(a[0] + b[0] + c[0]) / 3.0, (a[1] + b[1] + c[1]) / 3.0};
+        if (!trimmed_cdt_in_domain(rings, outer_index, centroid)) continue;
+        triangles.push_back(
+            {mesh_index[triangle[0]], mesh_index[triangle[1]], mesh_index[triangle[2]]});
+      }
     }
     if (triangles.empty()) {
       return Error{Errc::numeric_failure, "trimmed_cdt: the domain covered no triangle", 0u, 0u};
