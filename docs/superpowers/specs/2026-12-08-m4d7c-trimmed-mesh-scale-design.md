@@ -47,13 +47,18 @@ Three facts, measured with `probe_tess3`, `probe_poly`, `probe_poly2` and
    convex. The ear clipper alone tiles the same ring correctly in `3.844 s`
    (`3506` triangles, covered twice-area `8.465586910` against the analytic
    `8.465592654`, `6.8e-7` relative), with clean `n^2` scaling.
-3. **The CDT path over-refines.** A synthetic `200`-point unit circle with
-   `max_edge_uv = 0.1` returns `16200` triangles and `8201` points in `19.3 s`,
-   where `h = 0.1` over area `pi` needs about `725` triangles, so the effective
-   edge length is roughly `h/5`. On the `3508`-point cap ring it had not returned
-   after `240 s`, at `max_edge` `0.5` and at `sqrt(8 * 1e-3) = 0.0894`. The point
-   cap it must respect is `kTrimmedCdtMaxPoints = 200000`, which is large enough
-   that over-refinement becomes minutes rather than an early error.
+3. **The CDT path over-refines by multiplying needles.** A synthetic `200`-point
+   unit circle with `max_edge_uv = 0.1` returns `16200` triangles and `8201`
+   points in `19.3 s`, where `h = 0.1` over area `pi` needs about `725`
+   triangles. The counts follow `81 * n` triangles and `41 * n + 1` points for
+   every density, the median edge is `h/1.6`, and the median triangle is a needle
+   `0.005` wide and `0.063` long (`probe_h.cpp`): the refinement queues the
+   circumcentre of near-degenerate wedges, and splitting one at its circumcentre
+   makes two, so the count doubles per round until the round cap. On the
+   `3508`-point cap ring it had not returned after `240 s`, at `max_edge` `0.5`
+   and at `sqrt(8 * 1e-3) = 0.0894`. The point cap it must respect is
+   `kTrimmedCdtMaxPoints = 200000`, which is large enough that over-refinement
+   becomes minutes rather than an early error.
 
 Consequence: `difference 1e-3` cannot be tessellated today, and
 `difference 5e-1` falls back to the ear clipper, which then fails on the
@@ -73,17 +78,31 @@ that decision), and it must otherwise work at the ring's own scale.
 
 ## Part B: refinement that hits the requested h
 
-- State the target explicitly: refine while an interior triangle's circumradius
-  exceeds `h/2`, where `h` is the caller's `interior_edge`, and stop refining at
-  or below it. A unit disc at `h = 0.1` must land within a factor of two of
-  `area / (sqrt(3)/4 * h^2)` triangles, and every interior edge must be at most
-  `1.05 * h`.
+- Refine by bisecting the longest INTERIOR edge of a triangle whose circumradius
+  exceeds `h/2`, where `h` is the caller's `interior_edge`. Never queue a thin
+  triangle's circumcentre. Measured 2026-12-08 (`probe_h.cpp`, unit disc): the
+  circumcentre of a near-degenerate triangle splits it into two near-degenerate
+  triangles, so each round doubles the needle count, and the result is `81 * n`
+  triangles at the six-round cap (16200 against an ideal 725, median edge
+  `h/1.6`, median triangle a needle 0.005 wide and 0.063 long). Every interior
+  edge was already inside `1.05 * h`, so the count, not the length, is the failing
+  contract.
+- The target stays explicit: a unit disc at `h = 0.1` must land within a factor of
+  two of `area / (sqrt(3)/4 * h^2)` triangles, and every interior edge must be at
+  most `1.05 * h`. A boundary chord may exceed `h` (the ring is sampled by the
+  section, not by the mesher).
 - Make the sweep pass-based, as M4d-7b already recorded: repeat a full sweep over
   the alive edges splitting every edge whose sag exceeds the target, until a
   sweep splits nothing or the predicted point count would exceed
   `kTrimmedCdtMaxPoints`. A sweep cannot starve coarse edges behind newly
   created ones, and the pass count is bounded by the triangulation's own halving
   rate.
+- Budget in predicted points, not in splits: `8 * triangles.size() + 64` (the
+  post-refinement budget at `include/geom/brep/tessellate.hpp:2100`) is a count
+  of splits, not of points, so it neither predicts the cost nor stops runaway
+  refinement.
+- Keep the `is_boundary` sag guard: boundary samples are the shared wireframe and
+  may legitimately sit above the interior target.
 - Budget in predicted points, not in splits: `8 * triangles.size() + 64` (the
   post-refinement budget at `include/geom/brep/tessellate.hpp:2100`) is a count
   of splits, not of points, so it neither predicts the cost nor stops runaway
@@ -136,12 +155,15 @@ that decision), and it must otherwise work at the ring's own scale.
 
 ## Tasks
 
-1. Confirm the two root causes with one probe each: the decomposer's cliff at the
-   first reflex vertex, and the CDT's effective `h` (measure the resulting edge
-   length against the argument, and find where the scale is lost). Write the
-   failing tests first: a unit disc at `h = 0.1` (triangle count and interior
-   edge bound), a `3508`-point ring via `triangulate_trimmed_domain` (correct
-   area, returns without the decomposer), and the deferred case still refused.
+1. Confirm the two root causes, one probe each, and write the failing tests. Done
+   for the refinement on 2026-12-08: `probe_h.cpp` showed `81 * n` triangles and
+   `41 * n + 1` points for every boundary density, median edge `h/1.6`, median
+   triangle a needle, so the cause is the circumcentre queue and not a lost
+   scale factor. Still to confirm: the decomposer's cliff at the first reflex
+   vertex. Failing tests: the unit disc at `h = 0.1` (written, watched fail at
+   `3240 <= 1445.08`), a `3508`-point ring via `triangulate_trimmed_domain`
+   (correct area, returns without the decomposer), and the deferred case still
+   refused.
 2. Part C: the size gate; ear clip unchanged otherwise.
 3. Part B: pass-based refinement targeting `h`, with a predicted-point budget;
    re-measure the disc and the cone-lane bodies.
