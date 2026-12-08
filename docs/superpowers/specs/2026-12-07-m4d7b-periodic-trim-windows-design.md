@@ -131,6 +131,38 @@ the seam (a window whose apex row is not part of the loop). Then:
   faces of a shared edge sample it identically - a mismatch means a face is
   re-sampling a pcurve instead of reading the edge array).
 
+### Measured state (2026-12-08)
+
+After the mesher landed and the previous Part C attempt was abandoned, the
+failures were measured again and are three distinct defects, not one:
+
+1. The mesher path is not watertight even when refinement is skipped. At
+   deflection `5e-1` the intersection body meshes (1690 triangles, 782
+   positions) with 189 edges used once and 135 edges used more than twice.
+2. Refinement still exhausts its budget at `1e-3` and `1e-4` on all three
+   bodies, and the intersection body now fails the final centroid sag check
+   (`tessellate: trimmed face does not follow the surface`) instead, which means
+   refinement terminated on a mesh that does not meet the deflection.
+3. At coarse deflection the ear clipper is reached and refuses: the difference
+   body with `triangulate_trimmed_domain: triangulation failed`, the union body
+   with `tessellate: planar face triangulation failed`.
+
+One mechanism is confirmed. `constrained` is built from consecutive ring
+samples (`include/geom/brep/tessellate.hpp`, the `add_ring_uvs` lambda), but the
+mesher collapses every straight run to its endpoints, so the chords that
+actually bound the mesh join two samples that are not ring neighbours. Those
+chords are not in `constrained`, so refinement splits them and puts a vertex on
+the shared wireframe that the neighbouring face never sampled. A dump of the
+surviving over-limit edges shows exactly this: several have one live adjacent
+triangle and run between two samples of the same boundary row.
+
+Protecting every edge with a single adjacent triangle (an edge that appears
+once in a closed trimmed triangulation is on its boundary, whatever the ring
+says) is the candidate fix and is necessary, but it was measured on its own and
+did not make the bodies mesh, so it lands together with the watertightness work
+rather than before it.
+
+
 ## Rejected alternatives
 
 - **Mesh the window in one chart piece** (today's fallback): the ear clipper and
