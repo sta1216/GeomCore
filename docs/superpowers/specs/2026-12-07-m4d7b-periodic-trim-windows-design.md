@@ -158,16 +158,22 @@ of them is covered by a triangle of the neighbouring group: the seam is sewn at
 the corner vertices and not between them.
 
 Measured with one shared `TessellateState` (the real path), the two sides already
-share `673` of the wall's `693` sample ids, so this is not a welding problem: the
-wall's ring carries `17` cut-curve samples the cap never gets, and a run the cap
-chords as `(a, b)` is `(a, m, b)` on the wall. The two sides draw one curve from
-two sources - the cut curve at the boolean's `1e-5` sampling, the real coedges
-through `tessellate_edge_positions` at the current deflection (`676` samples at
-`5e-1`, `707` at `1e-3`) - so the seam agrees at the corners and disagrees
-between them. Part C's first task is therefore to give the cut run one source:
-snap a cut sample onto a pool position within a weld tolerance and drop it
-otherwise, or build the cut run from the edge samples it lies on, or split the
-longer chord at the neighbouring vertex. None of those touch the mesher.
+share `673` of the wall's `693` sample ids, so this is not a welding problem. The
+body's edge `0` carries the whole cap seam as `673` samples, all at `z = 0.6`, and
+every one of the `324` bad edges has both endpoints on it: `135` join
+non-consecutive ranks (all chording to the same far rank) and `189` join
+consecutive ones, so one side of the seam triangulates the run as consecutive
+triangles and the other keeps only chords. No triangle is degenerate.
+
+The cause is the collinear-sample drop: the constrained-Delaunay mesher (and the
+ear clipper) remove a ring sample that is exactly collinear with its neighbours
+in the FACE's uv space. Collinearity in uv is face-dependent - a run straight in
+the plane's chart is curved in the wall's chart - so the cap drops the run and
+re-fans it from one endpoint while the wall keeps every sample, and the two
+triangulations no longer share their chords. Part C's first task is therefore to
+decide the drop in 3D, where both faces agree, either by handing the mesher the
+3D points alongside the uv ones or by doing the drop in the caller where
+`state.mesh.positions` is available.
 
 One mechanism is confirmed. `constrained` is built from consecutive ring
 samples (`include/geom/brep/tessellate.hpp`, the `add_ring_uvs` lambda), but the
