@@ -312,12 +312,11 @@ Measured after the change:
   intersection stops in refinement (`budget is exhausted`) and the union in the
   sag check (`does not follow the surface`).
 
-Known and open: an eleven-gon whose bottom row is exactly collinear triangulates
-into nine triangles that cover its square twice (`1.0` of area for a `0.5`
-square). The cone lane does not contain such a ring today, so this is a latent
-defect rather than a live one; the first step for whoever takes it is to print
-that triangulation and decide whether constraint recovery or the centroid filter
-is at fault.
+A row that is collinear in the chart is also exercised by
+`TEST_CASE("trimmed cdt: a row collinear in the chart keeps its samples and
+tiles")`: eleven vertices, exactly nine triangles, area one. The sliver rule has
+to leave that tiling alone, and it does - the case passes before and after the
+rule, which is why it guards the threshold rather than the fix.
 
 ## Out of scope
 

@@ -162,3 +162,42 @@ TEST_CASE("trimmed cdt: a straight ring is refused") {
   CHECK(mesh.error().code == geom::Errc::degenerate);
   CHECK(std::string_view(mesh.error().message) == "trimmed_cdt: a ring is a straight line");
 }
+
+TEST_CASE("trimmed cdt: a row collinear in the chart keeps its samples and tiles") {
+  // This is the shape a trim curve makes when it runs along a chart axis: every
+  // sample has the same v, so the row is collinear in the chart, while the curve
+  // it samples is not straight in space, so the row cannot be dropped. The row
+  // triangles then have areas around 1e-20 and the domain filter has to leave the
+  // tiling alone: the mesh must still be the unit square, once.
+  geom::TrimmedBoundary boundary;
+  boundary.outer = true;
+  constexpr std::size_t kRowSamples = 9u;
+  std::vector<geom::Point3d> row_points;
+  for (std::size_t i = 0; i < kRowSamples; ++i) {
+    const double u = static_cast<double>(i) / static_cast<double>(kRowSamples - 1u);
+    boundary.points.push_back({u, 0.0});
+    // Straight in the chart, curved in space: a shallow arc below the row.
+    row_points.push_back({u, -0.25 * u * (1.0 - u), 0.0});
+  }
+  boundary.points.push_back({1.0, 1.0});
+  boundary.points.push_back({0.0, 1.0});
+  row_points.push_back({1.0, 1.0, 0.0});
+  row_points.push_back({0.0, 1.0, 0.0});
+  boundary.arcs.assign(boundary.points.size(), std::nullopt);
+  const geom::Result<geom::TrimmedUvTriangulation> mesh =
+      geom::detail::triangulate_trimmed_domain_cdt(std::vector<geom::TrimmedBoundary>{boundary},
+                                                   0.0, row_points);
+  REQUIRE(mesh.has_value());
+  REQUIRE(mesh.value().points.size() == 11u);
+  // Eleven vertices and no interior point: exactly nine triangles, and the square
+  // they tile is one unit wide and one unit tall.
+  CHECK(mesh.value().triangles.size() == 9u);
+  CHECK(mesh_area(mesh.value()) == doctest::Approx(1.0));
+  // Every chord of the row is a boundary chord: used by exactly one triangle.
+  const auto edges = mesh_edges(mesh.value());
+  for (std::uint32_t i = 0; i + 1u < kRowSamples; ++i) {
+    const auto found = edges.find(mesh_edge_key(i, i + 1u));
+    REQUIRE(found != edges.end());
+    CHECK(found->second == 1u);
+  }
+}
