@@ -201,3 +201,58 @@ TEST_CASE("trimmed cdt: a row collinear in the chart keeps its samples and tiles
     CHECK(found->second == 1u);
   }
 }
+
+TEST_CASE("trimmed cdt: a disc refines to the edge length it was given") {
+  // The mesh of a disc must cost about the number of equilateral triangles that
+  // fit it at the requested edge length, and no interior edge may be longer than
+  // that. The ring is coarser than the target, so the boundary chords are allowed
+  // to exceed it; everything the refinement places is not.
+  constexpr std::size_t kSamples = 40u;
+  constexpr double kTarget = 0.1;
+  constexpr double kPi = 3.14159265358979323846;
+  geom::TrimmedBoundary boundary;
+  boundary.outer = true;
+  for (std::size_t i = 0; i < kSamples; ++i) {
+    const double angle = 2.0 * kPi * static_cast<double>(i) / static_cast<double>(kSamples);
+    boundary.points.push_back({std::cos(angle), std::sin(angle)});
+  }
+  boundary.arcs.assign(boundary.points.size(), std::nullopt);
+  const geom::Result<geom::TrimmedUvTriangulation> mesh =
+      geom::detail::triangulate_trimmed_domain_cdt(std::vector<geom::TrimmedBoundary>{boundary},
+                                                   kTarget);
+  REQUIRE(mesh.has_value());
+
+  // The ring's own polygon is the domain, so its area is the mesh's area.
+  double twice_ring = 0.0;
+  for (std::size_t i = 0; i < boundary.points.size(); ++i) {
+    const geom::Point2d& a = boundary.points[i];
+    const geom::Point2d& b = boundary.points[(i + 1u) % boundary.points.size()];
+    twice_ring += a[0] * b[1] - b[0] * a[1];
+  }
+  const double domain_area = 0.5 * twice_ring;
+  CHECK(mesh_area(mesh.value()) == doctest::Approx(domain_area));
+  const double ideal = domain_area / (std::sqrt(3.0) / 4.0 * kTarget * kTarget);
+  CHECK(static_cast<double>(mesh.value().triangles.size()) <= 2.0 * ideal);
+
+  // Interior edges only: the (i, i + 1) chords belong to the ring.
+  const auto on_ring = [&](std::uint32_t a, std::uint32_t b) {
+    if (a >= kSamples || b >= kSamples) return false;
+    const std::uint32_t low = a < b ? a : b;
+    const std::uint32_t high = a < b ? b : a;
+    return high - low == 1u || (low == 0u && high == kSamples - 1u);
+  };
+  double longest_interior = 0.0;
+  for (const std::array<std::uint32_t, 3>& triangle : mesh.value().triangles) {
+    for (int k = 0; k < 3; ++k) {
+      const std::uint32_t a = triangle[k];
+      const std::uint32_t b = triangle[(k + 1) % 3];
+      if (on_ring(a, b)) continue;
+      const geom::Point2d& p = mesh.value().points[a];
+      const geom::Point2d& q = mesh.value().points[b];
+      const double length = std::hypot(q[0] - p[0], q[1] - p[1]);
+      if (length > longest_interior) longest_interior = length;
+    }
+  }
+  CHECK(longest_interior <= 1.05 * kTarget);
+}
+
