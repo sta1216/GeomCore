@@ -147,6 +147,19 @@ failures were measured again and are three distinct defects, not one:
    body with `triangulate_trimmed_domain: triangulation failed`, the union body
    with `tessellate: planar face triangulation failed`.
 
+The first defect is now localised exactly. Grouping the intersection body's
+coarse mesh by face gives three coherent shells (`821` triangles of wall patch,
+`674` of cap, `195` of cone, volumes `+0.189456`, `-0.215126`, `+0.736112`,
+summing to `0.710442` against the analytic `0.755273`), so no face is duplicated
+and every face is oriented correctly. Not one vertex is welded twice and every
+open edge ends at positions that exist once. All 324 bad edges sit on the cap's
+plane `z = 0.6`, where the cap meets the wall patch and the cone, and every one
+of them is covered by a triangle of the neighbouring group: the seam is sewn at
+the corner vertices and not between them. The open edges are T-junctions from
+two different sampling densities on one shared curve, not a weld or a duplicate
+face, so Part C's first task is to make both sides read the same samples
+(`tessellate_edge_positions`) instead of one re-sampling its pcurve.
+
 One mechanism is confirmed. `constrained` is built from consecutive ring
 samples (`include/geom/brep/tessellate.hpp`, the `add_ring_uvs` lambda), but the
 mesher collapses every straight run to its endpoints, so the chords that
