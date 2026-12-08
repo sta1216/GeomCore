@@ -237,6 +237,44 @@ rather than before it.
 5. Flip the deferred case; run the cone and trimmed-sampling lanes.
 6. Full Release suite, ADR-0049 resolution paragraph, plan status, push.
 
+### The intersection body's wall triangles its island (2026-12-08)
+
+Measured on the cone-lane intersection body at `5e-1` with one shared
+`TessellateState`: the NURBS wall face arrives with ONE ring of 693 samples, of
+which 673 sit on the seam at `z = 0.6000` and one at the top rim
+`z = 1.207154` (`probe_face`). That ring is the CUT CURVE, not the face's
+domain: the patch's own boundary is its parametric square, which is not in the
+loop. The constrained-Delaunay mesher therefore triangulates the island the
+curve encloses (698 triangles for a 693-gon, seven of them overlapping), which
+in three dimensions is a patch lying flat in the cap's plane. Every boundary
+chord of that island is then shared by three triangles - one flat island
+triangle, one wall triangle - plus the cap's own triangle, which is exactly the
+`open=189 nonmanifold=135` signature at `5e-1` and the 19 seam edges that were
+left after the 3D collinear drop.
+
+So the last watertightness defect is not in the refinement and not in the
+collinear drop: the mesher's domain has to be the patch's parametric square
+with the ring as an ISLAND (a hole), not the ring itself, whenever the ring
+does not bound the patch. The ear-clip path has the same gap, and it also drops
+43 wall samples by simplifying a straight seam in uv, so it cannot be the
+watertight fallback either.
+
+Task 3 therefore needs a domain rule before Part C's convergence work can mean
+anything:
+
+- the domain's outer boundary is the surface's parametric rectangle (`u`, `v`
+  in `[0, 1]` for a NURBS patch, the chart window for a periodic analytic
+  surface);
+- each ring becomes a hole unless it already spans that window;
+- the winding of each ring decides which side is kept, so a ring that winds the
+  other way is the domain's own boundary and the window must not be added.
+
+Cost if wrong: a face meshed over a region larger than its trim, which shows up
+as a mass or watertightness failure, not as a silent pass. A flood-fill domain
+filter was tried instead of the centroid test and changed nothing on this face
+(the island is simply connected, so both filters keep the same triangles),
+which is the measurement that pointed here.
+
 ## Out of scope
 
 - Sphere and torus cutters (the pole case is covered by Part A's mechanism but
