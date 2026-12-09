@@ -167,6 +167,38 @@ TEST_CASE("nurbs cone boolean: the union adds both") {
   CHECK(relative_gap(volume_of(united.value()), expected) <= 1e-9);
 }
 
+TEST_CASE("nurbs cone boolean: the union tessellates across the crescent") {
+  // The union owns a thin planar crescent at z = 0.6: the part of the cone's base
+  // disc that pokes out of the prism's unit-radius belly. Its loop pairs the cut
+  // trace -- a dense NURBS split curve with 673 samples at this tolerance -- with
+  // the cone's own base circle. At half a millimeter the sag rule only needs two
+  // chords for that 152-degree arc, and those chords dip inside the unit circle,
+  // so the sampled ring crossed itself twice and every triangulator refused the
+  // face with "tessellate: planar face triangulation failed". The defect is in
+  // the wireframe, not the triangulator: the mesher now re-samples the boundary
+  // edge that takes part in a crossing instead of keeping the coarse chord, which
+  // is what this case pins. The mesh must stay watertight because the refined
+  // samples are the ones the neighbouring cone face welds to.
+  const geom::Brep prism = section_prism(3.0, kTolerance);
+  const geom::Brep cone = cone_cutter();
+  const geom::Result<geom::Brep> united =
+      boolean(prism, cone, geom::SolidBooleanOp::union_, kTolerance);
+  REQUIRE(united.has_value());
+  const geom::Result<geom::TriMesh> mesh =
+      geom::tessellate(united.value(), geom::TessellationOptions{.deflection = 0.5});
+  REQUIRE_MESSAGE(mesh.has_value(), mesh.error().message);
+  CHECK(!mesh.value().triangles.empty());
+  std::map<std::pair<std::uint32_t, std::uint32_t>, int> uses;
+  for (const auto& triangle : mesh.value().triangles) {
+    for (int k = 0; k < 3; ++k) {
+      const std::uint32_t a = triangle[static_cast<std::size_t>(k)];
+      const std::uint32_t b = triangle[static_cast<std::size_t>((k + 1) % 3)];
+      uses[{std::min(a, b), std::max(a, b)}] += 1;
+    }
+  }
+  for (const auto& [edge, count] : uses) CHECK(count == 2);
+}
+
 TEST_CASE("nurbs cone boolean: the difference weighs") {
   // ADR-0049: the difference body's cone face is the cavity wall the cone cuts
   // into the prism. Its trim ring spans a full chart window and closes it across

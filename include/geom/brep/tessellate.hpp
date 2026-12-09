@@ -120,6 +120,12 @@ struct TessellateState {
   std::vector<std::uint32_t> vertices;
   std::vector<char> vertex_sampled;
   TessellatePlanarScratch planar;
+  // Per-edge deflection override, set when the planar repair re-samples an edge;
+  // zero means the caller's deflection.
+  std::vector<double> edge_deflection;
+  // True when a planar ring was rebuilt from repaired samples, so the mesh holds
+  // samples that no triangle references any more.
+  bool planar_repair = false;
 };
 
 inline Result<std::uint32_t> tessellate_append_point(TessellateState& state,
@@ -456,8 +462,138 @@ inline Result<std::vector<std::array<std::uint32_t, 3>>> tessellate_expand_trimm
   return expanded;
 }
 
+// A planar face is triangulated from the welded samples of its boundary wires. A
+// coarse sample step can make that ring cross itself - a long chord of a curved
+// trim curve dips under a finer neighbouring curve - and no triangulator meshes a
+// non-simple polygon. The crossing cannot be repaired by inserting a point,
+// because the neighbouring face welds to the same samples; the repair is to
+// sample the edges that own the crossing segments finer and rebuild the ring from
+// the shared cache, so every face that uses those samples stays watertight.
+//
+// `0.0625` quarters the chord step in one round, and a quarter step carries a
+// sixteenth of the sag, so two rounds cover a step that is a few times too coarse.
+constexpr double kTessellatePlanarRepairShrink = 0.0625;
+constexpr std::uint32_t kTessellatePlanarRepairRounds = 2u;
+constexpr std::uint32_t kTessellatePlanarRepairPairs = 16u;
+
+// Proper crossings between the segments of a projected ring, as {ring, i, j}
+// triples of segment indices.
+inline std::vector<std::array<std::uint32_t, 3>> tessellate_planar_crossings(
+    const Polygon2d& polygon) {
+  std::vector<std::array<std::uint32_t, 3>> crossings;
+  const std::uint32_t rings = static_cast<std::uint32_t>(polygon.ring_starts.size()) - 1u;
+  for (std::uint32_t ring = 0; ring < rings; ++ring) {
+    const std::uint32_t begin = polygon.ring_starts[ring];
+    const std::uint32_t count = polygon.ring_starts[ring + 1u] - begin;
+    if (count < 4u) continue;
+    for (std::uint32_t i = 0; i < count; ++i) {
+      const Point2d& a = polygon.vertices[begin + i];
+      const Point2d& b = polygon.vertices[begin + (i + 1u) % count];
+      for (std::uint32_t j = i + 2u; j < count; ++j) {
+        // The closing segment is adjacent to the first one.
+        if (i == 0u && j + 1u == count) continue;
+        const Point2d& c = polygon.vertices[begin + j];
+        const Point2d& d = polygon.vertices[begin + (j + 1u) % count];
+        if (!properly_cross(a, b, c, d)) continue;
+        crossings.push_back({ring, i, j});
+        if (crossings.size() >= kTessellatePlanarRepairPairs) return crossings;
+      }
+    }
+  }
+  return crossings;
+}
+
+// The edge whose shared sample list holds `from, to` consecutively, in either
+// direction: a projected ring segment always comes from one edge's samples.
+inline std::optional<std::uint32_t> tessellate_planar_segment_edge(
+    const TessellateState& state, const Brep& brep, std::uint32_t from, std::uint32_t to) {
+  const auto edges = brep.edges();
+  for (std::size_t e = 0; e < edges.size(); ++e) {
+    const TessellateEdgeSamples& slot = state.edges[e];
+    if (!slot.sampled) continue;
+    for (std::size_t k = 0; k + 1u < slot.positions.size(); ++k) {
+      const std::uint32_t p = slot.positions[k];
+      const std::uint32_t q = slot.positions[k + 1u];
+      if ((p == from && q == to) || (p == to && q == from)) {
+        return static_cast<std::uint32_t>(e);
+      }
+    }
+  }
+  return std::nullopt;
+}
+
+// True when a triangle already in the mesh welds to an interior sample of the
+// edge. Re-sampling then would leave that triangle on the old samples while the
+// rebuilt ring skips them, which would open the seam the weld exists to close.
+inline bool tessellate_edge_committed(const TessellateState& state, std::uint32_t edge,
+                                      const std::vector<char>& used) {
+  const TessellateEdgeSamples& slot = state.edges[edge];
+  if (slot.positions.size() <= 2u) return false;
+  for (std::size_t k = 1; k + 1u < slot.positions.size(); ++k) {
+    if (used[slot.positions[k]] != 0) return true;
+  }
+  return false;
+}
+
+// Drops the samples no triangle references. Called only after a repair, so every
+// other mesh keeps its indices bit for bit.
+inline void tessellate_drop_unreferenced_positions(TriMesh& mesh) {
+  std::vector<char> used(mesh.positions.size(), 0);
+  for (const std::array<std::uint32_t, 3>& triangle : mesh.triangles) {
+    used[triangle[0]] = 1;
+    used[triangle[1]] = 1;
+    used[triangle[2]] = 1;
+  }
+  std::vector<std::uint32_t> remap(mesh.positions.size(), 0u);
+  std::vector<Point3d> positions;
+  positions.reserve(mesh.positions.size());
+  for (std::size_t i = 0; i < mesh.positions.size(); ++i) {
+    if (used[i] == 0) continue;
+    remap[i] = static_cast<std::uint32_t>(positions.size());
+    positions.push_back(mesh.positions[i]);
+  }
+  if (positions.size() == mesh.positions.size()) return;
+  for (std::array<std::uint32_t, 3>& triangle : mesh.triangles) {
+    triangle[0] = remap[triangle[0]];
+    triangle[1] = remap[triangle[1]];
+    triangle[2] = remap[triangle[2]];
+  }
+  mesh.positions = std::move(positions);
+}
+
+// Re-samples the given edges at a finer deflection; the caller rebuilds the ring.
+// Returns true when at least one edge was re-sampled.
+inline bool tessellate_planar_resample(TessellateState& state,
+                                       const std::vector<std::uint32_t>& edges,
+                                       double deflection) {
+  std::vector<char> used(state.mesh.positions.size(), 0);
+  for (const std::array<std::uint32_t, 3>& triangle : state.mesh.triangles) {
+    used[triangle[0]] = 1;
+    used[triangle[1]] = 1;
+    used[triangle[2]] = 1;
+  }
+  std::vector<std::uint32_t> done;
+  bool repaired = false;
+  for (const std::uint32_t edge : edges) {
+    if (std::find(done.begin(), done.end(), edge) != done.end()) continue;
+    done.push_back(edge);
+    if (tessellate_edge_committed(state, edge, used)) continue;
+    TessellateEdgeSamples& slot = state.edges[edge];
+    if (slot.positions.size() <= 2u) continue;
+    slot.positions.clear();
+    slot.sampled = false;
+    const double previous = state.edge_deflection[edge];
+    const double base = previous > 0.0 ? previous : deflection;
+    state.edge_deflection[edge] = kTessellatePlanarRepairShrink * base;
+    repaired = true;
+  }
+  if (repaired) state.planar_repair = true;
+  return repaired;
+}
+
 inline Result<void> tessellate_planar_face(TessellateState& state, const Brep& brep, FaceId id,
-                                       const TessellationOptions& options) {
+                                       const TessellationOptions& options,
+                                       std::uint32_t repair = 0u) {
   const Face& face = brep.face(id);
   if (face.surface >= brep.geometry().surfaces.size()) {
     return Error{Errc::unsupported, "tessellate: only planar faces are supported", id.index(), 0u};
@@ -521,8 +657,13 @@ inline Result<void> tessellate_planar_face(TessellateState& state, const Brep& b
         return Error{Errc::invalid_topology, "tessellate: coedge cycle is cyclic", id.index(), 0u};
       }
       const Coedge& coedge = brep.coedge(coedge_id);
+      const std::uint32_t edge_index = coedge.edge.index();
+      const double edge_deflection =
+          state.edge_deflection.empty() || !(state.edge_deflection[edge_index] > 0.0)
+              ? options.deflection
+              : state.edge_deflection[edge_index];
       const Result<std::span<const std::uint32_t>> samples =
-          tessellate_edge_positions(state, brep, coedge.edge, options.deflection);
+          tessellate_edge_positions(state, brep, coedge.edge, edge_deflection);
       if (!samples.has_value()) return samples.error();
       const std::span<const std::uint32_t> order = samples.value();
       if (coedge.reversed) {
@@ -628,6 +769,26 @@ inline Result<void> tessellate_planar_face(TessellateState& state, const Brep& b
 
   const Triangulation2 triangulation = triangulate_polygon2(polygon);
   if (!triangulation.ok) {
+    if (repair < kTessellatePlanarRepairRounds) {
+      const std::vector<std::array<std::uint32_t, 3>> crossings =
+          tessellate_planar_crossings(polygon);
+      std::vector<std::uint32_t> targets;
+      for (const std::array<std::uint32_t, 3>& crossing : crossings) {
+        const std::uint32_t begin = layout.ring_begin[crossing[0]];
+        const std::uint32_t count = layout.ring_count[crossing[0]];
+        for (const std::uint32_t k : {crossing[1], crossing[2]}) {
+          const std::uint32_t p = polygon_positions[begin + k];
+          const std::uint32_t q = polygon_positions[begin + (k + 1u) % count];
+          const std::optional<std::uint32_t> edge =
+              tessellate_planar_segment_edge(state, brep, p, q);
+          if (edge.has_value()) targets.push_back(edge.value());
+        }
+      }
+      if (!targets.empty() &&
+          tessellate_planar_resample(state, targets, options.deflection)) {
+        return tessellate_planar_face(state, brep, id, options, repair + 1u);
+      }
+    }
     return Error{Errc::degenerate, "tessellate: planar face triangulation failed", id.index(), 0u};
   }
   layout.ring_of.resize(polygon.vertices.size());
@@ -3185,6 +3346,7 @@ inline Result<TriMesh> tessellate_impl(const Brep& brep, const TessellationOptio
   state.edges.resize(brep.edges().size());
   state.vertices.resize(brep.vertices().size());
   state.vertex_sampled.assign(brep.vertices().size(), 0);
+  state.edge_deflection.assign(brep.edges().size(), 0.0);
   if (allow_box_fast_path && tessellate_box_fast_path(state, brep, faces)) {
     tessellate_snap_cone_rims(state.mesh, brep, options.deflection);
     return std::move(state.mesh);
@@ -3198,6 +3360,7 @@ inline Result<TriMesh> tessellate_impl(const Brep& brep, const TessellationOptio
                                     : sample_curved_face(state, brep, id, options);
     if (!status.has_value()) return status.error();
   }
+  if (state.planar_repair) tessellate_drop_unreferenced_positions(state.mesh);
   tessellate_snap_cone_rims(state.mesh, brep, options.deflection);
   return std::move(state.mesh);
 }
