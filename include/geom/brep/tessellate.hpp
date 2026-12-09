@@ -2286,6 +2286,36 @@ inline Result<void> tessellate_trimmed_rings(TessellateState& state, const Brep&
     ring.outer = loop.outer;
     double previous_u = 0.0;
     bool has_previous_u = false;
+    // A loop that wraps the chart's seam uses one edge twice, once in each
+    // direction: the window opens between the two traversals, and the row where
+    // they meet is collapsed to a single point in space, so the chart width of
+    // that row comes from the loop's structure, not from a projection.
+    bool wraps_seam = false;
+    {
+      std::vector<std::uint32_t> edges;
+      CoedgeId probe = loop.start;
+      std::size_t probe_count = 0;
+      while (!probe.is_null() && probe_count++ <= coedge_limit) {
+        const Coedge& walk = brep.coedge(probe);
+        bool repeated = false;
+        for (const std::uint32_t seen : edges) {
+          if (seen == walk.edge.index()) {
+            repeated = true;
+            break;
+          }
+        }
+        if (repeated) {
+          wraps_seam = true;
+          break;
+        }
+        edges.push_back(walk.edge.index());
+        const CoedgeId next = walk.next;
+        if (next.is_null() || next == loop.start) break;
+        probe = next;
+      }
+    }
+    bool window_opened = false;
+    CoedgeId previous_coedge{};
     CoedgeId coedge_id = loop.start;
     std::size_t coedge_count = 0;
     if (coedge_id.is_null()) {
@@ -2296,6 +2326,27 @@ inline Result<void> tessellate_trimmed_rings(TessellateState& state, const Brep&
         return Error{Errc::invalid_topology, "tessellate: coedge cycle is cyclic", id.index(), 0u};
       }
       const Coedge& coedge = brep.coedge(coedge_id);
+      // A loop that wraps the chart's seam traverses one edge in both directions,
+      // and the window opens between the two traversals. The row where they meet
+      // collapses to a single 3D point, so the far corner a whole period away
+      // cannot be projected: it is inserted here, and every sample that follows
+      // unwraps against it.
+      const bool seam_return =
+          !previous_coedge.is_null() && brep.coedge(previous_coedge).edge == coedge.edge &&
+          brep.coedge(previous_coedge).reversed != coedge.reversed;
+      if (wraps_seam && !window_opened && seam_return && !ring.points.empty() &&
+          trimmed_collapsed_v(projection, ring.points.back()[1])) {
+        // The traversal that just arrived holds one seam copy of the collapsed row;
+        // the one that starts here holds the other, and the two are one period
+        // apart. Which side the window opens on is the side away from the ring's
+        // first point: unwrapping toward the copy behind would fold the window onto
+        // the seam.
+        const double apex_u = ring.points.back()[0];
+        const double away = std::abs(apex_u - ring.points.front()[0]) > kPi ? -1.0 : 1.0;
+        previous_u = apex_u + away * 2.0 * kPi;
+        has_previous_u = true;
+        window_opened = true;
+      }
       const Result<std::span<const std::uint32_t>> samples =
           tessellate_edge_positions(state, brep, coedge.edge, deflection);
       if (!samples.has_value()) return samples.error();
@@ -2307,23 +2358,13 @@ inline Result<void> tessellate_trimmed_rings(TessellateState& state, const Brep&
         if (!raw_uv.has_value()) return raw_uv.error();
         Point2d value = raw_uv.value();
         if (projection.periodic_u() && has_previous_u) {
-          // A whole-period step between neighbours is not a seam crossing to unwrap
-          // away: it is the chart window's far corner on a collapsed row, where the
-          // loop steps from one seam copy of a vertex to the other. Keeping the raw
-          // value opens the window; unwrapping it would fold the window onto the
-          // seam and leave a ring that bounds the chart's complement.
-          const double step = value[0] - previous_u;
-          const double turns = std::round(step / (2.0 * kPi));
-          if (!(trimmed_collapsed_v(projection, value[1]) &&
-                std::abs(step - turns * 2.0 * kPi) <= kTrimmedSampleEps && turns != 0.0)) {
-            value[0] = face_uv_unwrap(value[0], previous_u);
-          }
+          value[0] = face_uv_unwrap(value[0], previous_u);
         }
         // A collapsed row holds two seam copies of one 3D point, and the chart puts
         // them on opposite sides: the repeated position is a real corner of the
         // window, not a redundant sample. Only a sample that repeats the position
         // AND the uv point is dropped.
-        if (!ring.positions.empty() && ring.positions.back() == index &&
+if (!ring.positions.empty() && ring.positions.back() == index &&
             std::abs(value[0] - ring.points.back()[0]) <= kTrimmedSampleEps &&
             std::abs(value[1] - ring.points.back()[1]) <= kTrimmedSampleEps) {
           continue;
@@ -2333,6 +2374,7 @@ inline Result<void> tessellate_trimmed_rings(TessellateState& state, const Brep&
         ring.points.push_back(value);
         ring.positions.push_back(index);
       }
+      previous_coedge = coedge_id;
       coedge_id = coedge.next;
     } while (!coedge_id.is_null() && coedge_id != loop.start);
     if (coedge_id.is_null()) {
@@ -2348,7 +2390,7 @@ inline Result<void> tessellate_trimmed_rings(TessellateState& state, const Brep&
       return Error{Errc::degenerate, "tessellate: trimmed loop has fewer than three samples",
                    id.index(), 0u};
     }
-    if (projection.periodic_u()) tessellate_expand_collapsed_ring(ring, projection);
+    if (projection.periodic_u() && !window_opened) tessellate_expand_collapsed_ring(ring, projection);
     const int winding = ring_orientation2(ring.points);
     if (winding == 0) {
       return Error{Errc::degenerate, "tessellate: trimmed loop has no area", id.index(), 0u};
@@ -2617,14 +2659,32 @@ inline Result<void> tessellate_trimmed_face(TessellateState& state, const Brep& 
       pieces = tessellate_split_periodic_ring(outer.front());
     }
     if (pieces.has_value()) {
+      bool split = true;
       for (std::size_t piece = 0; piece < 2; ++piece) {
         std::vector<TessellateTrimmedRing> polygon;
         polygon.push_back(pieces.value()[piece]);
         for (const TessellateTrimmedRing& hole : assigned_holes[piece]) polygon.push_back(hole);
         const Result<std::vector<std::array<std::uint32_t, 3>>> part =
             tessellate_trimmed_polygon_triangles(std::move(polygon), state, projection, id, mesher_edge);
-        if (!part.has_value()) return part.error();
+        if (!part.has_value()) {
+          // A ring that already carries both seam copies of the collapsed row spans
+          // the whole chart window and is simple; the cut that keeps the two halves
+          // on one side of the weld grazes the trim curve there, so the ring is
+          // triangulated in one piece, the way the mass path triangulates it.
+          split = false;
+          break;
+        }
         triangles.insert(triangles.end(), part.value().begin(), part.value().end());
+      }
+      if (!split) {
+        triangles.clear();
+        std::vector<TessellateTrimmedRing> polygon;
+        polygon.push_back(outer.front());
+        for (const TessellateTrimmedRing& hole : holes) polygon.push_back(hole);
+        const Result<std::vector<std::array<std::uint32_t, 3>>> whole =
+            tessellate_trimmed_polygon_triangles(std::move(polygon), state, projection, id, mesher_edge);
+        if (!whole.has_value()) return whole.error();
+        triangles = std::move(whole.value());
       }
     } else {
       std::vector<TessellateTrimmedRing> polygon;

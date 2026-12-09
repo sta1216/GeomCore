@@ -237,12 +237,13 @@ TEST_CASE("nurbs cone boolean: the mesh is still deferred") {
   const geom::Brep cone = cone_cutter();
 
   const double expected[2] = {11.943115325352016, 12.764118205490149};
-  // Where each body stops today (M4d-7b Part C, 2026-12-08). The hole keeps its
-  // 3D-collinear samples now, so the wall's constrained mesh is refused and the
-  // ear-clip fallback cannot place the region the seam leaves; the union gets
-  // further and stops in the sag check. Neither is the old rectilinear refusal.
-  const geom::Errc stops[2] = {geom::Errc::degenerate, geom::Errc::unsupported};
-  const char* const messages[2] = {"triangulate_trimmed_domain: triangulation failed",
+  // Where each body stops today (M4d-7c Task 3, 2026-12-09). The cone's window
+  // ring no longer stops the difference: what is left there is the refinement
+  // budget, which the M4d-7c sweep work is meant to bring down. The union gets as
+  // far as the sag check. Neither is the old rectilinear refusal, and neither
+  // meshes yet.
+  const geom::Errc stops[2] = {geom::Errc::numeric_failure, geom::Errc::unsupported};
+  const char* const messages[2] = {"tessellate: trimmed face refinement budget is exhausted",
                                    "tessellate: trimmed face does not follow the surface"};
   int index = 0;
   for (const geom::SolidBooleanOp op :
