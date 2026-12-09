@@ -153,6 +153,36 @@ Implemented on 2026-12-09 as two routing gates, both already in the tree:
   `O(n^2 log n)` and also gives better fans. Do not start there: the gate is
   cheaper and already bounded.
 
+## Part D: the tessellation's ring must open the chart window
+
+Found on 2026-12-09 while testing the difference at `5e-1`. The mass path's ring for
+its cone face was already the chart window (`probe_win`: `27` points, twice-area
+`17.887`, both seam corners, no crossings, `24` triangles), but the tessellation's own
+ring builder refused the same face at every deflection. Two defects, both fixed:
+
+- **The far seam corner was never sampled.** The cone's trim loop traverses the seam
+  edge twice, up and back, and every sample of that edge is the same 3D vertex, so the
+  loop never emits a sample at `u = 2 pi` on the apex row; the ring closed through the
+  seam and bounded the trim lens. `tessellate_trimmed_rings` now detects the seam return
+  (same edge, opposite direction, landing on a collapsed row) and unwraps the returning
+  copy one period away from the ring's first point
+  (`away = |apex_u - front_u| > pi ? -1 : +1`). The direction cannot be fixed: always
+  adding a period makes a bare cone's ring span two periods, always subtracting puts the
+  difference body's lens three periods below its base row. The corner is a real sample
+  of the returning edge, unwrapped to the far copy - not a synthesized point.
+- **The half-period split cut across the trim.** `tessellate_trimmed_face` splits every
+  periodic outer ring at half a period so each half stays on one side of the weld, and on
+  the window ring that chord grazes the trim curve: on the real ring `piece 0` (20
+  points) has one proper crossing and fails, `piece 1` (10 points) is fine, the whole
+  ring triangulates in `26` triangles. The split is now tried first and, when a piece
+  cannot be triangulated, the whole ring is retried once - a ring carrying both seam
+  copies spans exactly one period and is simple, and the mass path triangulates it whole.
+
+Measured after both fixes: `difference 5e-1 ok` (`2154` triangles, `1079` positions,
+`0` open, `0` non-manifold), `difference 1e-3` refuses only in
+`tessellate: trimmed face refinement budget is exhausted`; the intersection is unchanged
+at `5e-1` (`1996` triangles, `0` open) and refuses in the same budget at `1e-3`; the
+union still stops at `5e-1` on its planar face and at `1e-3` in the sag check.
 ## Rejected alternatives
 
 - **Drop samples to make the ring small** (decimate, merge collinear-in-uv
@@ -179,7 +209,11 @@ Implemented on 2026-12-09 as two routing gates, both already in the tree:
   triangle count, with every interior edge at most `1.15 * h`.
 - The mass numbers above do not move, and the full Release suite stays green.
 - The deferred case (`nurbs cone boolean: the mesh is still deferred`) flips to
-  `REQUIRE(tessellate(...).has_value())` for the difference and the union.
+  `REQUIRE(tessellate(...).has_value())` for the difference and the union. The
+  difference must reach `1e-3` first: after Part D it meshes at `5e-1` (`2154`
+  triangles, `1079` positions) and stops at `1e-3` on
+  `tessellate: trimmed face refinement budget is exhausted`, which is Part B's
+  remaining over-refinement.
 
 ## Tasks
 
@@ -207,6 +241,10 @@ Implemented on 2026-12-09 as two routing gates, both already in the tree:
    at spacing `h` instead of halving; measure with `probe_h` and `probe_tess3`.
 4. Part A: verify the pipeline passes `mesher_edge` as the only length, and that
    spatially collinear runs are the only samples the mesher drops.
+4b. Part D (added 2026-12-09): open the chart window in the tessellation's ring.
+   DONE 2026-12-09 - the seam-return corner and the whole-window split skip, with
+   the `2154`-triangle `5e-1` difference mesh as the evidence; the unit case
+   `tessellate: an open window ring is triangulated in one piece` pins the helper.
 5. Re-measure `probe_mesh`, `probe_tess`, `probe_weld` at `5e-1`, `1e-3` and
    `1e-4`; flip the deferred case; run the cone lane and the trimmed-sampling
    lane; full Release suite; ADR-0049 resolution paragraph; plan
