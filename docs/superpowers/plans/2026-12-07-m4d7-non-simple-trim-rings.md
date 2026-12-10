@@ -95,3 +95,27 @@ apex row merged, so the ring wraps the chart and is not a simple polygon. That
 work, plus the refinement convergence and watertightness it needs, is scoped in
 `docs/superpowers/specs/2026-12-07-m4d7b-periodic-trim-windows-design.md`
 (M4d-7b). The M4d-7 Task 3/4 text above stays as the record of what was planned.
+
+## Status as delivered (2026-12-10)
+
+M4d-7b and M4d-7c are delivered as far as the mesher arc goes:
+
+- **M4d-7b landed** (`289977d`, `304903d`): the tessellation opens the cone
+  chart's window ring in its own periodic layout, so the ring of a full chart
+  window is a simple polygon again, and both seam copies of the collapsed apex
+  stay on the ring.
+- **M4d-7c landed for planar faces** (`e74ff8a`): a planar ring that crosses
+  itself is repaired by re-sampling the boundary edge that takes part in the
+  crossing, bounded to two rounds. The prism x cone union tessellates at `5e-1`
+  (watertight, 1616 triangles, mass unchanged) instead of failing with
+  `tessellate: planar face triangulation failed`.
+- **M4d-7c is open for the curved faces at `1e-3`.** `difference` and
+  `intersection` still refuse, and the measured reason is not the refinement
+  budget: the sag loop chases circumferential chords whose midpoint is already a
+  mesh vertex, and the triangles that remain above the deflection are the
+  chart's own chord error (`h^2/(8R)` against a target that assumes `R = 1`).
+  Closing it needs anisotropic u spacing on the cone chart. See the 2026-12-10
+  update in `docs/adr/0049-non-simple-trim-rings.md` and the M4d-7c ledger.
+- The deferred case `nurbs cone boolean: the mesh is still deferred` stays; the
+  target behaviour is pinned by the skipped case `nurbs cone boolean: the fine
+  deflection tessellates the cavity`.

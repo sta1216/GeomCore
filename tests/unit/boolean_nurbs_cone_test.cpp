@@ -199,6 +199,26 @@ TEST_CASE("nurbs cone boolean: the union tessellates across the crescent") {
   for (const auto& [edge, count] : uses) CHECK(count == 2);
 }
 
+TEST_CASE("nurbs cone boolean: the fine deflection tessellates the cavity" * doctest::skip(true)) {
+  // At a micrometer the cone face still refuses: the chart triangulation lays
+  // 60-degree chords on the last row below the collapsed apex, the sag loop
+  // chases chords whose midpoint is already a mesh vertex (see ADR-0049 and
+  // the M4d-7c ledger), and the seven triangles the centroid pass cannot
+  // shrink stay above the deflection. The case pins the behaviour the arc
+  // has to reach; it is skipped until the refinement criterion is fixed.
+  const geom::Brep prism = section_prism(3.0, kTolerance);
+  const geom::Brep cone = cone_cutter();
+  for (const geom::SolidBooleanOp op :
+       {geom::SolidBooleanOp::difference, geom::SolidBooleanOp::intersection}) {
+    const geom::Result<geom::Brep> body = boolean(prism, cone, op, kTolerance);
+    REQUIRE(body.has_value());
+    const geom::Result<geom::TriMesh> mesh =
+        geom::tessellate(body.value(), geom::TessellationOptions{.deflection = 1e-3});
+    REQUIRE_MESSAGE(mesh.has_value(), mesh.error().message);
+    CHECK(!mesh.value().triangles.empty());
+  }
+}
+
 TEST_CASE("nurbs cone boolean: the difference weighs") {
   // ADR-0049: the difference body's cone face is the cavity wall the cone cuts
   // into the prism. Its trim ring spans a full chart window and closes it across

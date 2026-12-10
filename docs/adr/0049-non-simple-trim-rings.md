@@ -110,3 +110,39 @@ M4d-7 delivered the mass half and corrected this record:
   is not a simple polygon. The refinement-convergence gap remains too. Both are
   scoped in
   `docs/superpowers/specs/2026-12-07-m4d7b-periodic-trim-windows-design.md`.
+
+## Update (2026-12-10): the 1e-3 mesh half, measured
+
+M4d-7c closed the planar half of the mesher gap and pinned down the curved half
+without closing it.
+
+- **Closed.** A planar face whose ring self-crosses now re-samples the boundary
+  edge that takes part in the crossing and retries, bounded to two rounds
+  (`tessellate_planar_face` in `include/geom/brep/tessellate.hpp`). The union of
+  the teardrop prism and the cone tessellates at `5e-1`: the crescent face at
+  `z = 0.6` is bounded by the 673-sample unit-arc trace on one side and by the
+  cone base circle on the other, and the circle's two chords dipped inside the
+  unit arc and crossed it, so every triangulator refused the ring. Before the
+  fix the ring was non-simple (`crossings=2`), after it the union's mesh is
+  watertight with 1616 triangles and its mass does not move.
+- **Open.** `difference` and `intersection` still refuse at `1e-3`, and the
+  refusal is not the budget it reports. The mesh handed to the sag refinement is
+  sound (face 7 of `difference`: 7017 triangles, every interior edge shared by
+  two triangles, 9 failing edges). During the refinement 56166 of the 56200
+  split points turn out to be positions the mesh already has: the failing chords
+  are circumferential chords one row below the apex whose third vertex sits
+  exactly at the chord's u midpoint, so splitting them duplicates that vertex and
+  shatters the mesh instead of refining it. When those chords are skipped, the
+  per-triangle centroid check names the real residual: a handful of triangles
+  whose sag is `1.15e-3 .. 1.38e-3` against a `1e-3` deflection, and splitting
+  them through their centroids does not shrink it.
+- **Why.** `mesher_edge = clamp(sqrt(8*deflection), 1e-2, 0.5)` assumes unit
+  curvature radius, while a chord of length `h` on a surface of radius `R` sags
+  `h^2/(8R)`. On the cone chart `R` falls to zero at the collapsed apex row, so a
+  uv-uniform target cannot hold the deflection anywhere near it. The chart needs
+  anisotropic spacing (u spacing that shrinks with `R`), which the constrained
+  Delaunay mesher does not model.
+- The deferred case therefore stays deferred. The behavior the arc has to reach
+  is pinned by the skipped case `nurbs cone boolean: the fine deflection
+  tessellates the cavity`, and the measurements are in
+  `.superpowers/sdd/m4d7-non-simple-trim-rings/progress.md`.
