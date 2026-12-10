@@ -161,86 +161,160 @@ chord is non-conforming, so the loop's split at that midpoint cannot change the 
 appends a duplicate, the children have zero uv area, and the next 60-degree chord appears.
 That is the 56200-split budget blow-up, reproduced at any scale.
 
-### 7.2 Decision: repair the T-junctions, selected by sag
+### 7.2 Decision: reuse the existing vertex at the point of append
 
-R2 becomes a **conforming repair of near-edge vertices inside the refinement pass**, not a
-ring-run collapse. Three reasons, all measured:
+R2 is **not** a ring-run collapse (reason 1 of the previous draft still holds: the apex row is
+already one vertex, and collapsing the 1.5687 row would change a mesh that is correct in uv).
+It is also **not** a pre-pass T-junction repair, which was built and measured this session:
 
-1. A ring collapse has nothing left to do: the apex samples are already one vertex, and a
-   collapse of the 1.5687 row would change a mesh that is correct in uv.
-2. An unconditional T-junction repair is not allowed: the accepted 5e-1 face 7 also has one
-   (`tri=(800,1050,1062)`, where 1050 lies on 800-1062), so repairing every T-junction
-   would move the 5e-1 counts. The repair must be selected by the same sag criterion the
-   loop uses; those 5e-1 rulings are straight, sag 0, and are not selected.
-3. A pre-pass is simpler than a per-split repair: the T-junctions exist at entry, so
-   repairing them once leaves the loop's adjacency bookkeeping untouched.
+- the pre-pass repaired the synthetic four-triangle fan, but the refined mesh still carried two
+  coincident positions (`0` and `1.7e-18` apart): the chords `(a,c)` and `(m,d)` are the two
+  diagonals of a chart rectangle and share the uv midpoint `(0.25*step, 1.5494)`, so both splits
+  append the same surface point; neither existed when the pre-pass ran;
+- in production one chord's midpoint can coincide with a vertex that only appears during the
+  run, and several chords in one round can land on the same 3D point; the only place that sees
+  every appended point is the append itself.
+
+The change therefore lives inside `tessellate_refine_trimmed_edges` and reuses a vertex the mesh
+already has at the moment of the split. It is selective by construction: it fires only when the
+split point is within `1e-9 * extent` of an entry vertex, and an entry vertex on a straight
+ruling (the 5e-1 face 7 T-junction `tri=(800,1050,1062)`, sag 0) is never a split point, so the
+5e-1 meshes keep their topology (guard: the explicit counts in 7.5).
 
 ### 7.3 The change
 
-New `detail::tessellate_repair_near_edge_vertices(state, projection, triangles, deflection,
-face, &repairs)` in `include/geom/brep/tessellate.hpp`, called at the top of
-`tessellate_refine_trimmed_edges` (`:2221`) before the adjacency map is built. It returns
-the number of repairs (expected 0 on every 5e-1 mesh). For every interior edge `a-b` of the
-alive mesh:
+Inside `detail::tessellate_refine_trimmed_edges` (`include/geom/brep/tessellate.hpp:2264`),
+before the sweep:
 
-- compute the chord sag exactly as the loop does (uv midpoint, `face_uv_eval`, the
-  `tessellate_cone_radial_sag_square` override for cones); skip unless
-  `sag > 0.9 * deflection`;
-- take the two adjacent triangles; let `m` be the third vertex of the partner triangle, so
-  the pair is `t0 = (a,b,c)` and `t1 = (b,m,a)`;
-- skip unless `m`'s 3D lift is within `1e-9 * scale` of the uv midpoint of `a-b` (the R1
-  test, now with the loop's own adjacency);
-- require `t1`'s 3D area to be at most `1e-24`; otherwise count it as unexpected and leave
-  the pair alone;
-- delete `t1` and replace `t0` by `(a,m,c)` and `(m,b,c)`. `m` is an existing vertex, so no
-  position is appended.
+- `entry_positions = state.mesh.positions.size()`; `entry_extent` = the largest distance from
+  `positions[0]`; `duplicate_tolerance = 1e-9 * entry_extent`; `duplicate_cell =
+  max(2 * duplicate_tolerance, 1e-12)`;
+- a `std::map<std::uint64_t, std::vector<std::uint32_t>> position_grid` over the entry
+  vertices, keyed by `cell_hash(ix, iy, iz) = ix*73856093 ^ iy*19349663 ^ iz*83492791` with
+  `ix = floor(x / duplicate_cell)`; `existing_vertex(point)` scans the 27 neighbouring cells
+  and returns the index within tolerance (`std::optional<std::uint32_t>`). The grid is kept
+  current: every point appended later in the same pass is inserted, because in the production
+  cascade the coincident partner is itself created during the run (DUPLOC `j=7424` is past
+  the 7390 entry positions, and the trace shows one uv point split 90 times).
 
-Iterate until no repair fires (one repair can expose another). Positions never change;
-triangles shrink by one per repair. The repaired chords disappear, and the 60-degree chords
-of that row become 30-degree ones with `sag = r (1 - cos 15) = 4.7e-4 < 9e-4`. If a chord is
-still over the limit and its midpoint coincides with a vertex but no degenerate partner
-exists, leave it unsplit: the final centroid check then reports "trimmed face does not
-follow the surface" instead of exhausting the budget.
+At the split point (replacing the unconditional `tessellate_append_point` at `:2391`):
+
+- if `existing_vertex(surface_middle)` has a value, `mid = *existing`; otherwise append as
+  before. The existing `0.999 * edge_length` degenerate guard then runs unchanged;
+- in the `added` loop, a piece with a repeated index (`piece[0]==piece[1]`, `piece[1]==piece[2]`
+  or `piece[2]==piece[0]`) is skipped: it is the zero-width remnant of the triangle that spanned
+  the reused vertex.
+
+The dropped piece is the repair, not a side effect: when `mid` is the third vertex of one of
+the two adjacent triangles (the chart-degenerate T-junction partner, measured `det` 1e-12), that
+triangle's two pieces both carry a repeated index, so both disappear, while the other triangle
+of the pair is split at `mid` into two conforming pieces. The pair is replaced by that split,
+and nothing is lost: the partner has zero chart area. A vertex shared by more than two
+triangles needs no special case: every triangle that spans it is split along the same edge and
+its zero-width piece is dropped, and the remaining pieces still share the reused vertex.
 
 ### 7.4 RED test
 
-`tests/unit/tessellate_trimmed_test.cpp`, new case "trimmed tessellation: a near-apex chord
-splits at its existing vertex (M4d-7c)":
+`tests/unit/tessellate_trimmed_test.cpp`, case "trimmed tessellation: a near-apex chord splits
+at its existing vertex (M4d-7c)":
 
 - cone `geom::make_cone(Point3d{0,0,0}, Vec3d{0,0,1}, 1.0, 1.6, 1e-9)` (include
   `<geom/brep/primitives.hpp>`); projection `face_uv_projection(cone, cone.face(lateral),
   1e-9)`;
-- positions from `face_uv_eval(projection, ...)`: `a = (0, 1.568731773947)`,
-  `b = (1.047197551197, 1.568731773947)`, `m = (0.523598775598, 1.568731773947)`,
-  `c = (0.523598775598, 1.53)`, `d = (0, 1.53)`, `e = (1.047197551197, 1.53)`;
-- triangles `{(a,b,c), (b,m,a), (m,a,d), (b,m,e)}` - the sliver `(b,m,a)` is the partner
-  whose edge `a-b` the chord uses; `TessellateState` built as in the existing
-  projection-failure case (`:330-357`); call `tessellate_refine_trimmed_edges(state,
-  projection.value(), triangles, {}, 1e-3, lateral)`;
-- assertions, all of which fail today: no error; no two positions within
-  `1e-9 * scale`; every edge used by exactly two triangles; no triangle with a repeated
-  index; no triangle with 3D area below `1e-30`.
+- positions from `face_uv_eval(projection, ...)`: near-apex row `a = (0, 1.568731773947)`,
+  `m = (0.523598775598, 1.568731773947)`, `b = (1.047197551197, 1.568731773947)`; row below
+  `d = (0, 1.5374)`, `e = (0.523598775598, 1.5374)`, `f = (1.047197551197, 1.5374)`;
+- triangles `{(a,m,b), (a,e,b), (a,d,e), (e,b,f)}`: `(a,m,b)` is the chart-degenerate
+  T-junction partner of the chord `(a,b)` and `(a,e,b)` is the real triangle that spans it (a
+  first draft used a rectangle with `m` below the row, which made two diagonals share one uv
+  midpoint - an artifact of the test, fixed by keeping the patch manifold);
+  `TessellateState` built as in the existing projection-failure case (`:330-357`); call
+  `tessellate_refine_trimmed_edges(state, projection.value(), triangles, {}, 1e-3, lateral)`;
+- assertions, all of which fail before the change: no error; no two positions within
+  `1e-9 * scale`; no triangle with a repeated index; no triangle with 3D area below `1e-30`.
 
-Today the split appends a seventh position 7e-13 from `m` and the fan opens up - the
-section 1 cascade at small scale.
+Confirmed 2026-12-10: the case fails before the change with `tessellate: trimmed face
+refinement budget is exhausted` (9 assertions, only `refined.has_value()` failing), i.e. the
+four-triangle fan reproduces the production failure, not a projection or watertightness error.
 
-### 7.5 Acceptance and guardrails
+**The synthetic fan is the minimal reproduction, not the acceptance target.** It has four
+triangles and one coincident vertex; production (7.5) has thousands and a vertex can be shared
+by several triangles and appear on several rings. The unit test locks the mechanism; the probe
+locks the behaviour.
 
-- `probe_tess.cpp`: 1e-3 and 1e-4 tessellate for difference, intersection and union; the
-  repair count is greater than 0 on difference face 7 and intersection face 2; the 5e-1
-  repair count is 0 and counts `2154/1079`, `1996/1000`, `1616/810` and masses
-  `11.9430783044355`, `0.755287327798986`, `12.7640811833456` do not move.
-- The three pinned tests flip: `tests/unit/boolean_nurbs_cone_test.cpp:105`, `:278`, and
-  `:202` unskipped.
-- Four lanes plus the full suite. `hash_mesh` will change for the repaired meshes: the
-  guard is the explicit counts above, not the hash.
+### 7.5 Acceptance (production first)
+
+Run the production probe `C:\Users\Vince\AppData\Local\Temp\geom_probe_pinch\probe_tess.cpp`
+(teardrop profile of two arcs and two cubics extruded to height 3.0, booleaned with
+`make_cone(Point3d{-0.4,-0.4,0.6}, Vec3d{0,0,1}, 0.7, 1.6, 1e-9)` under
+`CurvedBooleanOptions{1e-5}`):
+
+1. `difference`, `intersection` and `union` tessellate at `deflection = 1e-3` **and** `1e-4`
+   (no REFUSED);
+2. each mesh is watertight: `open = 0`, `nonmanifold = 0` (no edge used once or three times),
+   and every triangle passes the final centroid check (the probe's `longest` stays at or below
+   the deflection; no "does not follow the surface");
+3. the 5e-1 meshes are unchanged bit for bit: triangles/positions `2154/1079`, `1996/1000`,
+   `1616/810`; masses `11.9430783044355`, `0.755287327798986`, `12.7640811833456`;
+4. four lanes (56 cases) and the full suite (1353 cases) pass;
+5. the three pinned tests flip: `tests/unit/boolean_nurbs_cone_test.cpp:105`, `:278`, and
+   `:202` unskipped.
+
+Do not reach acceptance by relaxing the centroid check, the split budget or the deflection; a
+remaining refusal is a new finding to record at 1e-3/1e-4.
 
 ### 7.6 Stop rules and rollback
 
-- If the repair fires on any 5e-1 mesh, the selection criterion is wrong: stop and report,
-  do not widen the tolerance.
-- If 1e-3 still refuses after the repair, record the new failure (centroid or watertight)
-  and stop for design review. The union's 7 centroid failures (1.15e-3..1.38e-3 on face 7)
-  are a separate defect and are not part of R2.
-- Rollback: one `git revert`. The change is one function plus one call, no header or ABI
-  change.
+- If the reuse fires on any 5e-1 mesh (counts move), the tolerance is too wide: stop and
+  report; do not widen it.
+- If 1e-3 still refuses, record which check fails (centroid or watertight) and stop for design
+  review. The union's 7 centroid failures (1.15e-3..1.38e-3 on face 7) are a separate defect
+  and are not part of R2.
+- Rollback: `git revert` of one commit; the change is one function, no header or ABI change.
+
+## 8. Measured outcome of R2 (2026-12-10; code reverted, this specification kept)
+
+The mechanism of 7.3 was implemented and measured end to end. It is correct and it is
+not sufficient:
+
+- **Unit level: correct.** The case of 7.4 passes with 61 assertions (no duplicate
+  positions, no repeated index, no degenerate triangle) once the reuse, the
+  repeated-index piece drop and the `collapsed == 2` guard are in place.
+- **Production: unchanged.** At 1e-3 the probe still reports
+  `difference REFUSED (4) face=7 refinement budget is exhausted`,
+  `intersection REFUSED (4) face=2 refinement budget is exhausted` and
+  `union REFUSED (6) face=7 does not follow the surface`. The 5e-1 counts
+  (`2154/1079`, `1996/1000`, `1616/810`) and the three masses are bit-identical, so the
+  reuse does not touch the accepted meshes.
+- **Trace.** With `GEOM_TRACE` on face 7 (entry `pos = 7390`, `tris = 7017`) the last
+  splits are alternating pairs:
+  `s=56187 a=7193 b=7415 mid=35496 reused=0 sag=1.833e-03 len=1.368e-02` - it appends
+  the missing 30-degree sample of the near-apex row - followed by
+  `s=56188 a=5106 b=35496 mid=7415 reused=1 coll=1 duv=3.8e-10` - it reuses the sample
+  at u = 2.6046 that the first chord needed (the T-junction repair of 7.3 firing). Each
+  pair inserts one genuine sample and repairs one T-junction, so the duplicates are
+  gone, yet the budget still runs out: 56200 splits, one new position and six triangles
+  per pair, because each repair is followed by another over-limit chord at the same row.
+- **No projection bug.** `face_uv_eval` at u = -3.155 and u = 3.128 agrees to 4e-9, and
+  `face_uv_project` returns 3.128185 for every hint, so the uv midpoint machinery of
+  `tessellate_chord_sag_square` is sound; the wrapped uv in the trace is the seam's
+  period, not an error.
+- **Rejected variants.** A reuse gated on the chord's uv segment failed on the
+  intersection face: it accepted 3D-coincident vertices that were not on the chord and
+  the triangle count grew to 225411 with positions constant (overlapping triangles).
+  A reuse gated only on the chord's uv midpoint (`|duv| <= 1e-6`) is the variant that
+  removed the duplicates; it still refuses.
+
+**What this leaves for the next session.** The loop repairs one T-junction at a time
+correctly, but near the collapsed apex row it cannot converge: the over-limit chord there
+needs a vertex that is also its endpoint's neighbour, and every repair exposes the next
+such chord at a neighbouring azimuth. The next question is therefore not how to split
+these chords but why the CDT's apex-edge bisection creates an interior row at
+`v = 1.5687` (`r = 0.0137`) whose chords exceed `0.9 * deflection` at all. The concrete
+next diagnostic is a queue-level dump after the first few hundred repairs: print both
+endpoints' uv and v of every remaining over-limit chord instead of one split at a time.
+
+Code reverted with `git checkout -- include/geom/brep/tessellate.hpp
+tests/unit/tessellate_trimmed_test.cpp`; only this note and the ledger changed. Probe
+artifacts: `g2_run.log` (uv-midpoint gate), `g3_run.log`, `probe_uv.cpp` in
+`C:\Users\Vince\AppData\Local\Temp\geom_probe_pinch`.
