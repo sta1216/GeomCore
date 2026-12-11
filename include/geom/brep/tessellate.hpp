@@ -126,6 +126,11 @@ struct TessellateState {
   // True when a planar ring was rebuilt from repaired samples, so the mesh holds
   // samples that no triangle references any more.
   bool planar_repair = false;
+  // The faces on either side of each edge, in ascending index order; a side an
+  // edge does not have stays kNoGeometry. Built once per call, on the first edge
+  // whose chord has to be densified.
+  std::vector<std::array<FaceId, 2>> edge_faces;
+  bool edge_faces_built = false;
 };
 
 inline Result<std::uint32_t> tessellate_append_point(TessellateState& state,
@@ -323,6 +328,253 @@ inline Result<std::vector<Point3d>> tessellate_sample_edge(const Brep& brep, Edg
   return samples;
 }
 
+// The two faces an edge bounds, in ascending index order; a side the edge does not
+// have stays kNoGeometry. A boolean's cut edge bounds exactly two faces, and its
+// samples have to sit on both of them at once, so the densifier below needs the
+// pair before it can place a point.
+inline std::array<FaceId, 2> tessellate_edge_face_pair(TessellateState& state, const Brep& brep,
+                                                      EdgeId id) {
+  if (!state.edge_faces_built) {
+    state.edge_faces.assign(brep.edges().size(),
+                            std::array<FaceId, 2>{FaceId{}, FaceId{}});
+    for (const CoedgeId coedge_id : brep.coedge_ids()) {
+      const Coedge& coedge = brep.coedge(coedge_id);
+      if (coedge.edge.index() >= state.edge_faces.size()) continue;
+      std::array<FaceId, 2>& sides = state.edge_faces[coedge.edge.index()];
+      if (sides[0].is_null() || sides[0] == coedge.face) {
+        sides[0] = coedge.face;
+      } else if (sides[1].is_null() || sides[1] == coedge.face) {
+        sides[1] = coedge.face;
+      }
+    }
+    state.edge_faces_built = true;
+  }
+  if (id.index() >= state.edge_faces.size()) return std::array<FaceId, 2>{FaceId{}, FaceId{}};
+  std::array<FaceId, 2> sides = state.edge_faces[id.index()];
+  if (!sides[1].is_null() && sides[1].index() < sides[0].index()) std::swap(sides[0], sides[1]);
+  return sides;
+}
+
+// Three-by-three solve with partial pivoting. The section refinement solves the
+// normal equations of a minimum-norm step every iteration, so the pivots are the
+// only place a near-tangent pair of charts can turn into a division by zero.
+inline bool tessellate_solve3(const double matrix[3][3], const Vec3d& rhs, Vec3d& solution) {
+  double rows[3][4] = {{matrix[0][0], matrix[0][1], matrix[0][2], rhs[0]},
+                       {matrix[1][0], matrix[1][1], matrix[1][2], rhs[1]},
+                       {matrix[2][0], matrix[2][1], matrix[2][2], rhs[2]}};
+  double magnitude = 0.0;
+  for (const auto& row : rows) {
+    for (int column = 0; column < 3; ++column) magnitude = std::max(magnitude, std::fabs(row[column]));
+  }
+  if (!(magnitude > 0.0) || !std::isfinite(magnitude)) return false;
+  for (int column = 0; column < 3; ++column) {
+    int pivot = column;
+    for (int row = column + 1; row < 3; ++row) {
+      if (std::fabs(rows[row][column]) > std::fabs(rows[pivot][column])) pivot = row;
+    }
+    if (!(std::fabs(rows[pivot][column]) > 1e-12 * magnitude)) return false;
+    if (pivot != column) {
+      for (int entry = column; entry < 4; ++entry) std::swap(rows[column][entry], rows[pivot][entry]);
+    }
+    for (int row = column + 1; row < 3; ++row) {
+      const double factor = rows[row][column] / rows[column][column];
+      for (int entry = column; entry < 4; ++entry) rows[row][entry] -= factor * rows[column][entry];
+    }
+  }
+  double back[3] = {0.0, 0.0, 0.0};
+  for (int row = 2; row >= 0; --row) {
+    double accumulated = rows[row][3];
+    for (int column = row + 1; column < 3; ++column) accumulated -= rows[row][column] * back[column];
+    back[row] = accumulated / rows[row][row];
+  }
+  solution = Vec3d{back[0], back[1], back[2]};
+  return std::isfinite(back[0]) && std::isfinite(back[1]) && std::isfinite(back[2]);
+}
+
+// Central-difference tangent of one chart along one parameter axis.
+inline Vec3d tessellate_chart_derivative(const FaceUvProjection& projection, const Point2d& uv,
+                                         int axis, double step) {
+  Point2d forward = uv;
+  Point2d backward = uv;
+  forward[axis] += step;
+  backward[axis] -= step;
+  const Point3d plus = face_uv_eval(projection, forward);
+  const Point3d minus = face_uv_eval(projection, backward);
+  const double scale = 0.5 / step;
+  return Vec3d{(plus[0] - minus[0]) * scale, (plus[1] - minus[1]) * scale,
+               (plus[2] - minus[2]) * scale};
+}
+
+// Projects a point of the carrier chart through both faces and returns how far the
+// two charts drift apart there.
+inline double tessellate_chart_gap(const FaceUvProjection& carrier, const FaceUvProjection& other,
+                                   const Point2d& uv) {
+  const Point3d position = face_uv_eval(carrier, uv);
+  const Result<Point2d> projected = face_uv_project(other, position, 0.0, false);
+  if (!projected.has_value()) return std::numeric_limits<double>::infinity();
+  const Vec3d offset = position - face_uv_eval(other, projected.value());
+  return std::sqrt(dot(offset, offset));
+}
+
+// Moves a point of the carrier chart onto the cut. The two charts cross at a shallow
+// angle along a pinch, so a solve for the four chart parameters only has a usable
+// first-order direction across the cut: the step along the cut is nearly free (the
+// minimum-norm step is huge and the line search then has to shrink it to nothing) and
+// the residual falls by fractions of a percent per iteration. Minimising the gap in
+// the two carrier parameters instead descends the second-order valley and lands on
+// the cut in a dozen steps.
+inline Point2d tessellate_section_parameter(const FaceUvProjection& carrier,
+                                            const FaceUvProjection& other, const Point2d& seed,
+                                            double limit) {
+  constexpr double kStep = 1e-6;
+  Point2d current = seed;
+  double value = tessellate_chart_gap(carrier, other, current);
+  for (int iteration = 0; iteration < 40; ++iteration) {
+    if (value <= limit) break;
+    const Point2d up{current[0] + kStep, current[1]};
+    const Point2d down{current[0] - kStep, current[1]};
+    const Point2d right{current[0], current[1] + kStep};
+    const Point2d left{current[0], current[1] - kStep};
+    const Point2d diagonal{current[0] + kStep, current[1] + kStep};
+    const double up_value = tessellate_chart_gap(carrier, other, up);
+    const double down_value = tessellate_chart_gap(carrier, other, down);
+    const double right_value = tessellate_chart_gap(carrier, other, right);
+    const double left_value = tessellate_chart_gap(carrier, other, left);
+    const double diagonal_value = tessellate_chart_gap(carrier, other, diagonal);
+    const double gradient[2] = {(up_value - down_value) / (2.0 * kStep),
+                                (right_value - left_value) / (2.0 * kStep)};
+    const double inverse_step = 1.0 / (kStep * kStep);
+    double hessian[3] = {(up_value - 2.0 * value + down_value) * inverse_step,
+                         (right_value - 2.0 * value + left_value) * inverse_step,
+                         (up_value + right_value - value - diagonal_value) * inverse_step};
+    if (hessian[0] < 1e-9) hessian[0] = 1e-9;
+    if (hessian[1] < 1e-9) hessian[1] = 1e-9;
+    const double determinant = hessian[0] * hessian[1] - hessian[2] * hessian[2];
+    double move[2];
+    if (determinant > 1e-12 * hessian[0] * hessian[1]) {
+      const double inverse = 1.0 / determinant;
+      move[0] = -(hessian[1] * gradient[0] - hessian[2] * gradient[1]) * inverse;
+      move[1] = -(hessian[0] * gradient[1] - hessian[2] * gradient[0]) * inverse;
+    } else {
+      const double norm = std::sqrt(gradient[0] * gradient[0] + gradient[1] * gradient[1]);
+      if (!(norm > 0.0)) break;
+      move[0] = -gradient[0] / norm * 1e-3;
+      move[1] = -gradient[1] / norm * 1e-3;
+    }
+    double norm = std::sqrt(move[0] * move[0] + move[1] * move[1]);
+    if (norm > 0.05) {
+      move[0] *= 0.05 / norm;
+      move[1] *= 0.05 / norm;
+      norm = 0.05;
+    }
+    if (!(norm > 0.0)) break;
+    double lambda = 1.0;
+    bool moved = false;
+    for (int attempt = 0; attempt < 14; ++attempt) {
+      const Point2d trial{current[0] + lambda * move[0], current[1] + lambda * move[1]};
+      const double trial_value = tessellate_chart_gap(carrier, other, trial);
+      if (trial_value < value) {
+        current = trial;
+        value = trial_value;
+        moved = true;
+        break;
+      }
+      lambda *= 0.5;
+    }
+    if (!moved) break;
+  }
+  return current;
+}
+
+// Densifies one polyline edge by splitting every chord whose midpoint leaves the
+// neighbouring surface by more than a fraction of the deflection. The boolean
+// stores the cut as straight two-point segments wherever its healing could not
+// reattach the traced payload (the cone lateral ring is twenty-one such chords,
+// 0.09 long with a 2.6e-3 sag), and the trimmed mesher never splits a boundary
+// chord because the neighbouring face has to weld to the same vertices. Splitting
+// here, inside the shared per-edge sample cache, keeps the weld: both faces read
+// the same positions and only the count of ring samples grows.
+//
+// The split point is taken on the chart of the carrier, the face whose projection
+// gate is strict - a NURBS patch only inverts a point that really lies on it, while
+// every analytic inverse accepts any point - so a point of the carrier chart is
+// accepted by both faces when the ring is built. It is then slid onto the cut so the
+// neighbouring surface is no further away than the sag allowance, because the surface
+// check measures the centroids of the triangles on both sides.
+inline std::vector<Point3d> tessellate_densify_polyline(TessellateState& state, const Brep& brep,
+                                                        EdgeId id,
+                                                        const std::vector<Point3d>& points,
+                                                        double deflection) {
+  const std::array<FaceId, 2> sides = tessellate_edge_face_pair(state, brep, id);
+  if (sides[0].is_null() || sides[1].is_null()) return points;
+  // The boundary ring must stay rectilinear in uv to 1e-9 for the strip path, so
+  // the projection is solved much tighter than the deflection, as in
+  // sample_curved_face().
+  const double projection_tolerance = std::min(deflection, 1e-10);
+  FaceUvProjection projections[2];
+  for (int side = 0; side < 2; ++side) {
+    const Result<FaceUvProjection> projection =
+        face_uv_projection(brep, brep.face(sides[side]), projection_tolerance);
+    if (!projection.has_value()) return points;
+    projections[side] = projection.value();
+  }
+  int carrier = 0;
+  if (projections[0].is_nurbs != projections[1].is_nurbs) carrier = projections[0].is_nurbs ? 0 : 1;
+  const int other = 1 - carrier;
+  std::vector<Point2d> parameters(points.size());
+  double scale = 0.0;
+  for (std::size_t index = 0; index < points.size(); ++index) {
+    for (int axis = 0; axis < 3; ++axis) scale = std::max(scale, std::fabs(points[index][axis]));
+    const Result<Point2d> projected = face_uv_project(projections[carrier], points[index], 0.0, false);
+    if (!projected.has_value()) return points;
+    parameters[index] = projected.value();
+  }
+  const double sag_limit = 0.35 * deflection;
+  const double shortest_squared = 0.25 * deflection * deflection;
+  struct Sample {
+    Point3d position;
+    Point2d parameters;
+  };
+  std::vector<Sample> chain;
+  chain.reserve(points.size() * 2u + 2u);
+  const auto refine = [&](auto&& self, const Sample& a, const Sample& b, int depth) -> void {
+    const Vec3d chord = b.position - a.position;
+    const double length_squared = dot(chord, chord);
+    if (!(length_squared > shortest_squared) || depth >= 8) return;
+    Point2d seed{};
+    for (int axis = 0; axis < 2; ++axis) seed[axis] = 0.5 * (a.parameters[axis] + b.parameters[axis]);
+    // The split is decided on the straight chord: the section is what the ring has
+    // to follow, and the chord's own midpoint is where it leaves the surface.
+    const double seed_gap = tessellate_chart_gap(projections[carrier], projections[other], seed);
+    if (!(seed_gap > sag_limit)) return;
+    const Point2d solved = tessellate_section_parameter(projections[carrier], projections[other], seed,
+                                                        sag_limit);
+    const Point3d position = face_uv_eval(projections[carrier], solved);
+    // The split has to stay strictly inside the chord and near its midpoint, or it
+    // would fold the ring over itself instead of following the cut.
+    if (!(dot(position - a.position, chord) > 0.0)) return;
+    if (!(dot(position - b.position, chord) < 0.0)) return;
+    Point3d middle{};
+    for (int axis = 0; axis < 3; ++axis) middle[axis] = 0.5 * (a.position[axis] + b.position[axis]);
+    const Vec3d offset = position - middle;
+    if (!(dot(offset, offset) <= 0.25 * length_squared)) return;
+    const Sample split{position, solved};
+    self(self, a, split, depth + 1);
+    chain.push_back(split);
+    self(self, split, b, depth + 1);
+  };
+  chain.push_back(Sample{points.front(), parameters.front()});
+  for (std::size_t index = 1; index < points.size(); ++index) {
+    const Sample start = chain.back();
+    const Sample end{points[index], parameters[index]};
+    refine(refine, start, end, 0);
+    chain.push_back(end);
+  }
+  std::vector<Point3d> densified;
+  densified.reserve(chain.size());
+  for (const Sample& sample : chain) densified.push_back(sample.position);
+  return densified;
+}
 // Position indices of one edge in edge-parameter order, sampled at most once per
 // edge. Endpoints are welded by vertex, interior samples by (edge slot, index).
 // The samples live in the per-edge cache for the rest of the call, so this
@@ -336,10 +588,15 @@ inline Result<std::span<const std::uint32_t>> tessellate_edge_positions(Tessella
   }
   TessellateEdgeSamples& slot = state.edges[id.index()];
   if (!slot.sampled) {
-    const Result<std::vector<Point3d>> samples = tessellate_sample_edge(brep, id, deflection);
+    Result<std::vector<Point3d>> samples = tessellate_sample_edge(brep, id, deflection);
     if (!samples.has_value()) return samples.error();
-    const std::vector<Point3d>& points = samples.value();
     const Edge& edge = brep.edge(id);
+    if (tessellate_polyline_edge_supported(brep, edge)) {
+      std::vector<Point3d> densified =
+          tessellate_densify_polyline(state, brep, id, samples.value(), deflection);
+      samples.value() = std::move(densified);
+    }
+    const std::vector<Point3d>& points = samples.value();
     const bool closed = edge.v0 == edge.v1;
 
     const Result<std::uint32_t> first = tessellate_vertex_position(state, brep, edge.v0);
@@ -3416,6 +3673,8 @@ inline Result<TriMesh> tessellate_impl(const Brep& brep, const TessellationOptio
   state.vertices.resize(brep.vertices().size());
   state.vertex_sampled.assign(brep.vertices().size(), 0);
   state.edge_deflection.assign(brep.edges().size(), 0.0);
+  state.edge_faces.assign(brep.edges().size(),
+                         std::array<FaceId, 2>{FaceId{}, FaceId{}});
   if (allow_box_fast_path && tessellate_box_fast_path(state, brep, faces)) {
     tessellate_snap_cone_rims(state.mesh, brep, options.deflection);
     return std::move(state.mesh);

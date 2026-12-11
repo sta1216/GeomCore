@@ -100,6 +100,17 @@ double relative_gap(double actual, double expected) {
   return std::abs(actual - expected) / std::abs(expected);
 }
 
+void check_watertight(const geom::TriMesh& mesh) {
+  std::map<std::pair<std::uint32_t, std::uint32_t>, int> uses;
+  for (const auto& triangle : mesh.triangles) {
+    for (int k = 0; k < 3; ++k) {
+      const std::uint32_t a = triangle[static_cast<std::size_t>(k)];
+      const std::uint32_t b = triangle[static_cast<std::size_t>((k + 1) % 3)];
+      uses[{std::min(a, b), std::max(a, b)}] += 1;
+    }
+  }
+  for (const auto& [edge, count] : uses) CHECK(count == 2);
+}
 }  // namespace
 
 TEST_CASE("nurbs cone boolean: intersects the prism") {
@@ -275,51 +286,64 @@ TEST_CASE("nurbs cone boolean: the intersection weighs its own volume") {
   CHECK(relative_gap(mass.value().volume + remainder.value().volume, 12.698388980382628) <= 1e-5);
 }
 
-TEST_CASE("nurbs cone boolean: the mesh is still deferred") {
+TEST_CASE("nurbs cone boolean: the difference is still deferred") {
   // M4d-7 Task 2 taught the mass reader to weigh a non-simple trim ring: the
   // cone chart's window ring is kept now instead of being folded onto the seam
   // (see "the apex-row window edge" in trimmed_domain.hpp), so the difference
-  // and the union weigh their analytic volumes. The trimmed-face mesher now
-  // reaches these bodies too (M4d-7b: the constrained Delaunay path replaces the
-  // rectilinear refusal), but the sag-driven refinement still runs out of budget
-  // on the wall patch, so the bodies stay deferred until the sweep-based
-  // refinement lands. This case pins that refusal: never the old rectilinear
-  // one, and never a mesh. M4d-7b Task 5 flips it to REQUIRE(mesh).
+  // weighs its analytic volume. The trimmed-face mesher reaches this body too
+  // (M4d-7b: the constrained Delaunay path replaces the rectilinear refusal) and
+  // M4d-7c's shared-edge densifier removes the coarse cut-chain triangles, so the
+  // union now meshes at 1e-3. The difference still stops at the sag check, but no
+  // longer on a cut chord: what is left is the row the constrained triangulation
+  // builds around the cone apex before any refinement runs (M4d-7c T1b, ledger
+  // 2026-12-11). This case pins the remaining refusal, never the old rectilinear
+  // one; T1b flips it to REQUIRE(mesh).
   const geom::Brep prism = section_prism(3.0, kTolerance);
   const geom::Brep cone = cone_cutter();
+  const geom::Result<geom::Brep> body =
+      boolean(prism, cone, geom::SolidBooleanOp::difference, kTolerance);
+  REQUIRE(body.has_value());
 
-  const double expected[2] = {11.943115325352016, 12.764118205490149};
-  // Where each body stops today (M4d-7c, 2026-12-11). The seam T-junction repair
-  // retired the self-feeding chord that exhausted the difference's refinement
-  // budget, so both bodies now finish refinement and stop at the sag check: what
-  // is left is a trim-ring chord the boolean's intersection sampler places too
-  // coarsely for 1e-3 (M4d-7c design note, section 9). Neither is the old
-  // rectilinear refusal, and neither meshes yet.
-  const geom::Errc stops[2] = {geom::Errc::unsupported, geom::Errc::unsupported};
-  const char* const messages[2] = {"tessellate: trimmed face does not follow the surface",
-                                   "tessellate: trimmed face does not follow the surface"};
-  int index = 0;
-  for (const geom::SolidBooleanOp op :
-       {geom::SolidBooleanOp::difference, geom::SolidBooleanOp::union_}) {
-    const geom::Result<geom::Brep> body = boolean(prism, cone, op, kTolerance);
-    REQUIRE(body.has_value());
-    const geom::Brep& solid = body.value();
+  const geom::Result<geom::TriMesh> coarse =
+      geom::tessellate(body.value(), geom::TessellationOptions{.deflection = 1e-3});
+  REQUIRE(!coarse.has_value());
+  CHECK(coarse.error().code == geom::Errc::unsupported);
+  CHECK(std::string{coarse.error().message} == "tessellate: trimmed face does not follow the surface");
 
-    const geom::Result<geom::TriMesh> coarse =
-        geom::tessellate(solid, geom::TessellationOptions{.deflection = 1e-3});
-    REQUIRE(!coarse.has_value());
-    CHECK(coarse.error().code == stops[index]);
-    const std::string refusal{coarse.error().message};
-    CHECK(refusal == messages[index]);
-
-    const geom::Result<geom::MassProperties> mass =
-        geom::mass_properties(solid, geom::MassPropertiesOptions{});
-    REQUIRE(mass.has_value());
-    CHECK(relative_gap(mass.value().volume, expected[index]) <= 1e-4);
-    ++index;
-  }
+  const geom::Result<geom::MassProperties> mass =
+      geom::mass_properties(body.value(), geom::MassPropertiesOptions{});
+  REQUIRE(mass.has_value());
+  CHECK(relative_gap(mass.value().volume, 11.943115325352016) <= 1e-4);
 }
-
+TEST_CASE("nurbs cone boolean: the coarse cut chain is densified to the deflection") {
+  // M4d-7c T1a. The cone's side of the wall cut is the boolean's 21-chord trace
+  // (0.09 long, chord sag 2.6e-3) and the trimmed mesher never splits a ring edge
+  // because the neighbouring face has to weld to the same vertices. The shared
+  // per-edge sample cache now densifies such a polyline chord to the requested
+  // deflection, so the union follows the cut and meshes watertight at 1e-3. The
+  // trigger is the chord's own sag, never a face-specific rule.
+  //
+  // The difference still refuses at 1e-3, but not because of these chords: its
+  // remaining over-limit triangles sit on a row the constrained triangulation
+  // builds around the cone apex before any refinement runs (T1b, ledger
+  // 2026-12-11). That is why only the union is asserted here.
+  const geom::Brep prism = section_prism(3.0, kTolerance);
+  const geom::Brep cone = cone_cutter();
+  const geom::Result<geom::Brep> joined =
+      boolean(prism, cone, geom::SolidBooleanOp::union_, kTolerance);
+  REQUIRE(joined.has_value());
+  const geom::Result<geom::TriMesh> fine =
+      geom::tessellate(joined.value(), geom::TessellationOptions{.deflection = 1e-3});
+  REQUIRE_MESSAGE(fine.has_value(), fine.error().message);
+  CHECK(!fine.value().triangles.empty());
+  check_watertight(fine.value());
+  // The densified chords are what add samples to the shared edge cache, so the
+  // fine body must carry more than the 810 positions the 5e-1 guard pins.
+  const geom::Result<geom::TriMesh> coarse =
+      geom::tessellate(joined.value(), geom::TessellationOptions{.deflection = 5e-1});
+  REQUIRE_MESSAGE(coarse.has_value(), coarse.error().message);
+  CHECK(fine.value().positions.size() > coarse.value().positions.size());
+}
 TEST_CASE("nurbs cone boolean: kept faces keep the operand's pcurves") {
   // The volume reader integrates the stored pcurve, so a face the cut never
   // touches must carry the prism's own polygon into every result body. M4d-5d
