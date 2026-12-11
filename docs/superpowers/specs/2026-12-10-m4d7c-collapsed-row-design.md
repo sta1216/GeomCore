@@ -318,3 +318,90 @@ Code reverted with `git checkout -- include/geom/brep/tessellate.hpp
 tests/unit/tessellate_trimmed_test.cpp`; only this note and the ledger changed. Probe
 artifacts: `g2_run.log` (uv-midpoint gate), `g3_run.log`, `probe_uv.cpp` in
 `C:\Users\Vince\AppData\Local\Temp\geom_probe_pinch`.
+
+
+## 9 Where the refinement budget goes (2026-12-11)
+
+### 9.1 The queue dump
+
+`GEOM_QUEUE_DUMP=<n>` (temporary, removed afterwards) walks the refinement adjacency when
+the n-th split is about to run and reports every edge whose chord sag still exceeds
+`sag_limit`, with `cnst` = "is this edge in the constrained list". For the difference at
+`deflection = 1e-3`, face 7:
+
+| splits | triangles | positions | over-limit | constrained | free |
+| --- | --- | --- | --- | --- | --- |
+| 1000 | 11013 | 8390 | 56 | 48 | 8 |
+| 5000 | 27013 | 12390 | 56 | 48 | 8 |
+| 20000 | 87013 | 27390 | 56 | 48 | 8 |
+| 40000 | 167013 | 47390 | 56 | 48 | 8 |
+
+The free set is **frozen at eight edges** while the loop runs forty thousand splits, and
+every split adds two triangles. The eight hang off vertex 688 (chart v = 0.3345) with
+lengths 0.100 to 1.072 and sags 1.3e-3 to 1.155e-1; they are popped once, fail the
+"strictly inside" guard (`0.999 * length`) and are never re-queued. The 48 constrained
+edges are trim-ring chords (sag 9.24e-4 to 1.99e-3); the loop skips them by design.
+The intersection face 2 at the same deflection grows instead: 331 over-limit edges at
+1000 splits (48 constrained + 283 free), 1219 at 5000, 8948 at 40000.
+
+### 9.2 The trace: a chart T-junction at the seam
+
+`GEOM_TR2=<from>` prints the first 200 splits from that number. At split 20000 the
+difference face repeats
+
+    T2 s=20000 a=5106 b=27388 mid=27389 len=1.368e-02 sag=1.833e-03
+       ua=(2.080996,1.568732) ub=(3.128193,1.568732) mu=(2.604594,1.568732)
+    T2 s=20001 a=7193 b=27389 mid=27390 len=1.368e-02 sag=1.833e-03
+       ua=(-2.631393,1.568732) ub=(2.604594,1.568732) mu=(-3.154992,1.568732)
+
+The row at `v = 1.568732` (`r = 0.0137`) carries samples every 30 degrees, so a 60-degree
+chord (`len = 1.368e-2`, sag `r * (1 - cos 30) = 1.833e-3`) has its chart midpoint on an
+existing sample - in another 2-pi copy of the seam (`3.128193 - 2*pi = -3.154992`). The
+loop appends that midpoint anyway, producing a vertex 7.5e-13 from the existing one, and
+the copy then forms the same 60-degree chord with the sample on the other side, whose
+midpoint is the first vertex again. That is a chart T-junction: the mid-vertex the chord
+needs already exists as the apex of an adjacent chart-cap triangle, so the chord can never
+be split conformingly and no amount of budget resolves it.
+
+### 9.3 The repair and its measured outcome (uncommitted in this checkout)
+
+`tessellate_refine_trimmed_edges` now builds a 3D hash grid of the entry vertices
+(`tolerance = 1e-9 * extent`, `cell = max(2 * tolerance, 1e-12)`, 27-cell lookup), adds
+every appended point to the grid, and before appending a surface point checks the grid:
+when the point coincides with an existing vertex the edge is **retired** (inserted into a
+`settled` set and never split) instead of inserting a duplicate. Nothing is dropped, so
+the mesh stays closed.
+
+Measured with the production probe:
+
+| body | 5e-1 | 1e-3 |
+| --- | --- | --- |
+| difference | 2154 tris, open 0 | centroid check: 2 triangles at 1.149e-3 and 1.143e-3 |
+| intersection | 1996 tris, open 0 | still the refinement budget (face 2) |
+| union | 1616 tris, open 0 | centroid check (as before) |
+
+The duplicate-vertex growth is gone and the difference moved from "budget exhausted" to a
+two-triangle centroid failure. Both failing triangles are boundary-limited: their long edge
+is a trim-ring chord (ring samples 936/937 plus one appended point 6675), and the loop may
+not split constrained edges. The ring step on that cone (`r ~ 0.375`) is 0.238 rad, whose
+chord sag is 2.6e-3, so the trim curve itself is sampled too coarsely for a 1e-3
+deflection - that has to be fixed in the boolean's curve sampler, not in the mesher.
+
+### 9.4 Intersection's remaining runaway
+
+At split 40000 the intersection face alternates between two vertices (chart u 2.4725 and
+2.2479) and appends one new midpoint per split while the chord length stays near 0.0963
+and the sag near 1.2e-3: the reported sag does not shrink with the chord, so it cannot be
+a chord sag. The next diagnostic is to print both candidate measures for those splits -
+the plain `|chord_middle - face_uv_eval(middle_uv)|` and the cone radial override - and
+see which one refuses to converge.
+
+### 9.5 Settled facts
+
+- The duplicate vertex is a chart T-junction at the seam, not a CDT filter choice, not a
+  projection bug (`face_uv_eval` agrees to 4e-9 across the seam, `face_uv_project` is
+  hint-stable) and not a tolerance choice.
+- Keeping degenerate CDT triangles breaks the 5e-1 open/nonmanifold guards (measured:
+  difference 2155 tris with open = 1, intersection 2003 with open = 10), so the CDT filter
+  stays as it is.
+- The 5e-1 meshes and the three masses are untouched by the repair.
