@@ -289,13 +289,14 @@ TEST_CASE("nurbs cone boolean: the mesh is still deferred") {
   const geom::Brep cone = cone_cutter();
 
   const double expected[2] = {11.943115325352016, 12.764118205490149};
-  // Where each body stops today (M4d-7c Task 3, 2026-12-09). The cone's window
-  // ring no longer stops the difference: what is left there is the refinement
-  // budget, which the M4d-7c sweep work is meant to bring down. The union gets as
-  // far as the sag check. Neither is the old rectilinear refusal, and neither
-  // meshes yet.
-  const geom::Errc stops[2] = {geom::Errc::numeric_failure, geom::Errc::unsupported};
-  const char* const messages[2] = {"tessellate: trimmed face refinement budget is exhausted",
+  // Where each body stops today (M4d-7c, 2026-12-11). The seam T-junction repair
+  // retired the self-feeding chord that exhausted the difference's refinement
+  // budget, so both bodies now finish refinement and stop at the sag check: what
+  // is left is a trim-ring chord the boolean's intersection sampler places too
+  // coarsely for 1e-3 (M4d-7c design note, section 9). Neither is the old
+  // rectilinear refusal, and neither meshes yet.
+  const geom::Errc stops[2] = {geom::Errc::unsupported, geom::Errc::unsupported};
+  const char* const messages[2] = {"tessellate: trimmed face does not follow the surface",
                                    "tessellate: trimmed face does not follow the surface"};
   int index = 0;
   for (const geom::SolidBooleanOp op :

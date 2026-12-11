@@ -2229,6 +2229,66 @@ inline Result<void> tessellate_refine_trimmed_edges(
   const double sag_limit = 0.9 * deflection;
   if (!(sag_limit > 0.0) || triangles.empty()) return {};
   std::sort(constrained.begin(), constrained.end());
+  // A split point that lands on a vertex already in the mesh is a chart
+  // T-junction, not a new sample: the fan around a collapsed row is sampled at
+  // one spacing while its chords can span two, so the projected midpoint of a
+  // chord is the sample in between. Appending it duplicates that vertex
+  // (measured 2026-12-10: 56164 copies 7e-13 apart) and the copy then forms the
+  // same chord again, so the loop spends its whole budget re-inserting the same
+  // point. The edge is instead left unsplit: the vertex it wants is already a
+  // vertex of the surface, and the chord's own sag is bounded by it.
+  double entry_extent = 0.0;
+  for (const Point3d& point : state.mesh.positions) {
+    for (int k = 0; k < 3; ++k) {
+      entry_extent = std::max(entry_extent, std::abs(point[k] - state.mesh.positions[0][k]));
+    }
+  }
+  const double vertex_tolerance = 1e-9 * entry_extent;
+  const double vertex_cell = std::max(2.0 * vertex_tolerance, 1e-12);
+  const auto cell_key = [&](const Point3d& point) -> std::uint64_t {
+    const auto index = [&](double value) -> std::int64_t {
+      return static_cast<std::int64_t>(std::floor(value / vertex_cell));
+    };
+    const std::int64_t ix = index(point[0]);
+    const std::int64_t iy = index(point[1]);
+    const std::int64_t iz = index(point[2]);
+    return (static_cast<std::uint64_t>(ix) * 73856093u) ^
+           (static_cast<std::uint64_t>(iy) * 19349663u) ^
+           (static_cast<std::uint64_t>(iz) * 83492791u);
+  };
+  std::map<std::uint64_t, std::vector<std::uint32_t>> vertex_grid;
+  for (std::size_t i = 0; i < state.mesh.positions.size(); ++i) {
+    vertex_grid[cell_key(state.mesh.positions[i])].push_back(static_cast<std::uint32_t>(i));
+  }
+  const auto existing_vertex = [&](const Point3d& point) -> std::optional<std::uint32_t> {
+    const auto index = [&](double value) -> std::int64_t {
+      return static_cast<std::int64_t>(std::floor(value / vertex_cell));
+    };
+    const std::int64_t ix = index(point[0]);
+    const std::int64_t iy = index(point[1]);
+    const std::int64_t iz = index(point[2]);
+    const double square = vertex_tolerance * vertex_tolerance;
+    for (std::int64_t dx = -1; dx <= 1; ++dx) {
+      for (std::int64_t dy = -1; dy <= 1; ++dy) {
+        for (std::int64_t dz = -1; dz <= 1; ++dz) {
+          const std::uint64_t key = (static_cast<std::uint64_t>(ix + dx) * 73856093u) ^
+                                    (static_cast<std::uint64_t>(iy + dy) * 19349663u) ^
+                                    (static_cast<std::uint64_t>(iz + dz) * 83492791u);
+          const auto it = vertex_grid.find(key);
+          if (it == vertex_grid.end()) continue;
+          for (const std::uint32_t candidate : it->second) {
+            const Point3d& other = state.mesh.positions[candidate];
+            const double ex = point[0] - other[0];
+            const double ey = point[1] - other[1];
+            const double ez = point[2] - other[2];
+            if (ex * ex + ey * ey + ez * ez <= square) return candidate;
+          }
+        }
+      }
+    }
+    return std::nullopt;
+  };
+  std::unordered_set<std::uint64_t> settled;
   const auto key = [](std::uint32_t a, std::uint32_t b) -> std::uint64_t {
     if (a > b) std::swap(a, b);
     return (static_cast<std::uint64_t>(a) << 32) | static_cast<std::uint64_t>(b);
@@ -2274,6 +2334,7 @@ inline Result<void> tessellate_refine_trimmed_edges(
     const auto found = adjacency.find(edge);
     if (found == adjacency.end()) continue;
     if (is_boundary(edge)) continue;
+    if (settled.find(edge) != settled.end()) continue;
     const std::uint32_t a = static_cast<std::uint32_t>(edge >> 32);
     const std::uint32_t b = static_cast<std::uint32_t>(edge & 0xffffffffu);
     // The split point is the chord midpoint projected onto the surface. The
@@ -2306,6 +2367,13 @@ inline Result<void> tessellate_refine_trimmed_edges(
     const Point3d chord_middle{0.5 * (pa[0] + pb[0]), 0.5 * (pa[1] + pb[1]),
                                0.5 * (pa[2] + pb[2])};
     const Point3d surface_middle = face_uv_eval(projection, middle_uv);
+    if (existing_vertex(surface_middle).has_value()) {
+      // The chord midpoint is already a vertex of the mesh: the chord is the
+      // base of a chart cap whose apex is that vertex. Splitting would insert a
+      // duplicate of it, so the edge is retired instead.
+      settled.insert(edge);
+      continue;
+    }
     double sag_square = 0.0;
     for (int k = 0; k < 3; ++k) {
       const double d = chord_middle[k] - surface_middle[k];
@@ -2322,6 +2390,7 @@ inline Result<void> tessellate_refine_trimmed_edges(
     const Result<std::uint32_t> appended = tessellate_append_point(state, surface_middle);
     if (!appended.has_value()) return appended.error();
     const std::uint32_t mid = appended.value();
+    vertex_grid[cell_key(state.mesh.positions[mid])].push_back(mid);
     if (!(edge_length(a, mid) < 0.999 * edge_length(a, b)) ||
         !(edge_length(mid, b) < 0.999 * edge_length(a, b))) {
       continue;
