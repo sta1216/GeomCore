@@ -454,3 +454,51 @@ check; both 5e-1 meshes stay watertight and pass theirs (their counts may change
 bit-identical guard was retired on 2026-12-12); the three mass values stay bit-identical
 (`11.9430783044355`, `0.755287327798986`, `12.7640811833456`); no face- or cone-specific
 special case.
+
+## 11. The trimmed mesh at 1e-3, measured: where the ten remaining cells live
+
+Task T1b was re-opened with four direct probes on `difference` face 7 at 1e-3 (the cone's
+lateral chart, whose collapsed sample is the apex at (-0.4,-0.4,2.2)).  Their result
+overturns the placement recorded in section 10.
+
+*Nothing is dropped.*  Calling `triangulate_trimmed_domain_cdt` directly on the 72-sample
+ring prints `kept=72` and no dropped sample.  The droppable rule at `trimmed_cdt.hpp:229-250`
+is not the defect: it has nothing to drop.  The four coincident-in-3D samples are the seam
+copies of the base circle and of the apex, and they are kept.
+
+*The CDT already fans through the apex.*  The apex carries 26 and 21 incident triangles,
+13 of them inside a 0.02 ball around the axis point; two of those are exactly degenerate in
+3D because both apex copies are vertices of them.  Those caps are not what fails: the sag
+check runs before the 3D-degeneracy filter, and the failing cells are elsewhere.
+
+*Refinement makes face 7 worse.*  Instrumenting the final check non-fatally gives
+`PREREFINE tris=9226 fail=9` then `POSTREFINE tris=11002 fail=66` then the refusal, while
+the same refinement repairs face 3 (`6714 fail=11` to `6774 fail=0`).  `union` at 1e-3 is
+untouched by every experiment in this section (`tris=8838 pos=4421 open=0 nonmanifold=0
+longest=3.000829`).
+
+*The sag has a closed form.*  On a row of radius r a chord of azimuth step du carries sag
+`r(1-cos(du/2))`.  The failing cells sit on the rows at `v=1.568731774` (r=0.0137) and
+`v=1.584365887` (r=0.0068) with du up to 1.047 rad, which gives exactly the measured 1.83e-3.
+At du=0.52 the same row sags 4.6e-4, under `0.9*defl`.
+
+*No cell encloses another vertex.*  Every failing triangle reports `inside=0` when asked how
+many nearby vertices fall inside its uv span, so the mesh is conforming: the cells are
+ordinary chart cells that simply carry no sample between their ends.
+
+The refinement cannot add one, for two structural reasons, both measured.  Retiring a chord
+whose surface midpoint already is a vertex (the existing `existing_vertex` rule) leaves the
+cell unrefinable, which is the original refusal.  Splicing at that vertex instead makes the
+four vertices 5638, 8358, 8599, 8600 a closed tetrahedron (each of its six edges in exactly
+two triangles), so the split rebuilds the same patch every round and the face burns its
+`8*triangles+64` budget with an identical `sag=1.832752e-03 len=0.013679849` print.  A
+centroid-driven split pass fails the same way, on face 3 first and on face 7 as soon as the
+split is retargeted at the failing triangle's longest edge.
+
+Consequence: the ten remaining cells cannot be closed by any change to the connectivity of
+the mesh built over the sampled rows.  The near-collapse rows have to reach `du <= 0.5 rad`
+at `r <= 0.014` by construction -- graded rows whose azimuth step shrinks with the radius --
+so that no chart cell over them exceeds `0.9*defl` however it is triangulated.  That work
+belongs to the ring expansion that produces the rows, not to `trimmed_cdt.hpp` (neither its
+drop rule nor its bisection) and not to `tessellate_refine_trimmed_edges`.  T2 stays
+untouched and unmixed.
