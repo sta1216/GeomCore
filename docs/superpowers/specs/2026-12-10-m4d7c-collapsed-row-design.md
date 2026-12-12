@@ -405,3 +405,52 @@ see which one refuses to converge.
   difference 2155 tris with open = 1, intersection 2003 with open = 10), so the CDT filter
   stays as it is.
 - The 5e-1 meshes and the three masses are untouched by the repair.
+## 10. The trimmed mesh at 1e-3 (2026-12-12)
+
+Status: the shared-edge chord densifier landed (`9eb74a8`).  With it, `union` meshes at
+1e-3 and both 5e-1 meshes plus the three masses are untouched; `difference` is still
+refused by seven triangles on face 7, and `intersection` still exhausts its refinement
+budget on face 2.
+
+### 10.1 What the densifier does
+
+A boolean cut curve is stored as a chain of degree-1 polyline edges whose control points
+are the SSI patch-mesh vertices (`ssi.hpp:365`, `chord_tolerance = max(1e-3 * diagonal,
+64 * tolerance)`), so a 1e-3 deflection mesh inherits chords with sag up to 2.6e-3.  The
+mesher now densifies those chords inside `tessellate_edge_positions`, the per-edge sample
+cache both adjacent faces read, so a weld never depends on the inserted point: the chord is
+split when the section, measured in the carrier face's chart, is more than
+`0.35 * deflection` away from the chord midpoint, and the split point comes from a
+two-parameter damped descent on that chart (`tessellate_section_parameter`).  Measured:
+all 21 cut chords reach a chart gap of 2.3e-6 or less; `union` at 1e-3 meshes watertight at
+8838 triangles / 4421 positions.
+
+### 10.2 Why `difference` still fails
+
+Seven triangles on face 7 are caps over the collapsed apex (`v = 1.6`, the cone tip): every
+vertex sits within 0.02 of the tip and the 3D centroid lands on the axis (measured
+`c = (-0.400000,-0.400000,2.189577258)`), so the radial metric reports the local radius
+(1.2e-3 to 4.6e-3).  Their chords hug the surface (a chord test measures 7e-6), so no
+refinement rule can see them; they exist because the chart's parameterisation is singular at
+the tip, and the triangulator places its Steiner points around that singular sample instead
+of fanning to it.
+
+### 10.3 Where the fix belongs
+
+`include/geom/brep/trimmed_cdt.hpp`.  Its mesh input drops ring samples that lie between
+their neighbours in uv and on the 3D segment (`:229-250`); the ring's two seam copies are
+the same 3D point, so the collapsed sample is not usable as a fan apex and the hull-seeded
+CDT encircles it.  Measured negatives that must not be retried: fanning the caps through the
+existing collapse vertex (produces non-manifold edges, 106 at 5e-1, and does not fix 1e-3),
+boundary densification along the seam generator (the periodic ring split then produces two
+non-triangulable pieces, `TRIFAIL id=7 rings=1 25/41`), forcing splits on the triangle metric
+(cascades into face 3's budget), and refining on any check-derived metric (moves the 5e-1
+counts).
+
+### 10.4 Acceptance for the next task
+
+`difference` and `union` tessellate at 1e-3 and 1e-4 watertight and pass their own sag
+check; both 5e-1 meshes stay watertight and pass theirs (their counts may change -- the
+bit-identical guard was retired on 2026-12-12); the three mass values stay bit-identical
+(`11.9430783044355`, `0.755287327798986`, `12.7640811833456`); no face- or cone-specific
+special case.
