@@ -502,3 +502,57 @@ so that no chart cell over them exceeds `0.9*defl` however it is triangulated.  
 belongs to the ring expansion that produces the rows, not to `trimmed_cdt.hpp` (neither its
 drop rule nor its bisection) and not to `tessellate_refine_trimmed_edges`.  T2 stays
 untouched and unmixed.
+
+## 12. What section 11 got wrong, and the rule that closed the 1e-3 page
+
+Section 11 concluded that the cells at 1e-3 and 1e-4 could only be closed by grading the
+rows themselves.  That conclusion was correct about the *refinement* and about the *drop
+rule*, and wrong about the *bisection*: the chart was never refined to its target.
+
+`triangulate_trimmed_domain_cdt` bisects once per round for `round <= kTrimmedCdtRounds`,
+and on the cone chart at 1e-3 that cap is hit with 779 edges still over target.  The
+instrumented round table is in the ledger; the shape is `kept` 70, 208, 538, 1344, 3246,
+7668, 9226 triples and `queued` 69, 165, 403, 951, 2211, 779 -- the queue is still
+4000-strong in the last improving round and the surviving chords sag 1.8e-3.
+
+A chart that collapses to a point reaches its target through many small bisections
+instead of one.  Its rows are short in one direction and long in the other, so a single
+halving buys a quarter of the sag.  It therefore keeps bisecting past the ordinary cap
+*while the queue is still shrinking*, and the first round that does not shrink the queue
+ends the extension: past that point the remaining edges are the ones the collapse itself
+keeps short, splitting them only adds triangles, and `cdt2` eventually fails.  Measured:
+24 unconditional rounds degenerate (the queue sticks at 147 edges from round 10, every
+round adds 294 triangles, orientation rejections climb 1 -> 238, `cdt2` gives up at round
+19 and the driver falls back to the ear clipper); the shrink rule stops at round 9 and
+passes.
+
+That is the whole change: `kTrimmedCdtCollapsedRounds = 24`,
+`kTrimmedCdtCollapsedSample = 1e-12`, `collapsed` when two ring samples share a position,
+`round_cap = collapsed ? 24 : 6`, and `break` when `round >= kTrimmedCdtRounds` and the
+queue did not shrink.  No face, no cone, no deflection in the rule -- it keys on the
+chart's structure, which is the shape this note asked for, and it is the reason every
+already-converged chart stays bit identical (the 5e-1 page's queue is constant at the cap,
+so it still stops on round 6).
+
+Measured with the production headers:
+
+    difference 1e-3  ok 19104/9554  open 0  nonmanifold 0   (was REFUSED (6) face 7)
+    union      1e-3  ok  8838/4421  open 0  nonmanifold 0   (unchanged)
+    difference 5e-1  ok  2154/1079  (unchanged)
+    union      5e-1  ok  1616/810   (unchanged)
+    intersection 5e-1 ok 1996/1000  (unchanged)
+    intersection 1e-3 REFUSED (4) face 2 -- T2, untouched and unmixed
+
+## 13. 1e-4 is a different defect: the target's units
+
+At 1e-4 all three bodies still refuse, and the failures moved to face 3 (difference,
+union) and face 0 (intersection).  The eight cells sit on the hole ring, whose chords run
+to 0.103 against a median of 0.0024, and their sags are 1.04e-4 .. 3.88e-4.  The CDT's
+target is `mesher_edge = clamp(sqrt(8*defl), 1e-2, 0.5)`, which is a number in *uv*; the
+final check measures sag in space.  On face 3 the uv scale is roughly 7:1, so the interior
+is refined to a 3D edge of ~0.2 while the check wants ~0.03.
+
+So the next task is the target, not the mesher: either measure the target in 3D (a chord
+long enough that its sag exceeds the deflection) or scale `mesher_edge` by the chart's
+uv-to-space jacobian.  Nothing about collapse is involved in that page, and the collapse
+rule above must not be extended to cover it.

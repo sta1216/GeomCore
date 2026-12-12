@@ -65,6 +65,22 @@ inline constexpr double kTrimmedCdtSliver = 1e-12;
 
 inline constexpr int kTrimmedCdtRounds = 6;
 
+// A chart that collapses to a point reaches its target through many small
+// bisections instead of one. The rows next to the collapsed sample are short in
+// one direction and long in the other, so a single halving buys a quarter of the
+// sag, and the queue of over-large edges is still full when an ordinary chart
+// has converged: measured on the cone chart at deflection 1e-3, six rounds leave
+// 779 edges over the target and the surviving chords sag 1.8e-3, which the final
+// check refuses. Such a chart keeps bisecting past the ordinary cap while the
+// queue is still shrinking, and the first round that does not shrink it ends the
+// extension: past that point the remaining edges are the ones the collapse
+// itself keeps short, splitting them only adds triangles, and `cdt2` eventually
+// fails (measured at nineteen rounds).
+inline constexpr int kTrimmedCdtCollapsedRounds = 24;
+// Two ring samples closer than this are one point in space: the tessellator emits
+// the collapsed row once per seam copy (`kTrimmedSampleEps` in tessellate.hpp).
+inline constexpr double kTrimmedCdtCollapsedSample = 1e-12;
+
 // True when `point` lies on the 3D segment `from`->`to`, strictly between the
 // ends. A sample of a straight trim run satisfies this exactly up to rounding;
 // a sample that is straight in the face's uv plane but curved in space does not,
@@ -315,7 +331,29 @@ inline Result<TrimmedUvTriangulation> triangulate_trimmed_domain_cdt(
   for (const CdtConstraint& constraint : constraints) {
     constrained.insert(edge_key(constraint.a, constraint.b));
   }
-  for (int round = 0; round <= kTrimmedCdtRounds; ++round) {
+  // A chart collapses to a point when two of its ring samples share a position.
+  // The 3D samples are only available when the caller passed them; a chart
+  // meshed from its uv ring alone keeps the ordinary round cap. The scan is
+  // quadratic but `kTrimmedCdtSizeGate` bounds it at 1024 samples, and a
+  // collapsed chart hits its first pair after a few dozen comparisons.
+  bool collapsed = false;
+  for (std::size_t i = 0; i < ring_points.size() && !collapsed; ++i) {
+    for (std::size_t j = i + 1; j < ring_points.size(); ++j) {
+      const Point3d& p = ring_points[i];
+      const Point3d& q = ring_points[j];
+      const double dx = p[0] - q[0];
+      const double dy = p[1] - q[1];
+      const double dz = p[2] - q[2];
+      if (dx * dx + dy * dy + dz * dz <=
+          kTrimmedCdtCollapsedSample * kTrimmedCdtCollapsedSample) {
+        collapsed = true;
+        break;
+      }
+    }
+  }
+  const int round_cap = collapsed ? kTrimmedCdtCollapsedRounds : kTrimmedCdtRounds;
+  std::size_t last_queued = 0;
+  for (int round = 0; round <= round_cap; ++round) {
     // The mesh input is perturbed, the geometry is not: see
     // `trimmed_cdt_perturb`. The copy is rebuilt every round because the round
     // below appends Steiner points to `mesh_points`.
@@ -365,7 +403,7 @@ inline Result<TrimmedUvTriangulation> triangulate_trimmed_domain_cdt(
       return Error{Errc::numeric_failure, "trimmed_cdt: the mesh exceeds the triangle limit", 0u,
                    static_cast<std::uint32_t>(kTrimmedCdtMaxTriangles)};
     }
-    if (!(target > 0.0) || round == kTrimmedCdtRounds) break;
+    if (!(target > 0.0) || round == round_cap) break;
 
     // Bisect the longest interior edge of every triangle that is still larger
     // than the target. A ring chord is never bisected. The circumcentre is the
@@ -403,6 +441,11 @@ inline Result<TrimmedUvTriangulation> triangulate_trimmed_domain_cdt(
       queued.push_back(midpoint);
     }
     if (queued.empty()) break;
+    if (collapsed && round >= kTrimmedCdtRounds &&
+        !(last_queued > 0u && queued.size() < last_queued)) {
+      break;
+    }
+    last_queued = queued.size();
     if (mesh_points.size() + queued.size() > kTrimmedCdtMaxPoints) {
       return Error{Errc::numeric_failure, "trimmed_cdt: refinement exceeds the point limit", 0u,
                    static_cast<std::uint32_t>(kTrimmedCdtMaxPoints)};

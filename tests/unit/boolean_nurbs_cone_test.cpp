@@ -286,29 +286,42 @@ TEST_CASE("nurbs cone boolean: the intersection weighs its own volume") {
   CHECK(relative_gap(mass.value().volume + remainder.value().volume, 12.698388980382628) <= 1e-5);
 }
 
-TEST_CASE("nurbs cone boolean: the difference is still deferred") {
+TEST_CASE("nurbs cone boolean: the difference meshes at 1e-3") {
   // M4d-7 Task 2 taught the mass reader to weigh a non-simple trim ring: the
   // cone chart's window ring is kept now instead of being folded onto the seam
   // (see "the apex-row window edge" in trimmed_domain.hpp), so the difference
   // weighs its analytic volume. The trimmed-face mesher reaches this body too
   // (M4d-7b: the constrained Delaunay path replaces the rectilinear refusal) and
   // M4d-7c's shared-edge densifier removes the coarse cut-chain triangles, so the
-  // union now meshes at 1e-3. The difference still stops at the sag check, but no
-  // longer on a cut chord: what is left is the row the constrained triangulation
-  // builds around the cone apex before any refinement runs (M4d-7c T1b, ledger
-  // 2026-12-11). This case pins the remaining refusal, never the old rectilinear
-  // one; T1b flips it to REQUIRE(mesh).
+  // union now meshes at 1e-3.
+  //
+  // M4d-7c T1b closes what was left: the row the constrained triangulation built
+  // around the cone apex is refined to the deflection, because a chart that
+  // collapses to a point keeps bisecting past the ordinary round cap while its
+  // queue of over-target edges is still shrinking (trimmed_cdt.hpp,
+  // `kTrimmedCdtCollapsedRounds`). The trigger is the chart's own structure --
+  // two of its samples share a position -- never a face, a cone or a deflection,
+  // and a chart that has already converged keeps the plain six rounds, which is
+  // why the 5e-1 page below is bit identical to its old counts.
   const geom::Brep prism = section_prism(3.0, kTolerance);
   const geom::Brep cone = cone_cutter();
   const geom::Result<geom::Brep> body =
       boolean(prism, cone, geom::SolidBooleanOp::difference, kTolerance);
   REQUIRE(body.has_value());
 
-  const geom::Result<geom::TriMesh> coarse =
+  const geom::Result<geom::TriMesh> fine =
       geom::tessellate(body.value(), geom::TessellationOptions{.deflection = 1e-3});
-  REQUIRE(!coarse.has_value());
-  CHECK(coarse.error().code == geom::Errc::unsupported);
-  CHECK(std::string{coarse.error().message} == "tessellate: trimmed face does not follow the surface");
+  REQUIRE_MESSAGE(fine.has_value(), fine.error().message);
+  CHECK(!fine.value().triangles.empty());
+  check_watertight(fine.value());
+  // The apex row is what the extra rounds add, so the fine body must carry more
+  // positions than the union case's 810-position coarse guard and more than this
+  // body's own 5e-1 mesh (1079 positions).
+  const geom::Result<geom::TriMesh> coarse =
+      geom::tessellate(body.value(), geom::TessellationOptions{.deflection = 5e-1});
+  REQUIRE_MESSAGE(coarse.has_value(), coarse.error().message);
+  check_watertight(coarse.value());
+  CHECK(fine.value().positions.size() > coarse.value().positions.size());
 
   const geom::Result<geom::MassProperties> mass =
       geom::mass_properties(body.value(), geom::MassPropertiesOptions{});
@@ -323,10 +336,9 @@ TEST_CASE("nurbs cone boolean: the coarse cut chain is densified to the deflecti
   // deflection, so the union follows the cut and meshes watertight at 1e-3. The
   // trigger is the chord's own sag, never a face-specific rule.
   //
-  // The difference still refuses at 1e-3, but not because of these chords: its
-  // remaining over-limit triangles sit on a row the constrained triangulation
-  // builds around the cone apex before any refinement runs (T1b, ledger
-  // 2026-12-11). That is why only the union is asserted here.
+  // The difference meshes at 1e-3 as well (T1b closed it; see the case above).
+  // This one stays on the union because the densified chords are what its own
+  // sampling records.
   const geom::Brep prism = section_prism(3.0, kTolerance);
   const geom::Brep cone = cone_cutter();
   const geom::Result<geom::Brep> joined =
