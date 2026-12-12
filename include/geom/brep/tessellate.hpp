@@ -486,8 +486,9 @@ inline Point2d tessellate_section_parameter(const FaceUvProjection& carrier,
   return current;
 }
 
-// Densifies one polyline edge by splitting every chord whose midpoint leaves the
-// neighbouring surface by more than a fraction of the deflection. The boolean
+// Densifies one polyline edge by splitting every chord that either leaves the
+// neighbouring surface by more than a fraction of the deflection or leaves its own
+// surface by more than the deflection itself. The boolean
 // stores the cut as straight two-point segments wherever its healing could not
 // reattach the traced payload (the cone lateral ring is twenty-one such chords,
 // 0.09 long with a 2.6e-3 sag), and the trimmed mesher never splits a boundary
@@ -544,9 +545,23 @@ inline std::vector<Point3d> tessellate_densify_polyline(TessellateState& state, 
     Point2d seed{};
     for (int axis = 0; axis < 2; ++axis) seed[axis] = 0.5 * (a.parameters[axis] + b.parameters[axis]);
     // The split is decided on the straight chord: the section is what the ring has
-    // to follow, and the chord's own midpoint is where it leaves the surface.
+    // to follow, and the chord's own midpoint is where it leaves the surface. That
+    // is two distances, not one. The gap above measures how far the chart point at
+    // the parameter midpoint sits from the OTHER surface, which is the weld; the
+    // chord also has to stay within the deflection of its OWN surface, because the
+    // surface check measures where the triangle centroids lie. On a near-tangent
+    // pair the two disagree by two orders of magnitude: the cone's cut chords at a
+    // 1e-4 deflection read a 1.1e-5 gap to the wall while the chord itself leaves
+    // the cone by 5.6e-4, and the ring is then the one thing refinement cannot
+    // repair, because a boundary chord is never split.
     const double seed_gap = tessellate_chart_gap(projections[carrier], projections[other], seed);
-    if (!(seed_gap > sag_limit)) return;
+    Point3d chord_middle{};
+    for (int axis = 0; axis < 3; ++axis) {
+      chord_middle[axis] = 0.5 * (a.position[axis] + b.position[axis]);
+    }
+    const Vec3d chord_offset = chord_middle - face_uv_eval(projections[carrier], seed);
+    const bool chord_far = dot(chord_offset, chord_offset) > deflection * deflection;
+    if (!(seed_gap > sag_limit) && !chord_far) return;
     const Point2d solved = tessellate_section_parameter(projections[carrier], projections[other], seed,
                                                         sag_limit);
     const Point3d position = face_uv_eval(projections[carrier], solved);

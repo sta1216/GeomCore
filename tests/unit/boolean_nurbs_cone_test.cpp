@@ -356,6 +356,36 @@ TEST_CASE("nurbs cone boolean: the coarse cut chain is densified to the deflecti
   REQUIRE_MESSAGE(coarse.has_value(), coarse.error().message);
   CHECK(fine.value().positions.size() > coarse.value().positions.size());
 }
+TEST_CASE("nurbs cone boolean: the union meshes watertight at 1e-4" * doctest::skip(true)) {
+  // M4d-7c T2a. The chords the densifier splits are two-point polylines, so their
+  // sag does not move with the deflection: at 1e-4 the worst one leaves the cone
+  // by 5.58e-04 while the wall's carrier point sits only 1.11e-05 away. Certifying
+  // such a chord on that gap alone is what let the surface check refuse the
+  // triangles that carry it, on the wall face, whose own ring is exact. The
+  // densifier now also measures the chord against its own carrier, at the
+  // parameter midpoint, with the deflection itself as the limit -- which is why
+  // the 5e-1 and 1e-3 pages keep their counts: the new test is dead there.
+  //
+  // That closes the surface check at 1e-4 (44455 triangles, 22289 positions) but
+  // not the page: the mesh carries 145 open edges, in a chain at v = 0.075 .. 0.175
+  // on the belly's side patch (z = 0.225 .. 0.525, radius 0.685 .. 0.699 about the
+  // cone axis), where chords of 7.6e-04 alternate with their own halves of 3.8e-04.
+  // The case pins the reachable state; it is skipped until that chain is welded.
+  const geom::Brep prism = section_prism(3.0, kTolerance);
+  const geom::Brep cone = cone_cutter();
+  const geom::Result<geom::Brep> joined =
+      boolean(prism, cone, geom::SolidBooleanOp::union_, kTolerance);
+  REQUIRE(joined.has_value());
+  const geom::Result<geom::TriMesh> finest =
+      geom::tessellate(joined.value(), geom::TessellationOptions{.deflection = 1e-4});
+  REQUIRE_MESSAGE(finest.has_value(), finest.error().message);
+  CHECK(!finest.value().triangles.empty());
+  check_watertight(finest.value());
+  const geom::Result<geom::TriMesh> fine =
+      geom::tessellate(joined.value(), geom::TessellationOptions{.deflection = 1e-3});
+  REQUIRE_MESSAGE(fine.has_value(), fine.error().message);
+  CHECK(finest.value().positions.size() > fine.value().positions.size());
+}
 TEST_CASE("nurbs cone boolean: kept faces keep the operand's pcurves") {
   // The volume reader integrates the stored pcurve, so a face the cut never
   // touches must carry the prism's own polygon into every result body. M4d-5d

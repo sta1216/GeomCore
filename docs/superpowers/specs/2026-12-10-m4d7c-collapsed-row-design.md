@@ -556,3 +556,78 @@ So the next task is the target, not the mesher: either measure the target in 3D 
 long enough that its sag exceeds the deflection) or scale `mesher_edge` by the chart's
 uv-to-space jacobian.  Nothing about collapse is involved in that page, and the collapse
 rule above must not be extended to cover it.
+
+## 14. 1e-4 was the boundary, not the target
+
+Section 13 guessed the target's units.  The measurement says otherwise: at 1e-4 the cone
+chart's own trim ring is already over the limit before any triangle exists.  Every ring
+chord is constrained, so the mesher can never split one; a ring chord over the deflection
+is unfixable downstream.
+
+    defl 1e-3  face 3 max_sag=2.16e-13 (772 chords)   face 7 max_sag=9.45e-04 over=0 over0.9=36
+    defl 1e-4  face 3 max_sag=2.16e-13 (904 chords)   face 7 max_sag=5.58e-04 over=8 over0.9=117
+
+The wall face is clean at both deflections, and every chord that curves measures 0 or
+1e-13 elsewhere, including the 3.0-long straight ones.  The eight bad chords are the
+boolean's own cut: face 7's ring is a chain of twenty-one degree-1 polylines
+(`control=2 samples=2`) whose sag is identical at 1e-3 and 1e-4 (1.6e-4 .. 2.0e-3), because
+a two-point edge cannot respond to a deflection, plus two circle edges that do respond.
+
+Those polylines are densified in production -- `tessellate_densify_polyline` in the shared
+per-edge sample cache, so both faces keep welding -- and the densifier decides on
+
+    seed_gap = tessellate_chart_gap(carrier, other, seed) > 0.35 * deflection
+
+the distance from the carrier point at the parameter midpoint to the OTHER surface.  On a
+near-tangent pair the two surfaces almost meet along the cut, so that gap says nothing
+about how far the chord leaves its own carrier:
+
+    defl 1e-4  edge=31 length=0.103046600 gap=1.113789e-05 limit=3.500000e-05 keep
+    defl 1e-4  edge=30 length=0.110644124 gap=8.530818e-05 split -> halves keep
+
+Edge 31 is the chord with a 5.58e-04 sag: the wall is 1.1e-05 away, its own surface is 5.58e-04
+away.  The densifier certified it because it only ever asked about the wall, and the surface
+check then refused the triangles that carry it -- on face 3, whose ring is otherwise perfect.
+
+The rule is now two distances: split when the neighbouring surface is further than the sag
+allowance, or when the chord's midpoint leaves its own surface by more than the deflection.
+Both are measured at the parameter midpoint, the same quantity the interior refinement
+already uses, and the new test's limit is the deflection itself rather than a fraction of it,
+so the rule is dead wherever the page already passed.  Measured with the production headers:
+
+    difference 5e-1  ok  2154/1079   (unchanged)
+    difference 1e-3  ok 19104/9554   (unchanged)
+    difference 1e-4  REFUSED (4) face 7  refinement budget exhausted  (was face 3, sag)
+    union      5e-1  ok  1616/810    (unchanged)
+    union      1e-3  ok  8838/4421   (unchanged)
+    union      1e-4  ok 44455/22289  (was REFUSED (6) face 3)
+    intersection 5e-1 ok 1996/1000   (unchanged)
+    intersection 1e-3 REFUSED (4) face 2   T2, untouched and unmixed
+
+Union's 1e-4 page passes the surface check because of that one rule, though its mesh still has 145 open edges (next paragraph).  Difference's 1e-4 page now fails further in,
+on the collapsed chart again: the ring fix lets the fine mesh start, and at 1e-4 the CDT
+already emits ~56k triangles on face 7 (9226 at 1e-3), after which refinement wants more than
+its `8 * triangles + 64` split budget -- 451,864 splits, every one on a different edge, so it
+is a cascade and not a cycle.  Raising the budget 64-fold turns it into
+`tessellate: trimmed face exceeds the triangle limit`.  That page is the collapsed chart's
+scale, not its rule, and it is where the next task starts.
+
+## 15. What T2a leaves open
+
+Two walls remain on the 1e-4 page, and neither is the boundary:
+
+  * difference, face 7 -- the collapsed cone chart.  With the ring fixed the page gets
+    past the surface check and then refinement wants `451,864` splits on a mesh the CDT
+    already refined to ~56k triangles (`8 * triangles + 64` is 451,864 at that size).  Every
+    split is on a different edge, so it is a cascade and not the re-split cycle of section
+    11; a 64-fold budget turns the refusal into `tessellate: trimmed face exceeds the
+    triangle limit`.  The collapsed rule is not the lever here.
+  * union, 1e-4 -- the surface check passes (44455 triangles, 22289 positions) but the mesh
+    has 145 open edges, all in one chain: v = 0.075 .. 0.175 on the belly's side patch,
+    z = 0.225 .. 0.525, radius 0.685 .. 0.699 about the cone axis, with xy on the unit
+    circle near (0, -0.999).  The chain's edge lengths alternate between 7.6e-04 and its
+    own half, 3.8e-04, which is the signature of a T-junction rather than a missing face --
+    the two belly side patches share the vertical line x = 0, y = -1, and their interior
+    vertices are independent by construction, so the weld has to come from the shared ring
+    samples.  That chain is the next task, and it is the reason the union's 1e-4 case is
+    pinned as a skipped test instead of a passing one.
