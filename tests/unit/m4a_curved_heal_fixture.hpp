@@ -992,18 +992,25 @@ struct CubeFixture {
   FaceId bottom{};
 };
 
-inline CubeFixture build_unit_cube(bool nurbs_face, bool nurbs_edge) {
+inline CubeFixture build_unit_cube(bool nurbs_face, bool nurbs_edge,
+                                   bool invalid_nurbs_face = false) {
   SolidEditor editor;
   const std::uint32_t plane =
       editor.add_surface(Plane3{{0.0, 0.0, 1.0}, 0.0});
-  const std::uint32_t bottom_surface =
-      nurbs_face
-          ? editor.add_surface(NurbsSurface(
-                1, 1, {0.0, 0.0, 1.0, 1.0}, {0.0, 0.0, 1.0, 1.0},
-                {{0.0, 0.0, 0.0}, {1.0, 0.0, 0.0}, {0.0, 1.0, 0.0},
-                 {1.0, 1.0, 0.0}},
-                {1.0, 1.0, 1.0, 1.0}))
-          : plane;
+  std::uint32_t bottom_surface = plane;
+  if (invalid_nurbs_face) {
+    // Two weights for four control points: is_valid() is false, so heal_brep
+    // must reject the carrier instead of projecting onto it.
+    bottom_surface = editor.add_surface(NurbsSurface(
+        1, 1, {0.0, 0.0, 1.0, 1.0}, {0.0, 0.0, 1.0, 1.0},
+        {{0.0, 0.0, 0.0}, {1.0, 0.0, 0.0}, {0.0, 1.0, 0.0}, {1.0, 1.0, 0.0}},
+        {1.0, 1.0}));
+  } else if (nurbs_face) {
+    bottom_surface = editor.add_surface(NurbsSurface(
+        1, 1, {0.0, 0.0, 1.0, 1.0}, {0.0, 0.0, 1.0, 1.0},
+        {{0.0, 0.0, 0.0}, {1.0, 0.0, 0.0}, {0.0, 1.0, 0.0}, {1.0, 1.0, 0.0}},
+        {1.0, 1.0, 1.0, 1.0}));
+  }
   const std::uint32_t b0_curve =
       nurbs_edge
           ? editor.add_curve(NurbsCurve(1, {0.0, 0.0, 1.0, 1.0},
@@ -1085,6 +1092,11 @@ struct UnsupportedCurveSolid {
 
 inline UnsupportedFaceSolid make_nurbs_face_solid() {
   detail::CubeFixture cube = detail::build_unit_cube(true, false);
+  return UnsupportedFaceSolid{std::move(cube.brep), cube.solid, cube.bottom};
+}
+
+inline UnsupportedFaceSolid make_invalid_nurbs_face_solid() {
+  detail::CubeFixture cube = detail::build_unit_cube(false, false, true);
   return UnsupportedFaceSolid{std::move(cube.brep), cube.solid, cube.bottom};
 }
 

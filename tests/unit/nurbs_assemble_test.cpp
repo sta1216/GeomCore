@@ -90,17 +90,17 @@ TEST_CASE("nurbs assemble: a moved corner leaves an edge used once") {
   CHECK(std::string_view(box.error().message) == "assemble_curved_solid: edge is used once");
 }
 
-TEST_CASE("nurbs assemble: heal still pins its message") {
+TEST_CASE("nurbs assemble: a closed NURBS box heals to a no-op") {
   const geom::Result<Brep> box = nurbs_fixtures::fixture_bilinear_box();
   REQUIRE(box.has_value());
   geom::HealOptions options;
   options.tolerance = 1e-9;
   const geom::Result<geom::HealResult> healed =
       geom::heal_brep(box.value(), box.value().solid_ids().front(), options);
-  REQUIRE_FALSE(healed.has_value());
-  CHECK(healed.error().code == geom::Errc::unsupported);
-  CHECK(std::string_view(healed.error().message) ==
-        "heal_brep: surface type is not supported yet");
+  REQUIRE(healed.has_value());
+  CHECK_FALSE(healed.value().report.changed);
+  CHECK(healed.value().report.issues.empty());
+  CHECK(geom::validate_topology(healed.value().brep).ok());
 }
 
 // A rounded square mixes straight walls with convex quarter-circle corners; the

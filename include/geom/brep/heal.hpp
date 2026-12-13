@@ -1286,6 +1286,30 @@ inline Result<std::vector<Point3d>> heal_coedge_path(const Brep& brep,
   }
   const CurveGeometry& curve = brep.geometry().curves[edge.curve];
   if (std::get_if<LineCurve3>(&curve) != nullptr) return path;
+  if (const auto* nurbs = std::get_if<NurbsCurve>(&curve)) {
+    // A NURBS parameter is not an angle, so the samples come from the covered
+    // span instead: one per tenth of the parameter range, bounded like the
+    // circle case.
+    const double low = std::min(edge.t0, edge.t1);
+    const double high = std::max(edge.t0, edge.t1);
+    if (!(high > low)) return path;
+    const double span = high - low;
+    std::size_t count =
+        static_cast<std::size_t>(std::ceil(span / 0.1)) + 1u;
+    count = std::clamp<std::size_t>(count, 3u, 257u);
+    std::vector<Point3d> samples;
+    samples.reserve(count);
+    samples.push_back(start);
+    for (std::size_t i = 1; i + 1 < count; ++i) {
+      const double fraction =
+          static_cast<double>(i) / static_cast<double>(count - 1);
+      samples.push_back(
+          nurbs->eval(coedge.reversed ? high - span * fraction
+                                      : low + span * fraction));
+    }
+    samples.push_back(end);
+    return samples;
+  }
   const auto* circle = std::get_if<CircleCurve3>(&curve);
   if (circle == nullptr) {
     return Error{Errc::unsupported, "heal_brep: curve type is not supported yet",
@@ -1369,6 +1393,63 @@ inline Result<std::uint32_t> heal_reverse_curve(SolidEditor& editor,
                  edge.curve, 0u};
   }
   return editor.add_curve(std::move(reversed));
+}
+
+// Moves `edge`'s [t0, t1] onto its current endpoints. A weld can leave a vertex
+// just outside the stored span even though the carrier still passes through it
+// (a rim vertex welded onto the neighbouring band's vertex sits one gap along
+// the carrier): the span is re-projected so the curve reaches the surviving
+// vertices. A carrier that does not pass through them is left alone and the
+// caller's re-check rejects it; a curve kind this function does not know is
+// also left alone.
+inline void heal_respan_edge_curve(SolidEditor& editor, EdgeId edge_id) {
+  const Edge& edge = editor.brep().edge(edge_id);
+  if (edge.curve == kNoGeometry ||
+      edge.curve >= editor.brep().geometry().curves.size()) {
+    return;
+  }
+  const CurveGeometry& curve = editor.brep().geometry().curves[edge.curve];
+  const Point3d start = editor.brep().vertex(edge.v0).point;
+  const Point3d end = editor.brep().vertex(edge.v1).point;
+  double t0 = edge.t0;
+  double t1 = edge.t1;
+  if (const auto* line = std::get_if<LineCurve3>(&curve)) {
+    if (std::fabs(norm2(line->direction) - 1.0) > 1e-9) return;
+    t0 = dot(start - line->origin, line->direction);
+    t1 = dot(end - line->origin, line->direction);
+  } else if (const auto* circle = std::get_if<CircleCurve3>(&curve)) {
+    const auto angle_of = [circle](const Point3d& point) {
+      const Vec3d delta = point - circle->center;
+      return std::atan2(dot(delta, circle->y_axis), dot(delta, circle->x_axis));
+    };
+    const double kTurn = 2.0 * kFaceUvPi;
+    const double first = angle_of(start);
+    const double second = angle_of(end);
+    t0 = edge.t0 + std::remainder(first - edge.t0, kTurn);
+    t1 = t0 + std::remainder(second - first, kTurn);
+    // A circle is periodic, so an arc swept in the decreasing direction is the
+    // same point set as the complementary increasing span; the edge keeps the
+    // increasing representation its other consumers expect.
+    if (t1 < t0) t1 += kTurn;
+  } else if (const auto* nurbs = std::get_if<NurbsCurve>(&curve)) {
+    const std::pair<double, double> domain = nurbs->domain();
+    const double scale = 1.0 + norm2(end - start);
+    const auto first = nurbs_curve_nearest_point(*nurbs, start, domain.first,
+                                                 domain.second, scale,
+                                                 1e-12 * scale);
+    const auto second = nurbs_curve_nearest_point(*nurbs, end, domain.first,
+                                                  domain.second, scale,
+                                                  1e-12 * scale);
+    if (!first.has_value() || !second.has_value()) return;
+    t0 = first.value();
+    t1 = second.value();
+  } else {
+    return;
+  }
+  // A closed rim keeps its full-turn span: both endpoints share one vertex and
+  // the projection would collapse it.
+  if (!(std::fabs(t1 - t0) > 0.0)) return;
+  (void)editor.set_edge_geometry(edge_id, edge.curve, t0, t1);
 }
 
 // Rebuilds every pcurve of `face` by walking its loops in coedge order and
@@ -1690,10 +1771,22 @@ inline Result<HealResult> heal_brep(const Brep& brep, SolidId solid,
           !std::holds_alternative<Cylinder3>(surface) &&
           !std::holds_alternative<Cone3>(surface) &&
           !std::holds_alternative<Sphere3>(surface) &&
-          !std::holds_alternative<Torus3>(surface)) {
+          !std::holds_alternative<Torus3>(surface) &&
+          !std::holds_alternative<NurbsSurface>(surface)) {
         return Error{Errc::unsupported,
                      "heal_brep: surface type is not supported yet",
                      face_id.index(), 0};
+      }
+      // The pcurve projection unwraps a chart whose u range exceeds pi, so a
+      // wider NURBS patch would be rejected mid-heal with a projection error.
+      // Reject it here with the face index instead.
+      if (const auto* nurbs = std::get_if<NurbsSurface>(&surface)) {
+        const auto [u_low, u_high] = nurbs->domain_u();
+        if (u_high - u_low > detail::kFaceUvPi) {
+          return Error{Errc::unsupported,
+                       "heal_brep: NURBS patch u domain must be at most pi",
+                       face_id.index(), 0};
+        }
       }
       // A malformed analytic frame has no chart: the split/plan passes below
       // would either fail later with a misleading off-circle error or rebuild
@@ -1728,7 +1821,8 @@ inline Result<HealResult> heal_brep(const Brep& brep, SolidId solid,
               if (edge.curve != kNoGeometry &&
                   (edge.curve >= curves.size() ||
                    (!std::holds_alternative<LineCurve3>(curves[edge.curve]) &&
-                    !std::holds_alternative<CircleCurve3>(curves[edge.curve])))) {
+                    !std::holds_alternative<CircleCurve3>(curves[edge.curve]) &&
+                    !std::holds_alternative<NurbsCurve>(curves[edge.curve])))) {
                 return Error{Errc::unsupported,
                              "heal_brep: curve type is not supported yet", 0, 0};
               }
@@ -1875,7 +1969,11 @@ inline Result<HealResult> heal_brep(const Brep& brep, SolidId solid,
     const SurfaceGeometry* keep_surface = edge_surface(pair.keep);
     const SurfaceGeometry* drop_surface = edge_surface(pair.drop);
     if (keep_surface == nullptr || drop_surface == nullptr) continue;
-    if (!detail::heal_surfaces_coincide(*keep_surface, *drop_surface,
+    // One carrier used by two faces (a patch split in two) is coincident by
+    // construction: the pointer names the same geometry entry. Otherwise the
+    // carriers must still agree.
+    if (keep_surface != drop_surface &&
+        !detail::heal_surfaces_coincide(*keep_surface, *drop_surface,
                                         check_tolerance)) {
       return Error{Errc::unsupported,
                    "heal_brep: gap faces do not share the same surface",
@@ -1941,9 +2039,16 @@ inline Result<HealResult> heal_brep(const Brep& brep, SolidId solid,
                     work.vertex(keep_edge.v0).point);
     for (const VertexId endpoint : {keep_edge.v0, keep_edge.v1}) {
       const Point3d mapped = work.vertices()[root_of(endpoint.index())].point;
+      // A weld may move the surviving vertex by up to `max_gap`; the carrier is
+      // only required to stay that close to where the vertex was before the
+      // weld. A carrier copied from the dropped edge passes through NEITHER
+      // mapped end (the kept edge's own vertices did not move), so its residual
+      // is still measured against the tighter bound.
+      const double moved = norm2(mapped - work.vertex(endpoint).point);
       const auto residual = detail::heal_curve_segment_residual(
           curve, mapped, keep_edge.t0, keep_edge.t1, curve_scale);
-      if (!residual.has_value() || !(residual.value() <= check_tolerance)) {
+      if (!residual.has_value() ||
+          !(residual.value() <= check_tolerance + moved)) {
         return Error{Errc::unsupported,
                      "heal_brep: kept edge curve does not match its welded "
                      "vertices",
@@ -1977,6 +2082,15 @@ inline Result<HealResult> heal_brep(const Brep& brep, SolidId solid,
   }
 
   SolidEditor editor(work);
+  // Vertex positions as they stood before the welds moved anything: a kept
+  // carrier is required to pass through the welded vertex within the distance
+  // that vertex travelled from here.
+  std::vector<Point3d> pre_weld_points;
+  pre_weld_points.reserve(work.vertices().size());
+  for (const VertexId id : work.vertex_ids()) {
+    pre_weld_points.resize(id.index() + 1);
+    pre_weld_points[id.index()] = work.vertex(id).point;
+  }
   const Result<std::vector<detail::HealVertexWeld>> applied_result =
       detail::heal_apply_welds(editor, welds_result.value());
   if (!applied_result) return reject(applied_result.error().message, true);
@@ -2036,6 +2150,15 @@ inline Result<HealResult> heal_brep(const Brep& brep, SolidId solid,
   // curve that does not match its vertices.
   for (const EdgeId edge_id : editor.brep().edge_ids()) {
     const Edge& edge = editor.brep().edge(edge_id);
+    if (edge.curve == kNoGeometry) continue;
+    if (!welded_vertices[edge.v0.index()] &&
+        !welded_vertices[edge.v1.index()]) {
+      continue;
+    }
+    detail::heal_respan_edge_curve(editor, edge_id);
+  }
+  for (const EdgeId edge_id : editor.brep().edge_ids()) {
+    const Edge& edge = editor.brep().edge(edge_id);
     if (edge.curve == kNoGeometry ||
         edge.curve >= editor.brep().geometry().curves.size()) {
       continue;
@@ -2051,9 +2174,14 @@ inline Result<HealResult> heal_brep(const Brep& brep, SolidId solid,
     for (const VertexId endpoint : {edge.v0, edge.v1}) {
       const Point3d mapped =
           editor.brep().vertices()[root_of(endpoint.index())].point;
+      const double moved =
+          endpoint.index() < pre_weld_points.size()
+              ? norm2(mapped - pre_weld_points[endpoint.index()])
+              : 0.0;
       const auto residual = detail::heal_curve_segment_residual(
           curve, mapped, edge.t0, edge.t1, curve_scale);
-      if (!residual.has_value() || !(residual.value() <= check_tolerance)) {
+      if (!residual.has_value() ||
+          !(residual.value() <= check_tolerance + moved)) {
         return Error{Errc::unsupported,
                      "heal_brep: kept edge curve does not match its welded "
                      "vertices",
