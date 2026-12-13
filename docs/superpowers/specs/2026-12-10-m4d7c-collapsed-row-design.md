@@ -659,6 +659,15 @@ belly mesh) and T2 (2efaf93, the refinement queue is ordered by chord length).
 
 ## 17. T2: the refinement was starved, not diverging
 
+The order only matters where a page would otherwise starve.  Measured on the production tree with
+the order selectable (chord length, the old stack, chord midpoint sag), the difference at 1e-3 comes
+out bit identical from all three -- 19104 triangles, 30 splits on face 3 and none on face 7, the same
+sag distribution -- and the union at 1e-4 is 44582 both before and after.  The intersection at 1e-3
+is the only page the order moves, from a refusal to 14482 triangles.  The page sizes themselves are
+set by the section polyline's 1e-5 samples, which the mesher may not split; that is T2a's contract
+with the union's 1e-4 page (ledger section 28).
+
+
 Section 16 asked why the intersection's cone wanted more than 2e6 triangles at 1e-3 where the
 same cone on the difference body wanted 13397.  The answer is that it did not: the refinement
 was spending its budget in the wrong place.
