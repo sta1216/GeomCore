@@ -356,7 +356,7 @@ TEST_CASE("nurbs cone boolean: the coarse cut chain is densified to the deflecti
   REQUIRE_MESSAGE(coarse.has_value(), coarse.error().message);
   CHECK(fine.value().positions.size() > coarse.value().positions.size());
 }
-TEST_CASE("nurbs cone boolean: the union meshes watertight at 1e-4" * doctest::skip(true)) {
+TEST_CASE("nurbs cone boolean: the union meshes watertight at 1e-4") {
   // M4d-7c T2a. The chords the densifier splits are two-point polylines, so their
   // sag does not move with the deflection: at 1e-4 the worst one leaves the cone
   // by 5.58e-04 while the wall's carrier point sits only 1.11e-05 away. Certifying
@@ -366,11 +366,16 @@ TEST_CASE("nurbs cone boolean: the union meshes watertight at 1e-4" * doctest::s
   // parameter midpoint, with the deflection itself as the limit -- which is why
   // the 5e-1 and 1e-3 pages keep their counts: the new test is dead there.
   //
-  // That closes the surface check at 1e-4 (44455 triangles, 22289 positions) but
-  // not the page: the mesh carries 145 open edges, in a chain at v = 0.075 .. 0.175
-  // on the belly's side patch (z = 0.225 .. 0.525, radius 0.685 .. 0.699 about the
-  // cone axis), where chords of 7.6e-04 alternate with their own halves of 3.8e-04.
-  // The case pins the reachable state; it is skipped until that chain is welded.
+  // That closes the surface check at 1e-4 but not, by itself, the page: the mesh
+  // still carried 145 open edges in a chain at v = 0.075 .. 0.175 on the belly's
+  // side patch (z = 0.225 .. 0.525), where chords of 7.6e-04 alternate with their
+  // own halves of 3.8e-04. Those holes were the CDT perturbation, not the
+  // densifier: `kTrimmedCdtPerturbation` moved point i by (i, i * i) * 1e-13, and
+  // at i = 20000 the quadratic term (4e-05) is the size of a 1e-4 chart's edges,
+  // so the pristine-coordinate orientation filter dropped 12938 of 29507 raw
+  // triangles and left exactly that chain. At 1e-16 the mesh comes out at 44582
+  // triangles and 22293 positions with no open edge, and every coarser page keeps
+  // its counts bit for bit (see the case above).
   const geom::Brep prism = section_prism(3.0, kTolerance);
   const geom::Brep cone = cone_cutter();
   const geom::Result<geom::Brep> joined =

@@ -129,7 +129,17 @@ inline bool trimmed_cdt_between(const Point2d& from, const Point2d& point,
 // of the build's assertion settings. The geometry is always read back from the
 // unperturbed pool, so the perturbation only chooses between two equally valid
 // diagonals; it never moves a vertex of the output.
-inline constexpr double kTrimmedCdtPerturbation = 1e-13;
+//
+// The magnitude is a compromise between those two jobs. It has to survive
+// double rounding (a shift of 1e-16 relative to a coordinate near 1 is absorbed,
+// which is why the quadratic term is worth having: at index 30000 it still moves
+// a point by 9e-08), and it has to stay below every usable uv edge length,
+// because the domain filter below reads pristine coordinates: at 1e-13 the
+// quadratic term reached 4e-05 at index 20000, the size of a 1e-4 chart's edges,
+// the orientation test then dropped about 13000 of 29507 raw triangles, and the
+// union 1e-4 mesh came out with 145 single-use edges (M4d-7c T2b). At 1e-16 the
+// same page is closed and every coarser page is bit for bit unchanged.
+inline constexpr double kTrimmedCdtPerturbation = 1e-16;
 
 inline Point2d trimmed_cdt_perturb(const Point2d& point, std::size_t index) noexcept {
   const double step = static_cast<double>(index);
