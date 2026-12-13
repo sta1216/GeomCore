@@ -32,6 +32,7 @@
 #include <geom/brep/validate.hpp>
 #include <geom/core/result.hpp>
 #include <geom/primitives/vec.hpp>
+#include <geom/surfaces/nurbs_distance.hpp>
 
 namespace geom {
 inline namespace v1 {
@@ -1051,6 +1052,130 @@ inline double heal_surface_residual(const SurfaceGeometry& surface,
     return std::fabs(std::hypot(ring, axial) - torus->minor_radius);
   }
   return std::numeric_limits<double>::infinity();
+}
+
+// True when `a` and `b` carry the same NURBS net: equal degrees, equal control
+// nets and the same knot vectors. Two nets that describe the same surface but
+// differ (a refined knot vector, another parameterization of the same corners)
+// are deliberately NOT equal here: the structural layer only certifies what it
+// can compare exactly, and a pair it cannot certify is reported as not
+// coincident rather than guessed at.
+inline bool heal_nurbs_surfaces_same_net(const NurbsSurface& a,
+                                         const NurbsSurface& b,
+                                         double tolerance) {
+  if (!a.is_valid() || !b.is_valid()) return false;
+  if (a.degree_u() != b.degree_u() || a.degree_v() != b.degree_v()) return false;
+  if (a.nu() != b.nu() || a.nv() != b.nv()) return false;
+  if (a.knots_u() != b.knots_u() || a.knots_v() != b.knots_v()) return false;
+  for (int i = 0; i < a.nu(); ++i) {
+    for (int j = 0; j < a.nv(); ++j) {
+      if (norm2(a.control(i, j) - b.control(i, j)) > tolerance) return false;
+      if (std::fabs(a.weight(i, j) - b.weight(i, j)) > tolerance) return false;
+    }
+  }
+  return true;
+}
+
+// Distance from `point` to the NURBS carrier through the nearest-point query;
+// a projection that fails to converge is an error, and the caller treats the
+// pair as not proven coincident.
+inline Result<double> heal_nurbs_surface_distance(const NurbsSurface& surface,
+                                                  const Point3d& point,
+                                                  double scale,
+                                                  double tolerance) {
+  const auto parameter =
+      nurbs_surface_nearest_point(surface, point, scale, tolerance);
+  if (!parameter.has_value()) return parameter.error();
+  const Point2d& uv = parameter.value();
+  const Point3d closest = surface.eval(uv[0], uv[1]);
+  return norm2(point - closest);
+}
+
+// Distance from `point` to `surface` for the kinds healing understands: the
+// analytic residual, or the dense NURBS projection.
+inline Result<double> heal_surface_distance(const SurfaceGeometry& surface,
+                                            const Point3d& point, double scale,
+                                            double tolerance) {
+  if (const auto* nurbs = std::get_if<NurbsSurface>(&surface)) {
+    return heal_nurbs_surface_distance(*nurbs, point, scale, tolerance);
+  }
+  return heal_surface_residual(surface, point);
+}
+
+// True when `a` and `b` describe the same carrier over the shared `path`.
+// The structural layer decides the carrier's identity; the path layer then
+// confirms it where the faces actually meet: every sampled path point must lie
+// on both carriers within `tolerance`, and for NURBS each carrier's nearest
+// point to the sample must also lie on the other carrier, so two surfaces that
+// merely both pass near the samples are rejected.
+inline bool heal_surfaces_coincide_along(const SurfaceGeometry& a,
+                                         const SurfaceGeometry& b,
+                                         std::span<const Point3d> path,
+                                         double tolerance) {
+  if (a.index() != b.index()) return false;
+  if (const auto* nurbs_a = std::get_if<NurbsSurface>(&a)) {
+    const auto* nurbs_b = std::get_if<NurbsSurface>(&b);
+    if (!heal_nurbs_surfaces_same_net(*nurbs_a, *nurbs_b, tolerance)) {
+      return false;
+    }
+  } else if (!heal_surfaces_coincide(a, b, tolerance)) {
+    return false;
+  }
+  if (path.empty()) return false;
+
+  Point3d lower = path.front();
+  Point3d upper = path.front();
+  for (const Point3d& point : path) {
+    for (int axis = 0; axis < 3; ++axis) {
+      lower[axis] = std::min(lower[axis], point[axis]);
+      upper[axis] = std::max(upper[axis], point[axis]);
+    }
+  }
+  const double scale = 1.0 + norm2(upper - lower);
+
+  const auto on_both = [&](const Point3d& point) {
+    const auto distance_a = heal_surface_distance(a, point, scale, tolerance);
+    if (!distance_a.has_value() || !(distance_a.value() <= tolerance)) {
+      return false;
+    }
+    const auto distance_b = heal_surface_distance(b, point, scale, tolerance);
+    return distance_b.has_value() && distance_b.value() <= tolerance;
+  };
+  // A long chain is confirmed at no more than 32 spots; the last sample is
+  // always included so the far end of the seam is confirmed too.
+  const std::size_t stride = std::max<std::size_t>(1, path.size() / 32);
+  for (std::size_t index = 0; index < path.size(); index += stride) {
+    if (!on_both(path[index])) return false;
+  }
+  const std::size_t last = path.size() - 1;
+  if ((last % stride) != 0 && !on_both(path[last])) return false;
+
+  if (const auto* nurbs_a = std::get_if<NurbsSurface>(&a)) {
+    const auto* nurbs_b = std::get_if<NurbsSurface>(&b);
+    const auto mutual = [&](const NurbsSurface& from, const NurbsSurface& to,
+                            const Point3d& point) {
+      const auto parameter =
+          nurbs_surface_nearest_point(from, point, scale, tolerance);
+      if (!parameter.has_value()) return false;
+      const Point2d& uv = parameter.value();
+      const Point3d closest = from.eval(uv[0], uv[1]);
+      const auto distance =
+          heal_nurbs_surface_distance(to, closest, scale, tolerance);
+      return distance.has_value() && distance.value() <= tolerance;
+    };
+    for (std::size_t index = 0; index < path.size(); index += stride) {
+      if (!mutual(*nurbs_a, *nurbs_b, path[index]) ||
+          !mutual(*nurbs_b, *nurbs_a, path[index])) {
+        return false;
+      }
+    }
+    if ((last % stride) != 0 &&
+        (!mutual(*nurbs_a, *nurbs_b, path[last]) ||
+         !mutual(*nurbs_b, *nurbs_a, path[last]))) {
+      return false;
+    }
+  }
+  return true;
 }
 
 // Distance from `point` to a line or circle curve; infinity for a kind the
