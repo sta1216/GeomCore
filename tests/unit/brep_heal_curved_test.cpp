@@ -23,10 +23,6 @@ namespace {
 
 constexpr std::string_view kUnimplementedMessage =
     "heal_brep: curved geometry is not supported yet";
-constexpr std::string_view kSurfaceKindMessage =
-    "heal_brep: surface type is not supported yet";
-constexpr std::string_view kCurveKindMessage =
-    "heal_brep: curve type is not supported yet";
 constexpr std::string_view kCarrierMessage =
     "heal_brep: gap faces do not share the same surface";
 constexpr std::string_view kOffSurfaceMessage =
@@ -231,7 +227,11 @@ void check_face_pcurves(const Brep& brep, FaceId face_id) {
       CHECK(pcurve.points.size() > 2u);
       for (const Point2d& uv : pcurve.points) {
         const Point3d point = detail::face_uv_eval(projection.value(), uv);
-        CHECK(detail::heal_curve_residual(curve, point) <= 1e-9);
+        const auto residual = detail::heal_curve_segment_residual(
+            curve, point, edge.t0, edge.t1,
+            1.0 + norm2(brep.vertex(edge.v1).point - brep.vertex(edge.v0).point));
+        CHECK(residual.has_value());
+        CHECK(residual.value() <= 1e-9);
         const Result<Point2d> back =
             detail::face_uv_project(projection.value(), point, uv[0], true);
         REQUIRE(back.has_value());
@@ -252,15 +252,14 @@ void check_face_pcurves(const Brep& brep, FaceId face_id) {
 
 }  // namespace
 
-TEST_CASE("heal: an unsupported NURBS face names the face index") {
+TEST_CASE("heal: a closed box with a NURBS face heals to a no-op") {
   const test::m4a::UnsupportedFaceSolid fixture =
       test::m4a::make_nurbs_face_solid();
 
   const auto healed = heal_brep(fixture.brep, fixture.solid, {});
-  REQUIRE_FALSE(healed.has_value());
-  CHECK(healed.error().code == Errc::unsupported);
-  CHECK(std::string_view(healed.error().message) == kSurfaceKindMessage);
-  CHECK(healed.error().context_a == fixture.face.index());
+  REQUIRE(healed.has_value());
+  CHECK_FALSE(healed.value().report.changed);
+  CHECK(healed.value().report.issues.empty());
 }
 
 TEST_CASE("heal: an invalid analytic surface names the surface index") {
@@ -303,14 +302,13 @@ TEST_CASE("heal: an invalid analytic surface names the surface index") {
   CHECK(full_brep_fingerprint(fixture.brep) == input_fingerprint);
 }
 
-TEST_CASE("heal: an unsupported NURBS edge curve names the curve kind") {
+TEST_CASE("heal: a closed box with a NURBS edge heals to a no-op") {
   const test::m4a::UnsupportedCurveSolid fixture =
       test::m4a::make_nurbs_edge_solid();
 
   const auto healed = heal_brep(fixture.brep, fixture.solid, {});
-  REQUIRE_FALSE(healed.has_value());
-  CHECK(healed.error().code == Errc::unsupported);
-  CHECK(std::string_view(healed.error().message) == kCurveKindMessage);
+  REQUIRE(healed.has_value());
+  CHECK_FALSE(healed.value().report.changed);
 }
 
 TEST_CASE("heal: a two-band cylinder gap is no longer unimplemented") {
@@ -456,7 +454,7 @@ TEST_CASE("heal: a curved gap rebuilds arc pcurves") {
     const test::m4a::CurvedSolid fixture =
         test::m4a::make_two_band_cylinder(1.0, gap);
     const auto healed = heal_brep(fixture.brep, fixture.solid, {});
-    REQUIRE(healed.has_value());
+  REQUIRE(healed.has_value());
     CHECK(healed.value().report.changed);
     CHECK(healed.value().report.issues.empty());
     const Brep& brep = healed.value().brep;
@@ -533,7 +531,7 @@ TEST_CASE("heal: a curved gap rebuilds arc pcurves") {
     constexpr double eps = 5e-7;
     const test::m4a::CurvedSolid fixture = test::m4a::make_sphere_gap(eps);
     const auto healed = heal_brep(fixture.brep, fixture.solid, {});
-    REQUIRE(healed.has_value());
+  REQUIRE(healed.has_value());
     CHECK(healed.value().report.changed);
     CHECK(healed.value().report.issues.empty());
     const Brep& brep = healed.value().brep;
@@ -599,7 +597,7 @@ TEST_CASE("heal: a curved gap rebuilds arc pcurves") {
     constexpr double cone_gap = 1e-7;
     const test::m4a::CurvedSolid fixture = test::m4a::make_cone_gap(cone_gap);
     const auto healed = heal_brep(fixture.brep, fixture.solid, {});
-    REQUIRE(healed.has_value());
+  REQUIRE(healed.has_value());
     CHECK(healed.value().report.changed);
     CHECK(healed.value().report.issues.empty());
     const Brep& brep = healed.value().brep;
@@ -847,7 +845,7 @@ TEST_CASE("heal: a rejected closed-rim heal returns the caller's input") {
     HealOptions options;
     options.max_gap = 1e-12;
     const auto healed = heal_brep(fixture.brep, fixture.solid, options);
-    REQUIRE(healed.has_value());
+  REQUIRE(healed.has_value());
     const HealResult& result = healed.value();
     CHECK_FALSE(result.report.changed);
     CHECK(result.report.boundary_edges == 4u);
@@ -863,7 +861,7 @@ TEST_CASE("heal: a rejected closed-rim heal returns the caller's input") {
     HealOptions options;
     options.max_tolerance = 1e-9;
     const auto healed = heal_brep(fixture.brep, fixture.solid, options);
-    REQUIRE(healed.has_value());
+  REQUIRE(healed.has_value());
     const HealResult& result = healed.value();
     CHECK_FALSE(result.report.changed);
     CHECK(result.report.boundary_edges == 4u);
@@ -985,7 +983,7 @@ TEST_CASE("heal: a sphere pole gap closes at the pole") {
       MESSAGE("heal_brep rejected the near-pole sphere gap: "
               << std::string(healed.error().message));
     }
-    REQUIRE(healed.has_value());
+  REQUIRE(healed.has_value());
     const HealResult& result = healed.value();
     CHECK(result.report.changed);
     CHECK(result.report.issues.empty());

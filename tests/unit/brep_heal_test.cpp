@@ -1049,15 +1049,14 @@ TEST_CASE("heal: weld chains collapse to one live keep") {
   CHECK_FALSE(apply_editor.brep().vertex_alive(dead));
 }
 
-TEST_CASE("heal: an unsupported face is rejected before planning") {
+TEST_CASE("heal: a closed cube with a NURBS bottom heals to a no-op") {
   const test::m4a::UnsupportedFaceSolid fixture =
       test::m4a::make_nurbs_face_solid();
   const auto healed = heal_brep(fixture.brep, fixture.solid, {});
-  REQUIRE_FALSE(healed.has_value());
-  CHECK(healed.error().code == Errc::unsupported);
-  CHECK(std::string_view(healed.error().message) ==
-        "heal_brep: surface type is not supported yet");
-  CHECK(healed.error().context_a == fixture.face.index());
+  REQUIRE(healed.has_value());
+  CHECK_FALSE(healed.value().report.changed);
+  CHECK(healed.value().report.issues.empty());
+  CHECK(validate_topology(healed.value().brep).ok());
 }
 
 TEST_CASE("heal: unknown solid handles are index errors") {
@@ -1323,37 +1322,45 @@ TEST_CASE("heal: a closed box is unchanged and has no counters") {
   CHECK(heal_fingerprint(result.brep) == fingerprint);
 }
 
-TEST_CASE("heal: an unsupported surface is rejected and left untouched") {
+TEST_CASE("heal: an invalid NURBS surface names the surface index") {
   const test::m4a::UnsupportedFaceSolid fixture =
-      test::m4a::make_nurbs_face_solid();
+      test::m4a::make_invalid_nurbs_face_solid();
   const std::string fingerprint = heal_fingerprint(fixture.brep);
 
   const auto healed = heal_brep(fixture.brep, fixture.solid, {});
   REQUIRE_FALSE(healed.has_value());
   CHECK(healed.error().code == Errc::unsupported);
   CHECK(std::string_view(healed.error().message) ==
-        "heal_brep: surface type is not supported yet");
+        "heal_brep: surface is invalid");
+  CHECK(healed.error().context_a == fixture.brep.face(fixture.face).surface);
   CHECK(heal_fingerprint(fixture.brep) == fingerprint);
 }
 
-TEST_CASE("heal: a NURBS incident edge is rejected even with planar faces") {
+TEST_CASE("heal: a NURBS edge on a torn planar solid heals") {
   const test::CrackedBox cracked = test::make_cracked_box(1e-6);
   std::vector<EdgeId> boundary =
       detail::heal_boundary_edges(cracked.brep, cracked.solid);
   REQUIRE(!boundary.empty());
 
   SolidEditor editor(cracked.brep);
+  // The carrier has to pass through the edge it is attached to; a
+  // degree-1 NURBS curve through the edge's own endpoints is the honest
+  // straight-line carrier for this seam.
+  const Edge seam = cracked.brep.edge(boundary.front());
+  const Point3d seam_start = cracked.brep.vertex(seam.v0).point;
+  const Point3d seam_end = cracked.brep.vertex(seam.v1).point;
   const std::uint32_t curve = editor.add_curve(
       NurbsCurve(1, {0.0, 0.0, 1.0, 1.0},
-                 {{0.0, 0.0, 0.0}, {1.0, 0.0, 0.0}}, {1.0, 1.0}));
+                 {seam_start, seam_end}, {1.0, 1.0}));
   REQUIRE(editor.set_edge_geometry(boundary.front(), curve, 0.0, 1.0).has_value());
   const Brep brep = editor.commit().value();
 
   const auto healed = heal_brep(brep, cracked.solid, {});
-  REQUIRE_FALSE(healed.has_value());
-  CHECK(healed.error().code == Errc::unsupported);
-  CHECK(std::string_view(healed.error().message) ==
-        "heal_brep: curve type is not supported yet");
+  REQUIRE(healed.has_value());
+  CHECK(healed.value().report.changed);
+  CHECK(healed.value().report.sewn_edges > 0u);
+  CHECK(detail::heal_boundary_edges(healed.value().brep, cracked.solid).empty());
+  CHECK(validate_topology(healed.value().brep).ok());
 }
 
 TEST_CASE("heal: a second solid is not touched") {
