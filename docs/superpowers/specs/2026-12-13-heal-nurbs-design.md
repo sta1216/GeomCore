@@ -1,6 +1,7 @@
 # M4e design: `heal_brep` accepts NURBS carriers
 
-2026-12-13, revision 2 (after the builder check of revision 1). Status: proposed.
+2026-12-13, revision 2 (after the builder check of revision 1). Status: implemented
+(commits 21c976d, 93d511d, 36fa97e, 036dd66, 0d0fc9d, 673fee6).
 
 Revision 2 fixes four blocking findings: the nearest-point kernel's stopping rule was
 dimensionally wrong; the coincidence test could weld different carriers; sub-domain curve
