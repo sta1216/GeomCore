@@ -110,6 +110,7 @@ set(GEOM_TEST_SOURCES
   unit/nurbs_edge_sampling_test.cpp
   unit/curved_profile_test.cpp
   unit/nurbs_projection_test.cpp
+  unit/nurbs_distance_test.cpp
   unit/nurbs_assemble_test.cpp
   unit/nurbs_tessellate_test.cpp
   unit/nurbs_measure_test.cpp
