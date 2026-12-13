@@ -631,3 +631,30 @@ Two walls remain on the 1e-4 page, and neither is the boundary:
     vertices are independent by construction, so the weld has to come from the shared ring
     samples.  That chain is the next task, and it is the reason the union's 1e-4 case is
     pinned as a skipped test instead of a passing one.
+
+## 16. The coverage guarantee, and what the pages mean now
+
+After the measurements above, the guarantee the operations offer is this one, and it is the
+one the tests now encode:
+
+| page | difference | union | intersection |
+|---|---|---|---|
+| 5e-1 | watertight, 2154 triangles | watertight, 1616 | watertight, 1996 |
+| 1e-3 | watertight, 19104 triangles | watertight, 8838 | refused, reason 4 (T2) |
+| 1e-4 | refused, reason 4 (budget) | watertight, 44582 | refused, reason 4 (T2) |
+
+`difference` guarantees a watertight mesh down to `deflection = 1e-3`.  The 1e-4 page is a
+documented limit, not a defect being worked on: section 15 measures that the face would need
+of order 450000 triangles, and the owner's decision of 2026-12-13 fixes the floor at 1e-3.
+
+`union` guarantees 1e-4 as of T2b (section 14b).  `intersection` at 1e-3 and 1e-4 is T2, the
+next task: its cone face burns the refinement budget in the chart's bulk band, not at the
+apex, with every split on a fresh edge and every split halving its chord -- so neither the
+metric nor the split placement is wrong, and the open question is why that cone wants more
+than 2e6 triangles at 1e-3 where the same cone on the difference body wants 13397.
+
+The three merged commits of this series are T1b (`0f3a5bd`, the collapsed row keeps bisecting),
+T2a (`932af01`, a densified chord is tested against its own surface) and T2b (`62190a2`, the
+CDT perturbation stays below every edge -- the perturbation was 1e-13 with a quadratic growth
+that reached 4e-05 at the point counts of the 1e-4 charts and left 145 single-use edges in the
+union's belly mesh).
