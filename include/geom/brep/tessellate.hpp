@@ -11,12 +11,14 @@
 #include <span>
 #include <utility>
 #include <variant>
+#include <queue>
 #include <vector>
 
 #include <geom/brep/detail/nurbs_chord_sampling.hpp>
 #include <geom/brep/face_uv.hpp>
 #include <geom/brep/topology.hpp>
 #include <geom/cgeom/polygon2.hpp>
+#include <geom/brep/trimmed_cdt.hpp>
 #include <geom/brep/trimmed_domain.hpp>
 #include <geom/core/result.hpp>
 #include <geom/cgeom/triangulate2.hpp>
@@ -119,6 +121,17 @@ struct TessellateState {
   std::vector<std::uint32_t> vertices;
   std::vector<char> vertex_sampled;
   TessellatePlanarScratch planar;
+  // Per-edge deflection override, set when the planar repair re-samples an edge;
+  // zero means the caller's deflection.
+  std::vector<double> edge_deflection;
+  // True when a planar ring was rebuilt from repaired samples, so the mesh holds
+  // samples that no triangle references any more.
+  bool planar_repair = false;
+  // The faces on either side of each edge, in ascending index order; a side an
+  // edge does not have stays kNoGeometry. Built once per call, on the first edge
+  // whose chord has to be densified.
+  std::vector<std::array<FaceId, 2>> edge_faces;
+  bool edge_faces_built = false;
 };
 
 inline Result<std::uint32_t> tessellate_append_point(TessellateState& state,
@@ -316,6 +329,268 @@ inline Result<std::vector<Point3d>> tessellate_sample_edge(const Brep& brep, Edg
   return samples;
 }
 
+// The two faces an edge bounds, in ascending index order; a side the edge does not
+// have stays kNoGeometry. A boolean's cut edge bounds exactly two faces, and its
+// samples have to sit on both of them at once, so the densifier below needs the
+// pair before it can place a point.
+inline std::array<FaceId, 2> tessellate_edge_face_pair(TessellateState& state, const Brep& brep,
+                                                      EdgeId id) {
+  if (!state.edge_faces_built) {
+    state.edge_faces.assign(brep.edges().size(),
+                            std::array<FaceId, 2>{FaceId{}, FaceId{}});
+    for (const CoedgeId coedge_id : brep.coedge_ids()) {
+      const Coedge& coedge = brep.coedge(coedge_id);
+      if (coedge.edge.index() >= state.edge_faces.size()) continue;
+      std::array<FaceId, 2>& sides = state.edge_faces[coedge.edge.index()];
+      if (sides[0].is_null() || sides[0] == coedge.face) {
+        sides[0] = coedge.face;
+      } else if (sides[1].is_null() || sides[1] == coedge.face) {
+        sides[1] = coedge.face;
+      }
+    }
+    state.edge_faces_built = true;
+  }
+  if (id.index() >= state.edge_faces.size()) return std::array<FaceId, 2>{FaceId{}, FaceId{}};
+  std::array<FaceId, 2> sides = state.edge_faces[id.index()];
+  if (!sides[1].is_null() && sides[1].index() < sides[0].index()) std::swap(sides[0], sides[1]);
+  return sides;
+}
+
+// Three-by-three solve with partial pivoting. The section refinement solves the
+// normal equations of a minimum-norm step every iteration, so the pivots are the
+// only place a near-tangent pair of charts can turn into a division by zero.
+inline bool tessellate_solve3(const double matrix[3][3], const Vec3d& rhs, Vec3d& solution) {
+  double rows[3][4] = {{matrix[0][0], matrix[0][1], matrix[0][2], rhs[0]},
+                       {matrix[1][0], matrix[1][1], matrix[1][2], rhs[1]},
+                       {matrix[2][0], matrix[2][1], matrix[2][2], rhs[2]}};
+  double magnitude = 0.0;
+  for (const auto& row : rows) {
+    for (int column = 0; column < 3; ++column) magnitude = std::max(magnitude, std::fabs(row[column]));
+  }
+  if (!(magnitude > 0.0) || !std::isfinite(magnitude)) return false;
+  for (int column = 0; column < 3; ++column) {
+    int pivot = column;
+    for (int row = column + 1; row < 3; ++row) {
+      if (std::fabs(rows[row][column]) > std::fabs(rows[pivot][column])) pivot = row;
+    }
+    if (!(std::fabs(rows[pivot][column]) > 1e-12 * magnitude)) return false;
+    if (pivot != column) {
+      for (int entry = column; entry < 4; ++entry) std::swap(rows[column][entry], rows[pivot][entry]);
+    }
+    for (int row = column + 1; row < 3; ++row) {
+      const double factor = rows[row][column] / rows[column][column];
+      for (int entry = column; entry < 4; ++entry) rows[row][entry] -= factor * rows[column][entry];
+    }
+  }
+  double back[3] = {0.0, 0.0, 0.0};
+  for (int row = 2; row >= 0; --row) {
+    double accumulated = rows[row][3];
+    for (int column = row + 1; column < 3; ++column) accumulated -= rows[row][column] * back[column];
+    back[row] = accumulated / rows[row][row];
+  }
+  solution = Vec3d{back[0], back[1], back[2]};
+  return std::isfinite(back[0]) && std::isfinite(back[1]) && std::isfinite(back[2]);
+}
+
+// Central-difference tangent of one chart along one parameter axis.
+inline Vec3d tessellate_chart_derivative(const FaceUvProjection& projection, const Point2d& uv,
+                                         int axis, double step) {
+  Point2d forward = uv;
+  Point2d backward = uv;
+  forward[axis] += step;
+  backward[axis] -= step;
+  const Point3d plus = face_uv_eval(projection, forward);
+  const Point3d minus = face_uv_eval(projection, backward);
+  const double scale = 0.5 / step;
+  return Vec3d{(plus[0] - minus[0]) * scale, (plus[1] - minus[1]) * scale,
+               (plus[2] - minus[2]) * scale};
+}
+
+// Projects a point of the carrier chart through both faces and returns how far the
+// two charts drift apart there.
+inline double tessellate_chart_gap(const FaceUvProjection& carrier, const FaceUvProjection& other,
+                                   const Point2d& uv) {
+  const Point3d position = face_uv_eval(carrier, uv);
+  const Result<Point2d> projected = face_uv_project(other, position, 0.0, false);
+  if (!projected.has_value()) return std::numeric_limits<double>::infinity();
+  const Vec3d offset = position - face_uv_eval(other, projected.value());
+  return std::sqrt(dot(offset, offset));
+}
+
+// Moves a point of the carrier chart onto the cut. The two charts cross at a shallow
+// angle along a pinch, so a solve for the four chart parameters only has a usable
+// first-order direction across the cut: the step along the cut is nearly free (the
+// minimum-norm step is huge and the line search then has to shrink it to nothing) and
+// the residual falls by fractions of a percent per iteration. Minimising the gap in
+// the two carrier parameters instead descends the second-order valley and lands on
+// the cut in a dozen steps.
+inline Point2d tessellate_section_parameter(const FaceUvProjection& carrier,
+                                            const FaceUvProjection& other, const Point2d& seed,
+                                            double limit) {
+  constexpr double kStep = 1e-6;
+  Point2d current = seed;
+  double value = tessellate_chart_gap(carrier, other, current);
+  for (int iteration = 0; iteration < 40; ++iteration) {
+    if (value <= limit) break;
+    const Point2d up{current[0] + kStep, current[1]};
+    const Point2d down{current[0] - kStep, current[1]};
+    const Point2d right{current[0], current[1] + kStep};
+    const Point2d left{current[0], current[1] - kStep};
+    const Point2d diagonal{current[0] + kStep, current[1] + kStep};
+    const double up_value = tessellate_chart_gap(carrier, other, up);
+    const double down_value = tessellate_chart_gap(carrier, other, down);
+    const double right_value = tessellate_chart_gap(carrier, other, right);
+    const double left_value = tessellate_chart_gap(carrier, other, left);
+    const double diagonal_value = tessellate_chart_gap(carrier, other, diagonal);
+    const double gradient[2] = {(up_value - down_value) / (2.0 * kStep),
+                                (right_value - left_value) / (2.0 * kStep)};
+    const double inverse_step = 1.0 / (kStep * kStep);
+    double hessian[3] = {(up_value - 2.0 * value + down_value) * inverse_step,
+                         (right_value - 2.0 * value + left_value) * inverse_step,
+                         (up_value + right_value - value - diagonal_value) * inverse_step};
+    if (hessian[0] < 1e-9) hessian[0] = 1e-9;
+    if (hessian[1] < 1e-9) hessian[1] = 1e-9;
+    const double determinant = hessian[0] * hessian[1] - hessian[2] * hessian[2];
+    double move[2];
+    if (determinant > 1e-12 * hessian[0] * hessian[1]) {
+      const double inverse = 1.0 / determinant;
+      move[0] = -(hessian[1] * gradient[0] - hessian[2] * gradient[1]) * inverse;
+      move[1] = -(hessian[0] * gradient[1] - hessian[2] * gradient[0]) * inverse;
+    } else {
+      const double norm = std::sqrt(gradient[0] * gradient[0] + gradient[1] * gradient[1]);
+      if (!(norm > 0.0)) break;
+      move[0] = -gradient[0] / norm * 1e-3;
+      move[1] = -gradient[1] / norm * 1e-3;
+    }
+    double norm = std::sqrt(move[0] * move[0] + move[1] * move[1]);
+    if (norm > 0.05) {
+      move[0] *= 0.05 / norm;
+      move[1] *= 0.05 / norm;
+      norm = 0.05;
+    }
+    if (!(norm > 0.0)) break;
+    double lambda = 1.0;
+    bool moved = false;
+    for (int attempt = 0; attempt < 14; ++attempt) {
+      const Point2d trial{current[0] + lambda * move[0], current[1] + lambda * move[1]};
+      const double trial_value = tessellate_chart_gap(carrier, other, trial);
+      if (trial_value < value) {
+        current = trial;
+        value = trial_value;
+        moved = true;
+        break;
+      }
+      lambda *= 0.5;
+    }
+    if (!moved) break;
+  }
+  return current;
+}
+
+// Densifies one polyline edge by splitting every chord that either leaves the
+// neighbouring surface by more than a fraction of the deflection or leaves its own
+// surface by more than the deflection itself. The boolean
+// stores the cut as straight two-point segments wherever its healing could not
+// reattach the traced payload (the cone lateral ring is twenty-one such chords,
+// 0.09 long with a 2.6e-3 sag), and the trimmed mesher never splits a boundary
+// chord because the neighbouring face has to weld to the same vertices. Splitting
+// here, inside the shared per-edge sample cache, keeps the weld: both faces read
+// the same positions and only the count of ring samples grows.
+//
+// The split point is taken on the chart of the carrier, the face whose projection
+// gate is strict - a NURBS patch only inverts a point that really lies on it, while
+// every analytic inverse accepts any point - so a point of the carrier chart is
+// accepted by both faces when the ring is built. It is then slid onto the cut so the
+// neighbouring surface is no further away than the sag allowance, because the surface
+// check measures the centroids of the triangles on both sides.
+inline std::vector<Point3d> tessellate_densify_polyline(TessellateState& state, const Brep& brep,
+                                                        EdgeId id,
+                                                        const std::vector<Point3d>& points,
+                                                        double deflection) {
+  const std::array<FaceId, 2> sides = tessellate_edge_face_pair(state, brep, id);
+  if (sides[0].is_null() || sides[1].is_null()) return points;
+  // The boundary ring must stay rectilinear in uv to 1e-9 for the strip path, so
+  // the projection is solved much tighter than the deflection, as in
+  // sample_curved_face().
+  const double projection_tolerance = std::min(deflection, 1e-10);
+  FaceUvProjection projections[2];
+  for (int side = 0; side < 2; ++side) {
+    const Result<FaceUvProjection> projection =
+        face_uv_projection(brep, brep.face(sides[side]), projection_tolerance);
+    if (!projection.has_value()) return points;
+    projections[side] = projection.value();
+  }
+  int carrier = 0;
+  if (projections[0].is_nurbs != projections[1].is_nurbs) carrier = projections[0].is_nurbs ? 0 : 1;
+  const int other = 1 - carrier;
+  std::vector<Point2d> parameters(points.size());
+  double scale = 0.0;
+  for (std::size_t index = 0; index < points.size(); ++index) {
+    for (int axis = 0; axis < 3; ++axis) scale = std::max(scale, std::fabs(points[index][axis]));
+    const Result<Point2d> projected = face_uv_project(projections[carrier], points[index], 0.0, false);
+    if (!projected.has_value()) return points;
+    parameters[index] = projected.value();
+  }
+  const double sag_limit = 0.35 * deflection;
+  const double shortest_squared = 0.25 * deflection * deflection;
+  struct Sample {
+    Point3d position;
+    Point2d parameters;
+  };
+  std::vector<Sample> chain;
+  chain.reserve(points.size() * 2u + 2u);
+  const auto refine = [&](auto&& self, const Sample& a, const Sample& b, int depth) -> void {
+    const Vec3d chord = b.position - a.position;
+    const double length_squared = dot(chord, chord);
+    if (!(length_squared > shortest_squared) || depth >= 8) return;
+    Point2d seed{};
+    for (int axis = 0; axis < 2; ++axis) seed[axis] = 0.5 * (a.parameters[axis] + b.parameters[axis]);
+    // The split is decided on the straight chord: the section is what the ring has
+    // to follow, and the chord's own midpoint is where it leaves the surface. That
+    // is two distances, not one. The gap above measures how far the chart point at
+    // the parameter midpoint sits from the OTHER surface, which is the weld; the
+    // chord also has to stay within the deflection of its OWN surface, because the
+    // surface check measures where the triangle centroids lie. On a near-tangent
+    // pair the two disagree by two orders of magnitude: the cone's cut chords at a
+    // 1e-4 deflection read a 1.1e-5 gap to the wall while the chord itself leaves
+    // the cone by 5.6e-4, and the ring is then the one thing refinement cannot
+    // repair, because a boundary chord is never split.
+    const double seed_gap = tessellate_chart_gap(projections[carrier], projections[other], seed);
+    Point3d chord_middle{};
+    for (int axis = 0; axis < 3; ++axis) {
+      chord_middle[axis] = 0.5 * (a.position[axis] + b.position[axis]);
+    }
+    const Vec3d chord_offset = chord_middle - face_uv_eval(projections[carrier], seed);
+    const bool chord_far = dot(chord_offset, chord_offset) > deflection * deflection;
+    if (!(seed_gap > sag_limit) && !chord_far) return;
+    const Point2d solved = tessellate_section_parameter(projections[carrier], projections[other], seed,
+                                                        sag_limit);
+    const Point3d position = face_uv_eval(projections[carrier], solved);
+    // The split has to stay strictly inside the chord and near its midpoint, or it
+    // would fold the ring over itself instead of following the cut.
+    if (!(dot(position - a.position, chord) > 0.0)) return;
+    if (!(dot(position - b.position, chord) < 0.0)) return;
+    Point3d middle{};
+    for (int axis = 0; axis < 3; ++axis) middle[axis] = 0.5 * (a.position[axis] + b.position[axis]);
+    const Vec3d offset = position - middle;
+    if (!(dot(offset, offset) <= 0.25 * length_squared)) return;
+    const Sample split{position, solved};
+    self(self, a, split, depth + 1);
+    chain.push_back(split);
+    self(self, split, b, depth + 1);
+  };
+  chain.push_back(Sample{points.front(), parameters.front()});
+  for (std::size_t index = 1; index < points.size(); ++index) {
+    const Sample start = chain.back();
+    const Sample end{points[index], parameters[index]};
+    refine(refine, start, end, 0);
+    chain.push_back(end);
+  }
+  std::vector<Point3d> densified;
+  densified.reserve(chain.size());
+  for (const Sample& sample : chain) densified.push_back(sample.position);
+  return densified;
+}
 // Position indices of one edge in edge-parameter order, sampled at most once per
 // edge. Endpoints are welded by vertex, interior samples by (edge slot, index).
 // The samples live in the per-edge cache for the rest of the call, so this
@@ -329,10 +604,15 @@ inline Result<std::span<const std::uint32_t>> tessellate_edge_positions(Tessella
   }
   TessellateEdgeSamples& slot = state.edges[id.index()];
   if (!slot.sampled) {
-    const Result<std::vector<Point3d>> samples = tessellate_sample_edge(brep, id, deflection);
+    Result<std::vector<Point3d>> samples = tessellate_sample_edge(brep, id, deflection);
     if (!samples.has_value()) return samples.error();
-    const std::vector<Point3d>& points = samples.value();
     const Edge& edge = brep.edge(id);
+    if (tessellate_polyline_edge_supported(brep, edge)) {
+      std::vector<Point3d> densified =
+          tessellate_densify_polyline(state, brep, id, samples.value(), deflection);
+      samples.value() = std::move(densified);
+    }
+    const std::vector<Point3d>& points = samples.value();
     const bool closed = edge.v0 == edge.v1;
 
     const Result<std::uint32_t> first = tessellate_vertex_position(state, brep, edge.v0);
@@ -409,6 +689,9 @@ inline Result<std::vector<std::array<std::uint32_t, 3>>> tessellate_expand_trimm
       const std::uint32_t c = triangle[(edge + 2u) % 3u];
       if (layout.ring_of[a] != layout.ring_of[b]) continue;
       const std::uint32_t ring = layout.ring_of[a];
+      // An interior Steiner point carries the sentinel ring, so an edge that ends
+      // at one spans no boundary run and is left as it is.
+      if (ring >= layout.ring_begin.size()) continue;
       const std::uint32_t begin = layout.ring_begin[ring];
       const std::uint32_t ring_count = layout.ring_count[ring];
       std::optional<std::vector<std::uint32_t>> run =
@@ -452,8 +735,138 @@ inline Result<std::vector<std::array<std::uint32_t, 3>>> tessellate_expand_trimm
   return expanded;
 }
 
+// A planar face is triangulated from the welded samples of its boundary wires. A
+// coarse sample step can make that ring cross itself - a long chord of a curved
+// trim curve dips under a finer neighbouring curve - and no triangulator meshes a
+// non-simple polygon. The crossing cannot be repaired by inserting a point,
+// because the neighbouring face welds to the same samples; the repair is to
+// sample the edges that own the crossing segments finer and rebuild the ring from
+// the shared cache, so every face that uses those samples stays watertight.
+//
+// `0.0625` quarters the chord step in one round, and a quarter step carries a
+// sixteenth of the sag, so two rounds cover a step that is a few times too coarse.
+constexpr double kTessellatePlanarRepairShrink = 0.0625;
+constexpr std::uint32_t kTessellatePlanarRepairRounds = 2u;
+constexpr std::uint32_t kTessellatePlanarRepairPairs = 16u;
+
+// Proper crossings between the segments of a projected ring, as {ring, i, j}
+// triples of segment indices.
+inline std::vector<std::array<std::uint32_t, 3>> tessellate_planar_crossings(
+    const Polygon2d& polygon) {
+  std::vector<std::array<std::uint32_t, 3>> crossings;
+  const std::uint32_t rings = static_cast<std::uint32_t>(polygon.ring_starts.size()) - 1u;
+  for (std::uint32_t ring = 0; ring < rings; ++ring) {
+    const std::uint32_t begin = polygon.ring_starts[ring];
+    const std::uint32_t count = polygon.ring_starts[ring + 1u] - begin;
+    if (count < 4u) continue;
+    for (std::uint32_t i = 0; i < count; ++i) {
+      const Point2d& a = polygon.vertices[begin + i];
+      const Point2d& b = polygon.vertices[begin + (i + 1u) % count];
+      for (std::uint32_t j = i + 2u; j < count; ++j) {
+        // The closing segment is adjacent to the first one.
+        if (i == 0u && j + 1u == count) continue;
+        const Point2d& c = polygon.vertices[begin + j];
+        const Point2d& d = polygon.vertices[begin + (j + 1u) % count];
+        if (!properly_cross(a, b, c, d)) continue;
+        crossings.push_back({ring, i, j});
+        if (crossings.size() >= kTessellatePlanarRepairPairs) return crossings;
+      }
+    }
+  }
+  return crossings;
+}
+
+// The edge whose shared sample list holds `from, to` consecutively, in either
+// direction: a projected ring segment always comes from one edge's samples.
+inline std::optional<std::uint32_t> tessellate_planar_segment_edge(
+    const TessellateState& state, const Brep& brep, std::uint32_t from, std::uint32_t to) {
+  const auto edges = brep.edges();
+  for (std::size_t e = 0; e < edges.size(); ++e) {
+    const TessellateEdgeSamples& slot = state.edges[e];
+    if (!slot.sampled) continue;
+    for (std::size_t k = 0; k + 1u < slot.positions.size(); ++k) {
+      const std::uint32_t p = slot.positions[k];
+      const std::uint32_t q = slot.positions[k + 1u];
+      if ((p == from && q == to) || (p == to && q == from)) {
+        return static_cast<std::uint32_t>(e);
+      }
+    }
+  }
+  return std::nullopt;
+}
+
+// True when a triangle already in the mesh welds to an interior sample of the
+// edge. Re-sampling then would leave that triangle on the old samples while the
+// rebuilt ring skips them, which would open the seam the weld exists to close.
+inline bool tessellate_edge_committed(const TessellateState& state, std::uint32_t edge,
+                                      const std::vector<char>& used) {
+  const TessellateEdgeSamples& slot = state.edges[edge];
+  if (slot.positions.size() <= 2u) return false;
+  for (std::size_t k = 1; k + 1u < slot.positions.size(); ++k) {
+    if (used[slot.positions[k]] != 0) return true;
+  }
+  return false;
+}
+
+// Drops the samples no triangle references. Called only after a repair, so every
+// other mesh keeps its indices bit for bit.
+inline void tessellate_drop_unreferenced_positions(TriMesh& mesh) {
+  std::vector<char> used(mesh.positions.size(), 0);
+  for (const std::array<std::uint32_t, 3>& triangle : mesh.triangles) {
+    used[triangle[0]] = 1;
+    used[triangle[1]] = 1;
+    used[triangle[2]] = 1;
+  }
+  std::vector<std::uint32_t> remap(mesh.positions.size(), 0u);
+  std::vector<Point3d> positions;
+  positions.reserve(mesh.positions.size());
+  for (std::size_t i = 0; i < mesh.positions.size(); ++i) {
+    if (used[i] == 0) continue;
+    remap[i] = static_cast<std::uint32_t>(positions.size());
+    positions.push_back(mesh.positions[i]);
+  }
+  if (positions.size() == mesh.positions.size()) return;
+  for (std::array<std::uint32_t, 3>& triangle : mesh.triangles) {
+    triangle[0] = remap[triangle[0]];
+    triangle[1] = remap[triangle[1]];
+    triangle[2] = remap[triangle[2]];
+  }
+  mesh.positions = std::move(positions);
+}
+
+// Re-samples the given edges at a finer deflection; the caller rebuilds the ring.
+// Returns true when at least one edge was re-sampled.
+inline bool tessellate_planar_resample(TessellateState& state,
+                                       const std::vector<std::uint32_t>& edges,
+                                       double deflection) {
+  std::vector<char> used(state.mesh.positions.size(), 0);
+  for (const std::array<std::uint32_t, 3>& triangle : state.mesh.triangles) {
+    used[triangle[0]] = 1;
+    used[triangle[1]] = 1;
+    used[triangle[2]] = 1;
+  }
+  std::vector<std::uint32_t> done;
+  bool repaired = false;
+  for (const std::uint32_t edge : edges) {
+    if (std::find(done.begin(), done.end(), edge) != done.end()) continue;
+    done.push_back(edge);
+    if (tessellate_edge_committed(state, edge, used)) continue;
+    TessellateEdgeSamples& slot = state.edges[edge];
+    if (slot.positions.size() <= 2u) continue;
+    slot.positions.clear();
+    slot.sampled = false;
+    const double previous = state.edge_deflection[edge];
+    const double base = previous > 0.0 ? previous : deflection;
+    state.edge_deflection[edge] = kTessellatePlanarRepairShrink * base;
+    repaired = true;
+  }
+  if (repaired) state.planar_repair = true;
+  return repaired;
+}
+
 inline Result<void> tessellate_planar_face(TessellateState& state, const Brep& brep, FaceId id,
-                                       const TessellationOptions& options) {
+                                       const TessellationOptions& options,
+                                       std::uint32_t repair = 0u) {
   const Face& face = brep.face(id);
   if (face.surface >= brep.geometry().surfaces.size()) {
     return Error{Errc::unsupported, "tessellate: only planar faces are supported", id.index(), 0u};
@@ -517,8 +930,13 @@ inline Result<void> tessellate_planar_face(TessellateState& state, const Brep& b
         return Error{Errc::invalid_topology, "tessellate: coedge cycle is cyclic", id.index(), 0u};
       }
       const Coedge& coedge = brep.coedge(coedge_id);
+      const std::uint32_t edge_index = coedge.edge.index();
+      const double edge_deflection =
+          state.edge_deflection.empty() || !(state.edge_deflection[edge_index] > 0.0)
+              ? options.deflection
+              : state.edge_deflection[edge_index];
       const Result<std::span<const std::uint32_t>> samples =
-          tessellate_edge_positions(state, brep, coedge.edge, options.deflection);
+          tessellate_edge_positions(state, brep, coedge.edge, edge_deflection);
       if (!samples.has_value()) return samples.error();
       const std::span<const std::uint32_t> order = samples.value();
       if (coedge.reversed) {
@@ -624,6 +1042,26 @@ inline Result<void> tessellate_planar_face(TessellateState& state, const Brep& b
 
   const Triangulation2 triangulation = triangulate_polygon2(polygon);
   if (!triangulation.ok) {
+    if (repair < kTessellatePlanarRepairRounds) {
+      const std::vector<std::array<std::uint32_t, 3>> crossings =
+          tessellate_planar_crossings(polygon);
+      std::vector<std::uint32_t> targets;
+      for (const std::array<std::uint32_t, 3>& crossing : crossings) {
+        const std::uint32_t begin = layout.ring_begin[crossing[0]];
+        const std::uint32_t count = layout.ring_count[crossing[0]];
+        for (const std::uint32_t k : {crossing[1], crossing[2]}) {
+          const std::uint32_t p = polygon_positions[begin + k];
+          const std::uint32_t q = polygon_positions[begin + (k + 1u) % count];
+          const std::optional<std::uint32_t> edge =
+              tessellate_planar_segment_edge(state, brep, p, q);
+          if (edge.has_value()) targets.push_back(edge.value());
+        }
+      }
+      if (!targets.empty() &&
+          tessellate_planar_resample(state, targets, options.deflection)) {
+        return tessellate_planar_face(state, brep, id, options, repair + 1u);
+      }
+    }
     return Error{Errc::degenerate, "tessellate: planar face triangulation failed", id.index(), 0u};
   }
   layout.ring_of.resize(polygon.vertices.size());
@@ -1312,9 +1750,18 @@ struct TessellateTrimmedRing {
 };
 
 // Triangulates one trimmed polygon (outer ring first, then holes) and maps the
-// uv triangle indices back to the shared position pool.
+// uv triangle indices back to the shared position pool. A positive
+// `interior_edge` asks the constrained-Delaunay mesher for well-shaped triangles
+// with interior edges no longer than that in uv, which is what makes the
+// post-refinement converge; without it the caller gets the ear clipper. The CDT
+// is a preference, never a requirement: any failure (a numeric predicate, a
+// constraint recovery, the point cap) falls back to `triangulate_trimmed_domain`,
+// so no caller regresses. The mesher's interior Steiner points are placed on the
+// surface here, so a positive target is usable.
 inline Result<std::vector<std::array<std::uint32_t, 3>>>
-tessellate_trimmed_polygon_triangles(std::vector<TessellateTrimmedRing> rings, FaceId id) {
+tessellate_trimmed_polygon_triangles(std::vector<TessellateTrimmedRing> rings,
+                                     TessellateState& state, const FaceUvProjection& projection,
+                                     FaceId id, double interior_edge = -1.0) {
   std::vector<TrimmedBoundary> boundaries;
   TessellateTrimmedRingLayout layout;
   std::vector<std::uint32_t> positions;
@@ -1335,11 +1782,39 @@ tessellate_trimmed_polygon_triangles(std::vector<TessellateTrimmedRing> rings, F
       layout.ring_of[layout.ring_begin[ring] + sample] = ring;
     }
   }
-  const Result<TrimmedUvTriangulation> triangulation = triangulate_trimmed_domain(boundaries);
-  if (!triangulation.has_value()) return triangulation.error();
+  std::optional<TrimmedUvTriangulation> triangulation;
+  if (interior_edge >= 0.0) {
+    // The samples' 3D positions, in the same order as the mesher's pool prefix:
+    // the mesher may only drop a sample that is collinear with its neighbours in
+    // SPACE, so that both faces of a shared edge collapse the same run.
+    std::vector<Point3d> ring_points;
+    ring_points.reserve(positions.size());
+    for (const std::uint32_t position : positions) {
+      ring_points.push_back(state.mesh.positions[position]);
+    }
+    Result<TrimmedUvTriangulation> cdt =
+        detail::triangulate_trimmed_domain_cdt(boundaries, interior_edge, ring_points);
+    if (cdt.has_value()) triangulation = std::move(cdt.value());
+  }
+  if (!triangulation.has_value()) {
+    Result<TrimmedUvTriangulation> plain = triangulate_trimmed_domain(boundaries);
+    if (!plain.has_value()) return plain.error();
+    triangulation = std::move(plain.value());
+  }
+  // The mesher keeps every ring sample first in its pool and appends its interior
+  // Steiner points after them, so a pool index at or beyond the sample count is a
+  // point this path has not placed yet. Placing it keeps the mapping below valid.
+  // Its edges belong to no ring, so the run expander must leave them alone.
+  const std::uint32_t interior_ring = static_cast<std::uint32_t>(layout.ring_begin.size());
+  while (positions.size() < triangulation->points.size()) {
+    const Result<std::uint32_t> appended =
+        tessellate_append_point(state, face_uv_eval(projection, triangulation->points[positions.size()]));
+    if (!appended.has_value()) return appended.error();
+    positions.push_back(appended.value());
+    layout.ring_of.push_back(interior_ring);
+  }
   const Result<std::vector<std::array<std::uint32_t, 3>>> expanded =
-      tessellate_expand_trimmed_runs(triangulation.value().points, layout,
-                                     triangulation.value().triangles, id);
+      tessellate_expand_trimmed_runs(triangulation->points, layout, triangulation->triangles, id);
   if (!expanded.has_value()) return expanded.error();
   std::vector<std::array<std::uint32_t, 3>> result;
   result.reserve(expanded.value().size());
@@ -1445,7 +1920,12 @@ inline bool tessellate_ring_rectilinear(const std::vector<Point2d>& points) {
     const Point2d& a = points[i];
     const Point2d& b = points[(i + 1) % points.size()];
     const double scale = 1.0 + std::max(std::fabs(a[0]), std::fabs(a[1]));
-    const double tolerance = 1e-9 * scale;
+    // A trim curve of a NURBS patch projects onto a line of constant u or v only
+    // up to the projection and trim tolerances: a chain payload built in the
+    // input chart and re-projected in the result chart misses the line by up to
+    // about 1e-8, which is far below any genuine slant, so the band decomposition
+    // still applies.
+    const double tolerance = 1e-8 * scale;
     const double du = std::fabs(b[0] - a[0]);
     const double dv = std::fabs(b[1] - a[1]);
     if (du > tolerance && dv > tolerance) return false;
@@ -1477,7 +1957,7 @@ inline void tessellate_snap_rectilinear_ring(std::vector<Point2d>& points) {
   }
   const double scale =
       1.0 + std::max({std::fabs(u_min), std::fabs(u_max), std::fabs(v_min), std::fabs(v_max)});
-  const double tolerance = 1e-9 * scale;
+  const double tolerance = 1e-8 * scale;
   const bool snap_u = (u_max - u_min) > tolerance;
   const bool snap_v = (v_max - v_min) > tolerance;
   for (Point2d& point : points) {
@@ -1494,8 +1974,111 @@ inline void tessellate_snap_rectilinear_ring(std::vector<Point2d>& points) {
   }
 }
 
-inline constexpr double kStripEps = 1e-12;
+// Collapses the coordinate noise a chart projection leaves on a ring that is
+// rectilinear in exact arithmetic: the samples of one cut wall arrive with the
+// same parameter up to the projection error, and the strip mesher classifies a
+// segment as flat only when its other coordinate is bitwise constant. Clustering
+// the coordinate values within the same tolerance snaps one wall onto a single
+// column without moving any vertex: the ring positions are the shared pool and
+// only the classification parameters change.
+inline void tessellate_quantise_ring_coordinates(std::vector<Point2d>& points) {
+  if (points.size() < 3u) return;
+  const double scale = 1.0 + std::max({std::fabs(points[0][0]), std::fabs(points[0][1])});
+  const double tolerance = 1e-8 * scale;
+  for (int axis = 0; axis < 2; ++axis) {
+    std::vector<double> values;
+    values.reserve(points.size());
+    for (const Point2d& point : points) values.push_back(point[axis]);
+    std::sort(values.begin(), values.end());
+    std::vector<double> clusters;
+    clusters.reserve(values.size());
+    double sum = values.front();
+    std::size_t run = 1u;
+    for (std::size_t i = 1u; i < values.size(); ++i) {
+      if (values[i] - values[i - 1u] <= tolerance) {
+        sum += values[i];
+        ++run;
+        continue;
+      }
+      clusters.push_back(sum / static_cast<double>(run));
+      sum = values[i];
+      run = 1u;
+    }
+    clusters.push_back(sum / static_cast<double>(run));
+    clusters.erase(std::unique(clusters.begin(), clusters.end()), clusters.end());
+    for (Point2d& point : points) {
+      const auto at = std::lower_bound(clusters.begin(), clusters.end(), point[axis]);
+      const double upper = at == clusters.end() ? clusters.back() : *at;
+      const double lower = at == clusters.begin() ? clusters.front() : *(at - 1);
+      point[axis] = std::fabs(point[axis] - lower) <= std::fabs(upper - point[axis]) ? lower : upper;
+    }
+  }
+}
 
+// Canonicalises a trim that follows parameter lines up to the chart's own
+// curvature: a cut wall that the intersector samples along the exact surface may
+// wander by a fraction of a percent of the chart while the strip mesher classifies
+// a segment as flat only when one coordinate is bitwise constant. Every maximal
+// run of near-vertical segments takes one mean u, every run of near-horizontal
+// segments one mean v, so the ring becomes rectilinear without moving a vertex in
+// space: the ring positions are the shared vertex pool and the strip mesher emits
+// exactly those. Returns false when any segment is genuinely slanted.
+inline bool tessellate_canonicalise_ring_runs(std::vector<Point2d>& points) {
+  const std::size_t count = points.size();
+  if (count < 4u) return false;
+  constexpr double kSlantRatio = 1e-2;
+  std::vector<int> kind(count, 0);  // 1 vertical, 2 horizontal, 0 slanted
+  for (std::size_t i = 0; i < count; ++i) {
+    const Point2d& a = points[i];
+    const Point2d& b = points[(i + 1u) % count];
+    const double du = std::fabs(a[0] - b[0]);
+    const double dv = std::fabs(a[1] - b[1]);
+    if (du == 0.0 && dv == 0.0) continue;
+    if (du <= kSlantRatio * dv) {
+      kind[i] = 1;
+    } else if (dv <= kSlantRatio * du) {
+      kind[i] = 2;
+    } else {
+      return false;
+    }
+  }
+  std::size_t rotate = count;
+  for (std::size_t i = 0; i < count; ++i) {
+    if (kind[i] != kind[(i + count - 1u) % count]) {
+      rotate = i;
+      break;
+    }
+  }
+  if (rotate == count) return false;  // one kind all the way round: nothing to canonicalise
+  std::size_t index = rotate;
+  for (std::size_t visited = 0; visited < count;) {
+    const int value = kind[index];
+    std::size_t run = 0;
+    double sum = 0.0;
+    std::size_t cursor = index;
+    while (kind[cursor] == value) {
+      sum += value == 1 ? points[cursor][0] : points[cursor][1];
+      ++run;
+      ++visited;
+      cursor = (cursor + 1u) % count;
+      if (cursor == rotate) break;
+    }
+    const double mean = sum / static_cast<double>(run);
+    cursor = index;
+    for (std::size_t step = 0; step < run; ++step) {
+      if (value == 1) {
+        points[cursor][0] = mean;
+      } else {
+        points[cursor][1] = mean;
+      }
+      cursor = (cursor + 1u) % count;
+    }
+    index = cursor;
+  }
+  return true;
+}
+
+inline constexpr double kStripEps = 1e-12;
 inline Result<bool> tessellate_trimmed_strip_triangles_impl(
     TessellateState& state, const FaceUvProjection& projection, const TessellateTrimmedRing& outer,
     std::span<const TessellateTrimmedRing> holes, std::span<const double> extra_levels, FaceId id,
@@ -1540,6 +2123,13 @@ inline Result<bool> tessellate_trimmed_strip_triangles_impl(
   const double bound_tolerance =
       1e-9 * (1.0 + std::max({std::fabs(u_min), std::fabs(u_max), std::fabs(v_min),
                               std::fabs(v_max)}));
+  // A trim that follows parameter lines up to the chart's own curvature arrives a
+  // little off axis: one cut wall's samples differ in u by a fraction of the chart
+  // span. The mesher classifies rows and walls by equality, so it uses a slack
+  // scaled to the ring instead of machine epsilon. No vertex moves: the ring's
+  // positions stay the shared pool, and the bands' zippers already stitch rows
+  // whose chains disagree.
+  const double strip_eps = std::max(kStripEps, 1e-6 * std::max(u_max - u_min, v_max - v_min));
   for (const TessellateTrimmedRing& hole : holes) {
     for (const Point2d& point : hole.points) {
       if (point[0] < u_min - bound_tolerance || point[0] > u_max + bound_tolerance ||
@@ -1555,8 +2145,8 @@ inline Result<bool> tessellate_trimmed_strip_triangles_impl(
       const Point2d& b = ring->points[(i + 1) % ring_count];
       xs.push_back(a[0]);
       ys.push_back(a[1]);
-      const bool flat_v = std::fabs(a[1] - b[1]) <= kStripEps;
-      const bool flat_u = std::fabs(a[0] - b[0]) <= kStripEps;
+      const bool flat_v = std::fabs(a[1] - b[1]) <= strip_eps;
+      const bool flat_u = std::fabs(a[0] - b[0]) <= strip_eps;
       if (!flat_v && !flat_u) return false;
       if (flat_v && !flat_u) {
         horizontals.push_back(Horizontal{a[1], std::min(a[0], b[0]), std::max(a[0], b[0])});
@@ -1565,12 +2155,12 @@ inline Result<bool> tessellate_trimmed_strip_triangles_impl(
       }
     }
   }
-  auto sort_unique = [](std::vector<double>& values) {
+  auto sort_unique = [strip_eps](std::vector<double>& values) {
     std::sort(values.begin(), values.end());
     std::vector<double> unique;
     unique.reserve(values.size());
     for (const double value : values) {
-      if (unique.empty() || value - unique.back() > kStripEps) unique.push_back(value);
+      if (unique.empty() || value - unique.back() > strip_eps) unique.push_back(value);
     }
     values = std::move(unique);
   };
@@ -1585,14 +2175,14 @@ inline Result<bool> tessellate_trimmed_strip_triangles_impl(
 
   const auto on_boundary = [&](double v, double u) {
     for (const Horizontal& segment : horizontals) {
-      if (std::fabs(segment.v - v) <= kStripEps && u >= segment.u0 - kStripEps &&
-          u <= segment.u1 + kStripEps) {
+      if (std::fabs(segment.v - v) <= strip_eps && u >= segment.u0 - strip_eps &&
+          u <= segment.u1 + strip_eps) {
         return true;
       }
     }
     for (const Vertical& segment : verticals) {
-      if (std::fabs(segment.u - u) <= kStripEps && v >= segment.v0 - kStripEps &&
-          v <= segment.v1 + kStripEps) {
+      if (std::fabs(segment.u - u) <= strip_eps && v >= segment.v0 - strip_eps &&
+          v <= segment.v1 + strip_eps) {
         return true;
       }
     }
@@ -1602,7 +2192,7 @@ inline Result<bool> tessellate_trimmed_strip_triangles_impl(
   const double v_low = levels.front();
   const double v_high = levels.back();
   const auto is_cap = [&](double v) {
-    return std::fabs(v - v_low) <= kStripEps || std::fabs(v - v_high) <= kStripEps;
+    return std::fabs(v - v_low) <= strip_eps || std::fabs(v - v_high) <= strip_eps;
   };
 
   // Builds the sorted chain of row `v` inside [u0, u1]. Cap rows (the circles the
@@ -1617,24 +2207,24 @@ inline Result<bool> tessellate_trimmed_strip_triangles_impl(
       for (const Point2d& point : ring->points) {
         const double pu = point[0];
         const double pv = point[1];
-        if (std::fabs(pv - v) <= kStripEps && pu >= u0 - kStripEps && pu <= u1 + kStripEps) {
+        if (std::fabs(pv - v) <= strip_eps && pu >= u0 - strip_eps && pu <= u1 + strip_eps) {
           chain.u.push_back(pu);
         }
       }
     }
     if (!is_cap(v)) {
       for (const double u : xs) {
-        if (u > u0 + kStripEps && u < u1 - kStripEps && !on_boundary(v, u)) {
+        if (u > u0 + strip_eps && u < u1 - strip_eps && !on_boundary(v, u)) {
           chain.u.push_back(u);
         }
       }
     }
     std::sort(chain.u.begin(), chain.u.end());
     chain.u.erase(std::unique(chain.u.begin(), chain.u.end(),
-                              [](double a, double b) { return b - a <= kStripEps; }),
+                              [strip_eps](double a, double b) { return b - a <= strip_eps; }),
                   chain.u.end());
     if (chain.u.size() < 2) return std::nullopt;
-    if (std::fabs(chain.u.front() - u0) > 1e-9 || std::fabs(chain.u.back() - u1) > 1e-9) {
+    if (std::fabs(chain.u.front() - u0) > strip_eps || std::fabs(chain.u.back() - u1) > strip_eps) {
       return std::nullopt;
     }
     return chain;
@@ -1657,8 +2247,8 @@ inline Result<bool> tessellate_trimmed_strip_triangles_impl(
     for (const TessellateTrimmedRing* ring : rings) {
       for (std::size_t i = 0; i < ring->points.size(); ++i) {
         const Point2d& point = ring->points[i];
-        if (std::fabs(point[0] - u) <= kStripEps && point[1] >= va - kStripEps &&
-            point[1] <= vb + kStripEps) {
+        if (std::fabs(point[0] - u) <= strip_eps && point[1] >= va - strip_eps &&
+            point[1] <= vb + strip_eps) {
           ordered.emplace_back(point[1], ring->positions[i]);
         }
       }
@@ -1912,6 +2502,66 @@ inline Result<void> tessellate_refine_trimmed_edges(
   const double sag_limit = 0.9 * deflection;
   if (!(sag_limit > 0.0) || triangles.empty()) return {};
   std::sort(constrained.begin(), constrained.end());
+  // A split point that lands on a vertex already in the mesh is a chart
+  // T-junction, not a new sample: the fan around a collapsed row is sampled at
+  // one spacing while its chords can span two, so the projected midpoint of a
+  // chord is the sample in between. Appending it duplicates that vertex
+  // (measured 2026-12-10: 56164 copies 7e-13 apart) and the copy then forms the
+  // same chord again, so the loop spends its whole budget re-inserting the same
+  // point. The edge is instead left unsplit: the vertex it wants is already a
+  // vertex of the surface, and the chord's own sag is bounded by it.
+  double entry_extent = 0.0;
+  for (const Point3d& point : state.mesh.positions) {
+    for (int k = 0; k < 3; ++k) {
+      entry_extent = std::max(entry_extent, std::abs(point[k] - state.mesh.positions[0][k]));
+    }
+  }
+  const double vertex_tolerance = 1e-9 * entry_extent;
+  const double vertex_cell = std::max(2.0 * vertex_tolerance, 1e-12);
+  const auto cell_key = [&](const Point3d& point) -> std::uint64_t {
+    const auto index = [&](double value) -> std::int64_t {
+      return static_cast<std::int64_t>(std::floor(value / vertex_cell));
+    };
+    const std::int64_t ix = index(point[0]);
+    const std::int64_t iy = index(point[1]);
+    const std::int64_t iz = index(point[2]);
+    return (static_cast<std::uint64_t>(ix) * 73856093u) ^
+           (static_cast<std::uint64_t>(iy) * 19349663u) ^
+           (static_cast<std::uint64_t>(iz) * 83492791u);
+  };
+  std::map<std::uint64_t, std::vector<std::uint32_t>> vertex_grid;
+  for (std::size_t i = 0; i < state.mesh.positions.size(); ++i) {
+    vertex_grid[cell_key(state.mesh.positions[i])].push_back(static_cast<std::uint32_t>(i));
+  }
+  const auto existing_vertex = [&](const Point3d& point) -> std::optional<std::uint32_t> {
+    const auto index = [&](double value) -> std::int64_t {
+      return static_cast<std::int64_t>(std::floor(value / vertex_cell));
+    };
+    const std::int64_t ix = index(point[0]);
+    const std::int64_t iy = index(point[1]);
+    const std::int64_t iz = index(point[2]);
+    const double square = vertex_tolerance * vertex_tolerance;
+    for (std::int64_t dx = -1; dx <= 1; ++dx) {
+      for (std::int64_t dy = -1; dy <= 1; ++dy) {
+        for (std::int64_t dz = -1; dz <= 1; ++dz) {
+          const std::uint64_t key = (static_cast<std::uint64_t>(ix + dx) * 73856093u) ^
+                                    (static_cast<std::uint64_t>(iy + dy) * 19349663u) ^
+                                    (static_cast<std::uint64_t>(iz + dz) * 83492791u);
+          const auto it = vertex_grid.find(key);
+          if (it == vertex_grid.end()) continue;
+          for (const std::uint32_t candidate : it->second) {
+            const Point3d& other = state.mesh.positions[candidate];
+            const double ex = point[0] - other[0];
+            const double ey = point[1] - other[1];
+            const double ez = point[2] - other[2];
+            if (ex * ex + ey * ey + ez * ez <= square) return candidate;
+          }
+        }
+      }
+    }
+    return std::nullopt;
+  };
+  std::unordered_set<std::uint64_t> settled;
   const auto key = [](std::uint32_t a, std::uint32_t b) -> std::uint64_t {
     if (a > b) std::swap(a, b);
     return (static_cast<std::uint64_t>(a) << 32) | static_cast<std::uint64_t>(b);
@@ -1938,25 +2588,39 @@ inline Result<void> tessellate_refine_trimmed_edges(
     }
   }
   std::size_t splits = 0;
+  // Refinement is bounded so a chordal triangulation cannot grow without
+  // limit. Hitting the budget is a failure, not a silent stop: the caller must
+  // not accept a mesh whose chord error was never resolved.
   const std::size_t split_budget = 8 * triangles.size() + 64;
-  std::vector<std::uint64_t> queue;
+  // The widest deviation is refined first. A last-in-first-out walk spends the
+  // budget inside the region it entered last: measured 2026-12-13 on the cone
+  // intersection at 1e-3, 89408 splits left 770000 edges queued and 6909
+  // triangles carrying chords of 0.1 to 1.3, so the face was refused. Ordering
+  // by chord length attacks the worst chord first, so the bound is reached with
+  // the fewest splits and no region is starved; the same page then needs 14482
+  // triangles instead of the 368800 it had grown to.
+  const auto queued_chord = [&](std::uint64_t edge) {
+    return std::make_pair(
+        edge_length(static_cast<std::uint32_t>(edge >> 32),
+                    static_cast<std::uint32_t>(edge & 0xffffffffu)),
+        edge);
+  };
+  std::priority_queue<std::pair<double, std::uint64_t>> queue;
   for (const auto& entry : adjacency) {
     if (is_boundary(entry.first)) continue;
-    queue.push_back(entry.first);
+    queue.push(queued_chord(entry.first));
   }
   while (!queue.empty()) {
-    // Refinement is bounded so a chordal triangulation cannot grow without
-    // limit. Hitting the budget is a failure, not a silent stop: the caller must
-    // not accept a mesh whose chord error was never resolved.
     if (splits >= split_budget) {
       return Error{Errc::numeric_failure,
                    "tessellate: trimmed face refinement budget is exhausted", id.index(), 0u};
     }
-    const std::uint64_t edge = queue.back();
-    queue.pop_back();
+    const std::uint64_t edge = queue.top().second;
+    queue.pop();
     const auto found = adjacency.find(edge);
     if (found == adjacency.end()) continue;
     if (is_boundary(edge)) continue;
+    if (settled.find(edge) != settled.end()) continue;
     const std::uint32_t a = static_cast<std::uint32_t>(edge >> 32);
     const std::uint32_t b = static_cast<std::uint32_t>(edge & 0xffffffffu);
     // The split point is the chord midpoint projected onto the surface. The
@@ -1989,6 +2653,13 @@ inline Result<void> tessellate_refine_trimmed_edges(
     const Point3d chord_middle{0.5 * (pa[0] + pb[0]), 0.5 * (pa[1] + pb[1]),
                                0.5 * (pa[2] + pb[2])};
     const Point3d surface_middle = face_uv_eval(projection, middle_uv);
+    if (existing_vertex(surface_middle).has_value()) {
+      // The chord midpoint is already a vertex of the mesh: the chord is the
+      // base of a chart cap whose apex is that vertex. Splitting would insert a
+      // duplicate of it, so the edge is retired instead.
+      settled.insert(edge);
+      continue;
+    }
     double sag_square = 0.0;
     for (int k = 0; k < 3; ++k) {
       const double d = chord_middle[k] - surface_middle[k];
@@ -2005,6 +2676,7 @@ inline Result<void> tessellate_refine_trimmed_edges(
     const Result<std::uint32_t> appended = tessellate_append_point(state, surface_middle);
     if (!appended.has_value()) return appended.error();
     const std::uint32_t mid = appended.value();
+    vertex_grid[cell_key(state.mesh.positions[mid])].push_back(mid);
     if (!(edge_length(a, mid) < 0.999 * edge_length(a, b)) ||
         !(edge_length(mid, b) < 0.999 * edge_length(a, b))) {
       continue;
@@ -2044,7 +2716,7 @@ inline Result<void> tessellate_refine_trimmed_edges(
         for (int k = 0; k < 3; ++k) {
           const std::uint64_t other = key(piece[k], piece[(k + 1) % 3]);
           adjacency[other].push_back(index);
-          if (!is_boundary(other)) queue.push_back(other);
+          if (!is_boundary(other)) queue.push(queued_chord(other));
         }
       }
       if (triangles.size() > kTrimmedMaxTriangles) {
@@ -2062,6 +2734,193 @@ inline Result<void> tessellate_refine_trimmed_edges(
   return {};
 }
 
+// Two uv samples this close are the same point of the chart.
+inline constexpr double kTrimmedSampleEps = 1e-12;
+
+// Inserts the chart window's far corner where a ring runs into a collapsed row.
+//
+// A cone apex or a sphere pole maps a whole boundary row onto one 3D vertex, so
+// projecting that vertex yields no azimuth of its own: it lands on the seam and
+// the window's other corner, a full period away, never appears. The two corners
+// are the azimuths of the run that arrives and the run that leaves, which is the
+// same expansion the mass path applies when it builds its own rings.
+inline void tessellate_expand_collapsed_ring(TessellateTrimmedRing& ring,
+                                             const FaceUvProjection& projection) {
+  const std::size_t count = ring.points.size();
+  if (count < 3u) return;
+  std::vector<Point2d> points;
+  std::vector<std::uint32_t> positions;
+  points.reserve(count + 4u);
+  positions.reserve(count + 4u);
+  for (std::size_t i = 0; i < count; ++i) {
+    const Point2d& previous = ring.points[(i + count - 1u) % count];
+    const Point2d& point = ring.points[i];
+    const Point2d& next = ring.points[(i + 1u) % count];
+    if (!trimmed_collapsed_v(projection, point[1])) {
+      points.push_back(point);
+      positions.push_back(ring.positions[i]);
+      continue;
+    }
+    if (std::abs(previous[1] - point[1]) > kTrimmedSampleEps) {
+      points.push_back(Point2d{previous[0], point[1]});
+      positions.push_back(ring.positions[i]);
+    }
+    points.push_back(point);
+    positions.push_back(ring.positions[i]);
+    if (std::abs(next[1] - point[1]) > kTrimmedSampleEps &&
+        std::abs(next[0] - point[0]) > kTrimmedSampleEps) {
+      points.push_back(Point2d{next[0], point[1]});
+      positions.push_back(ring.positions[i]);
+    }
+  }
+  ring.points = std::move(points);
+  ring.positions = std::move(positions);
+}
+
+// Samples every loop of a trimmed face into the face's chart, one ring per loop.
+// The ring points are the loop's uv samples in boundary order, unwrapped across
+// the seam when the chart is periodic, and `positions` carries the shared 3D pool
+// index of every sample, so the mesh can be mapped back to that pool without
+// re-sampling. A sample is kept even when it repeats the previous position: on a
+// collapsed row two samples of one vertex are one point in space but two corners
+// of the chart window, and dropping the far corner would close the window onto
+// itself.
+inline Result<void> tessellate_trimmed_rings(TessellateState& state, const Brep& brep, FaceId id,
+                                            const FaceUvProjection& projection, double deflection,
+                                            std::vector<TessellateTrimmedRing>& rings) {
+  const Face& face = brep.face(id);
+  const std::size_t loop_limit = brep.loops().size();
+  const std::size_t coedge_limit = brep.coedges().size();
+  LoopId loop_id = face.first_loop;
+  std::size_t loop_count = 0;
+  while (!loop_id.is_null()) {
+    if (loop_count++ > loop_limit) {
+      return Error{Errc::invalid_topology, "tessellate: loop chain is cyclic", id.index(), 0u};
+    }
+    const Loop& loop = brep.loop(loop_id);
+    TessellateTrimmedRing ring;
+    ring.outer = loop.outer;
+    double previous_u = 0.0;
+    bool has_previous_u = false;
+    // A loop that wraps the chart's seam uses one edge twice, once in each
+    // direction: the window opens between the two traversals, and the row where
+    // they meet is collapsed to a single point in space, so the chart width of
+    // that row comes from the loop's structure, not from a projection.
+    bool wraps_seam = false;
+    {
+      std::vector<std::uint32_t> edges;
+      CoedgeId probe = loop.start;
+      std::size_t probe_count = 0;
+      while (!probe.is_null() && probe_count++ <= coedge_limit) {
+        const Coedge& walk = brep.coedge(probe);
+        bool repeated = false;
+        for (const std::uint32_t seen : edges) {
+          if (seen == walk.edge.index()) {
+            repeated = true;
+            break;
+          }
+        }
+        if (repeated) {
+          wraps_seam = true;
+          break;
+        }
+        edges.push_back(walk.edge.index());
+        const CoedgeId next = walk.next;
+        if (next.is_null() || next == loop.start) break;
+        probe = next;
+      }
+    }
+    bool window_opened = false;
+    CoedgeId previous_coedge{};
+    CoedgeId coedge_id = loop.start;
+    std::size_t coedge_count = 0;
+    if (coedge_id.is_null()) {
+      return Error{Errc::degenerate, "tessellate: loop has no coedges", id.index(), 0u};
+    }
+    do {
+      if (coedge_count++ > coedge_limit) {
+        return Error{Errc::invalid_topology, "tessellate: coedge cycle is cyclic", id.index(), 0u};
+      }
+      const Coedge& coedge = brep.coedge(coedge_id);
+      // A loop that wraps the chart's seam traverses one edge in both directions,
+      // and the window opens between the two traversals. The row where they meet
+      // collapses to a single 3D point, so the far corner a whole period away
+      // cannot be projected: it is inserted here, and every sample that follows
+      // unwraps against it.
+      const bool seam_return =
+          !previous_coedge.is_null() && brep.coedge(previous_coedge).edge == coedge.edge &&
+          brep.coedge(previous_coedge).reversed != coedge.reversed;
+      if (wraps_seam && !window_opened && seam_return && !ring.points.empty() &&
+          trimmed_collapsed_v(projection, ring.points.back()[1])) {
+        // The traversal that just arrived holds one seam copy of the collapsed row;
+        // the one that starts here holds the other, and the two are one period
+        // apart. Which side the window opens on is the side away from the ring's
+        // first point: unwrapping toward the copy behind would fold the window onto
+        // the seam.
+        const double apex_u = ring.points.back()[0];
+        const double away = std::abs(apex_u - ring.points.front()[0]) > kPi ? -1.0 : 1.0;
+        previous_u = apex_u + away * 2.0 * kPi;
+        has_previous_u = true;
+        window_opened = true;
+      }
+      const Result<std::span<const std::uint32_t>> samples =
+          tessellate_edge_positions(state, brep, coedge.edge, deflection);
+      if (!samples.has_value()) return samples.error();
+      const std::span<const std::uint32_t> order = samples.value();
+      for (std::size_t k = 0; k < order.size(); ++k) {
+        const std::uint32_t index = coedge.reversed ? order[order.size() - 1 - k] : order[k];
+        const Result<Point2d> raw_uv =
+            face_uv_project(projection, state.mesh.positions[index], 0.0, false);
+        if (!raw_uv.has_value()) return raw_uv.error();
+        Point2d value = raw_uv.value();
+        if (projection.periodic_u() && has_previous_u) {
+          value[0] = face_uv_unwrap(value[0], previous_u);
+        }
+        // A collapsed row holds two seam copies of one 3D point, and the chart puts
+        // them on opposite sides: the repeated position is a real corner of the
+        // window, not a redundant sample. Only a sample that repeats the position
+        // AND the uv point is dropped.
+if (!ring.positions.empty() && ring.positions.back() == index &&
+            std::abs(value[0] - ring.points.back()[0]) <= kTrimmedSampleEps &&
+            std::abs(value[1] - ring.points.back()[1]) <= kTrimmedSampleEps) {
+          continue;
+        }
+        previous_u = value[0];
+        has_previous_u = true;
+        ring.points.push_back(value);
+        ring.positions.push_back(index);
+      }
+      previous_coedge = coedge_id;
+      coedge_id = coedge.next;
+    } while (!coedge_id.is_null() && coedge_id != loop.start);
+    if (coedge_id.is_null()) {
+      return Error{Errc::invalid_topology, "tessellate: loop is not closed", id.index(), 0u};
+    }
+    if (!ring.points.empty() && ring.positions.front() == ring.positions.back() &&
+        std::abs(ring.points.front()[0] - ring.points.back()[0]) <= kTrimmedSampleEps &&
+        std::abs(ring.points.front()[1] - ring.points.back()[1]) <= kTrimmedSampleEps) {
+      ring.points.pop_back();
+      ring.positions.pop_back();
+    }
+    if (ring.points.size() < 3) {
+      return Error{Errc::degenerate, "tessellate: trimmed loop has fewer than three samples",
+                   id.index(), 0u};
+    }
+    if (projection.periodic_u() && !window_opened) tessellate_expand_collapsed_ring(ring, projection);
+    const int winding = ring_orientation2(ring.points);
+    if (winding == 0) {
+      return Error{Errc::degenerate, "tessellate: trimmed loop has no area", id.index(), 0u};
+    }
+    if ((winding > 0) != ring.outer) {
+      std::reverse(ring.points.begin(), ring.points.end());
+      std::reverse(ring.positions.begin(), ring.positions.end());
+    }
+    rings.push_back(std::move(ring));
+    loop_id = loop.next;
+  }
+  return {};
+}
+
 // Triangulates a trimmed analytic face from its boundary samples. Every loop of
 // the face is projected through `projection`, unwrapped along the ring so the
 // seam stays connected, normalised to outer CCW / holes CW, and handed to
@@ -2076,72 +2935,9 @@ inline Result<void> tessellate_trimmed_face(TessellateState& state, const Brep& 
   }
 
   std::vector<TessellateTrimmedRing> rings;
-  const std::size_t loop_limit = brep.loops().size();
-  const std::size_t coedge_limit = brep.coedges().size();
-  LoopId loop_id = face.first_loop;
-  std::size_t loop_count = 0;
-  while (!loop_id.is_null()) {
-    if (loop_count++ > loop_limit) {
-      return Error{Errc::invalid_topology, "tessellate: loop chain is cyclic", id.index(), 0u};
-    }
-    const Loop& loop = brep.loop(loop_id);
-    TessellateTrimmedRing ring;
-    ring.outer = loop.outer;
-    double previous_u = 0.0;
-    bool has_previous_u = false;
-    CoedgeId coedge_id = loop.start;
-    std::size_t coedge_count = 0;
-    if (coedge_id.is_null()) {
-      return Error{Errc::degenerate, "tessellate: loop has no coedges", id.index(), 0u};
-    }
-    do {
-      if (coedge_count++ > coedge_limit) {
-        return Error{Errc::invalid_topology, "tessellate: coedge cycle is cyclic", id.index(), 0u};
-      }
-      const Coedge& coedge = brep.coedge(coedge_id);
-      const Result<std::span<const std::uint32_t>> samples =
-          tessellate_edge_positions(state, brep, coedge.edge, deflection);
-      if (!samples.has_value()) return samples.error();
-      const std::span<const std::uint32_t> order = samples.value();
-      for (std::size_t k = 0; k < order.size(); ++k) {
-        const std::uint32_t index = coedge.reversed ? order[order.size() - 1 - k] : order[k];
-        if (!ring.positions.empty() && ring.positions.back() == index) continue;
-        const Result<Point2d> uv =
-            face_uv_project(projection, state.mesh.positions[index], previous_u, has_previous_u);
-        if (!uv.has_value()) return uv.error();
-        Point2d value = uv.value();
-        if (projection.periodic_u() && has_previous_u) {
-          value[0] = face_uv_unwrap(value[0], previous_u);
-        }
-        previous_u = value[0];
-        has_previous_u = true;
-        ring.points.push_back(value);
-        ring.positions.push_back(index);
-      }
-      coedge_id = coedge.next;
-    } while (!coedge_id.is_null() && coedge_id != loop.start);
-    if (coedge_id.is_null()) {
-      return Error{Errc::invalid_topology, "tessellate: loop is not closed", id.index(), 0u};
-    }
-    if (!ring.points.empty() && ring.positions.front() == ring.positions.back()) {
-      ring.points.pop_back();
-      ring.positions.pop_back();
-    }
-    if (ring.points.size() < 3) {
-      return Error{Errc::degenerate, "tessellate: trimmed loop has fewer than three samples",
-                   id.index(), 0u};
-    }
-    const int winding = ring_orientation2(ring.points);
-    if (winding == 0) {
-      return Error{Errc::degenerate, "tessellate: trimmed loop has no area", id.index(), 0u};
-    }
-    if ((winding > 0) != ring.outer) {
-      std::reverse(ring.points.begin(), ring.points.end());
-      std::reverse(ring.positions.begin(), ring.positions.end());
-    }
-    rings.push_back(std::move(ring));
-    loop_id = loop.next;
-  }
+  const Result<void> sampled =
+      tessellate_trimmed_rings(state, brep, id, projection, deflection, rings);
+  if (!sampled.has_value()) return sampled.error();
 
   std::size_t outer_count = 0;
   for (const TessellateTrimmedRing& ring : rings) {
@@ -2152,11 +2948,6 @@ inline Result<void> tessellate_trimmed_face(TessellateState& state, const Brep& 
                  id.index(), static_cast<std::uint32_t>(outer_count)};
   }
 
-  // A trimmed curved face is meshed here only when every ring is rectilinear:
-  // the boundary-aligned strips cover it exactly. Slanted trims and
-  // non-rectilinear holes are rejected before triangulation, independently of the
-  // deflection, so a coarse deflection cannot silently turn them into a chordal,
-  // non-manifold patch.
   std::vector<TessellateTrimmedRing> outer;
   std::vector<TessellateTrimmedRing> holes;
   for (TessellateTrimmedRing& ring : rings) {
@@ -2166,18 +2957,49 @@ inline Result<void> tessellate_trimmed_face(TessellateState& state, const Brep& 
       holes.push_back(std::move(ring));
     }
   }
-  if (!tessellate_ring_rectilinear(outer.front().points)) {
-    return Error{Errc::unsupported,
-                 "tessellate: trimmed curved face boundary is not rectilinear", id.index(), 0u};
-  }
-  tessellate_snap_rectilinear_ring(outer.front().points);
-  for (TessellateTrimmedRing& hole : holes) {
-    if (!tessellate_ring_rectilinear(hole.points)) {
-      return Error{Errc::unsupported,
-                   "tessellate: trimmed curved face hole boundary is not rectilinear", id.index(),
-                   0u};
+
+  // A trimmed curved face is covered exactly by the boundary-aligned strips when
+  // every ring is rectilinear. A slanted trim or a non-rectilinear hole cannot be
+  // covered that way, and meshing it as chords would silently break the deflection
+  // bound, so such a face takes the constrained-Delaunay path below: its boundary
+  // samples are the mesher's constraints (never split, so the wireframe stays
+  // bit-identical to the neighbouring faces) and only the interior is refined.
+  // `strips` decides between the two paths. The original outer ring is only kept
+  // when canonicalisation rewrote it, because a hole can still disqualify the
+  // strip path afterwards.
+  bool strips = tessellate_ring_rectilinear(outer.front().points);
+  std::optional<TessellateTrimmedRing> original_outer;
+  if (!strips) {
+    // Canonicalising rewrites edges that are already within the snap tolerance of
+    // rectilinear, so it is tried on a copy: a ring it cannot canonicalise must
+    // reach the mesher untouched.
+    TessellateTrimmedRing candidate = outer.front();
+    if (tessellate_canonicalise_ring_runs(candidate.points)) {
+      original_outer = std::move(outer.front());
+      outer.front() = std::move(candidate);
+      strips = true;
     }
-    tessellate_snap_rectilinear_ring(hole.points);
+  }
+  if (strips) {
+    for (const TessellateTrimmedRing& hole : holes) {
+      if (tessellate_ring_rectilinear(hole.points)) continue;
+      strips = false;
+      break;
+    }
+    if (!strips && original_outer.has_value()) {
+      // A hole disqualifies the strip path, so the canonicalised outer ring must
+      // not reach the mesher: its samples are the wireframe the neighbouring
+      // faces see, and the mesher needs them all.
+      outer.front() = std::move(*original_outer);
+    }
+  }
+  if (strips) {
+    tessellate_snap_rectilinear_ring(outer.front().points);
+    tessellate_quantise_ring_coordinates(outer.front().points);
+    for (TessellateTrimmedRing& hole : holes) {
+      tessellate_snap_rectilinear_ring(hole.points);
+      tessellate_quantise_ring_coordinates(hole.points);
+    }
   }
 
   // A cheap upper bound on the triangles the generic path can emit is checked
@@ -2270,94 +3092,124 @@ inline Result<void> tessellate_trimmed_face(TessellateState& state, const Brep& 
         assigned_holes[static_cast<std::size_t>(which)].push_back(hole);
       }
 
-      // A hole row forces the strip bands to cross the piece's seam and cut walls.
-      // Both pieces that meet on a wall must use the same split vertices, so the
-      // row samples are created once and inserted into every piece wall.
-      std::vector<double> levels;
-      for (const TessellateTrimmedRing& hole : holes) {
-        const std::size_t hole_count = hole.points.size();
-        for (std::size_t i = 0; i < hole_count; ++i) {
-          const Point2d& a = hole.points[i];
-          const Point2d& b = hole.points[(i + 1) % hole_count];
-          if (std::fabs(a[1] - b[1]) <= kStripEps && std::fabs(a[0] - b[0]) > kStripEps) {
-            levels.push_back(a[1]);
+      if (strips) {
+        // A hole row forces the strip bands to cross the piece's seam and cut walls.
+        // Both pieces that meet on a wall must use the same split vertices, so the
+        // row samples are created once and inserted into every piece wall.
+        std::vector<double> levels;
+        for (const TessellateTrimmedRing& hole : holes) {
+          const std::size_t hole_count = hole.points.size();
+          for (std::size_t i = 0; i < hole_count; ++i) {
+            const Point2d& a = hole.points[i];
+            const Point2d& b = hole.points[(i + 1) % hole_count];
+            if (std::fabs(a[1] - b[1]) <= kStripEps && std::fabs(a[0] - b[0]) > kStripEps) {
+              levels.push_back(a[1]);
+            }
           }
         }
-      }
-      std::sort(levels.begin(), levels.end());
-      levels.erase(std::unique(levels.begin(), levels.end(),
-                               [](double a, double b) { return b - a <= kStripEps; }),
-                   levels.end());
-      std::vector<std::pair<double, std::uint32_t>> seam_samples;
-      std::vector<std::pair<double, std::uint32_t>> cut_samples;
-      for (const double level : levels) {
-        if (level <= v_min + tolerance || level >= v_max - tolerance) continue;
-        const Result<std::uint32_t> seam =
-            tessellate_append_point(state, face_uv_eval(projection, Point2d{u_min, level}));
-        if (!seam.has_value()) return seam.error();
-        seam_samples.emplace_back(level, seam.value());
-        const Result<std::uint32_t> cut_index =
-            tessellate_append_point(state, face_uv_eval(projection, Point2d{cut_wall, level}));
-        if (!cut_index.has_value()) return cut_index.error();
-        cut_samples.emplace_back(level, cut_index.value());
-      }
-      for (std::size_t piece = 0; piece < 2; ++piece) {
-        TessellateTrimmedRing& ring = pieces.value()[piece];
-        const PieceBounds& box = bounds[piece];
-        const double seam_u = std::fabs(box.u0 - cut_wall) <= tolerance ? box.u1 : box.u0;
-        const double cut_u = std::fabs(box.u0 - cut_wall) <= tolerance ? box.u0 : box.u1;
-        tessellate_insert_wall_samples(ring, seam_u, seam_samples);
-        tessellate_insert_wall_samples(ring, cut_u, cut_samples);
-      }
-
-      bool ok = true;
-      for (std::size_t piece = 0; piece < 2; ++piece) {
-        std::vector<std::array<std::uint32_t, 3>> part;
-        const Result<bool> strip = tessellate_trimmed_strip_triangles_impl(
-            state, projection, pieces.value()[piece], assigned_holes[piece], levels, id, part);
-        if (!strip.has_value()) return strip.error();
-        if (!strip.value()) {
-          ok = false;
-          break;
+        std::sort(levels.begin(), levels.end());
+        levels.erase(std::unique(levels.begin(), levels.end(),
+                                 [](double a, double b) { return b - a <= kStripEps; }),
+                     levels.end());
+        std::vector<std::pair<double, std::uint32_t>> seam_samples;
+        std::vector<std::pair<double, std::uint32_t>> cut_samples;
+        for (const double level : levels) {
+          if (level <= v_min + tolerance || level >= v_max - tolerance) continue;
+          const Result<std::uint32_t> seam =
+              tessellate_append_point(state, face_uv_eval(projection, Point2d{u_min, level}));
+          if (!seam.has_value()) return seam.error();
+          seam_samples.emplace_back(level, seam.value());
+          const Result<std::uint32_t> cut_index =
+              tessellate_append_point(state, face_uv_eval(projection, Point2d{cut_wall, level}));
+          if (!cut_index.has_value()) return cut_index.error();
+          cut_samples.emplace_back(level, cut_index.value());
         }
-        triangles.insert(triangles.end(), part.begin(), part.end());
+        for (std::size_t piece = 0; piece < 2; ++piece) {
+          TessellateTrimmedRing& ring = pieces.value()[piece];
+          const PieceBounds& box = bounds[piece];
+          const double seam_u = std::fabs(box.u0 - cut_wall) <= tolerance ? box.u1 : box.u0;
+          const double cut_u = std::fabs(box.u0 - cut_wall) <= tolerance ? box.u0 : box.u1;
+          tessellate_insert_wall_samples(ring, seam_u, seam_samples);
+          tessellate_insert_wall_samples(ring, cut_u, cut_samples);
+        }
+
+        bool ok = true;
+        for (std::size_t piece = 0; piece < 2; ++piece) {
+          std::vector<std::array<std::uint32_t, 3>> part;
+          const Result<bool> strip = tessellate_trimmed_strip_triangles_impl(
+              state, projection, pieces.value()[piece], assigned_holes[piece], levels, id, part);
+          if (!strip.has_value()) return strip.error();
+          if (!strip.value()) {
+            ok = false;
+            break;
+          }
+          triangles.insert(triangles.end(), part.begin(), part.end());
+        }
+        stripped = ok;
+        if (!stripped) triangles.clear();
       }
-      stripped = ok;
-      if (!stripped) triangles.clear();
-    } else {
+    } else if (strips) {
       const Result<bool> strip = tessellate_trimmed_strip_triangles(
           state, projection, outer.front(), holes, id, triangles);
       if (!strip.has_value()) return strip.error();
       stripped = strip.value();
       if (!stripped) triangles.clear();
     }
-  } else {
+  } else if (strips) {
     const Result<bool> strip = tessellate_trimmed_strip_triangles(
         state, projection, outer.front(), id, triangles);
     if (!strip.has_value()) return strip.error();
     stripped = strip.value();
   }
+  // The mesher's interior edge target. A boundary-only mesh has interior edges
+  // that span the whole patch, so refinement has to subdivide the chart from
+  // scratch and its bounded split budget is spent long before the sag drops under
+  // the deflection; seeding the mesh at the chord the deflection allows leaves it
+  // only a few edges to fix. The floor keeps a very small deflection from asking
+  // for a hundred thousand samples nobody needs, the ceiling leaves a coarse
+  // deflection to the ear clipper.
+  const double mesher_edge = std::clamp(std::sqrt(8.0 * deflection), 1e-2, 0.5);
   if (!stripped) {
     triangles.clear();
     if (!pieces.has_value() && projection.periodic_u()) {
       pieces = tessellate_split_periodic_ring(outer.front());
     }
     if (pieces.has_value()) {
+      bool split = true;
       for (std::size_t piece = 0; piece < 2; ++piece) {
         std::vector<TessellateTrimmedRing> polygon;
         polygon.push_back(pieces.value()[piece]);
         for (const TessellateTrimmedRing& hole : assigned_holes[piece]) polygon.push_back(hole);
         const Result<std::vector<std::array<std::uint32_t, 3>>> part =
-            tessellate_trimmed_polygon_triangles(std::move(polygon), id);
-        if (!part.has_value()) return part.error();
+            tessellate_trimmed_polygon_triangles(std::move(polygon), state, projection, id, mesher_edge);
+        if (!part.has_value()) {
+          // A ring that already carries both seam copies of the collapsed row spans
+          // the whole chart window and is simple; the cut that keeps the two halves
+          // on one side of the weld grazes the trim curve there, so the ring is
+          // triangulated in one piece, the way the mass path triangulates it.
+          split = false;
+          break;
+        }
         triangles.insert(triangles.end(), part.value().begin(), part.value().end());
+      }
+      if (!split) {
+        triangles.clear();
+        std::vector<TessellateTrimmedRing> polygon;
+        polygon.push_back(outer.front());
+        for (const TessellateTrimmedRing& hole : holes) polygon.push_back(hole);
+        const Result<std::vector<std::array<std::uint32_t, 3>>> whole =
+            tessellate_trimmed_polygon_triangles(std::move(polygon), state, projection, id, mesher_edge);
+        if (!whole.has_value()) return whole.error();
+        triangles = std::move(whole.value());
       }
     } else {
       std::vector<TessellateTrimmedRing> polygon;
-      polygon.push_back(std::move(outer.front()));
+      // A copy, not a move: the constrained-edge list below is built from `outer`,
+      // and a moved-from ring would leave every boundary edge refinable.
+      polygon.push_back(outer.front());
       for (const TessellateTrimmedRing& hole : holes) polygon.push_back(hole);
       const Result<std::vector<std::array<std::uint32_t, 3>>> part =
-          tessellate_trimmed_polygon_triangles(std::move(polygon), id);
+          tessellate_trimmed_polygon_triangles(std::move(polygon), state, projection, id, mesher_edge);
       if (!part.has_value()) return part.error();
       triangles = std::move(part.value());
     }
@@ -2849,6 +3701,9 @@ inline Result<TriMesh> tessellate_impl(const Brep& brep, const TessellationOptio
   state.edges.resize(brep.edges().size());
   state.vertices.resize(brep.vertices().size());
   state.vertex_sampled.assign(brep.vertices().size(), 0);
+  state.edge_deflection.assign(brep.edges().size(), 0.0);
+  state.edge_faces.assign(brep.edges().size(),
+                         std::array<FaceId, 2>{FaceId{}, FaceId{}});
   if (allow_box_fast_path && tessellate_box_fast_path(state, brep, faces)) {
     tessellate_snap_cone_rims(state.mesh, brep, options.deflection);
     return std::move(state.mesh);
@@ -2862,6 +3717,7 @@ inline Result<TriMesh> tessellate_impl(const Brep& brep, const TessellationOptio
                                     : sample_curved_face(state, brep, id, options);
     if (!status.has_value()) return status.error();
   }
+  if (state.planar_repair) tessellate_drop_unreferenced_positions(state.mesh);
   tessellate_snap_cone_rims(state.mesh, brep, options.deflection);
   return std::move(state.mesh);
 }

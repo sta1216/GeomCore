@@ -349,12 +349,13 @@ void check_qa_volume(const char* name, const geom::Brep& a, const geom::Brep& b,
 }
 
 void check_qa_rejection(const char* name, const geom::Brep& a, const geom::Brep& b,
-                        geom::SolidBooleanOp op, std::string_view message) {
+                        geom::SolidBooleanOp op, std::string_view message,
+                        geom::Errc code = geom::Errc::unsupported) {
   INFO(name);
   const geom::Result<geom::CurvedBooleanResult> first = geom::boolean_solid_curved(
       a, only_solid(a), b, only_solid(b), op, geom::CurvedBooleanOptions{1e-9});
   REQUIRE_MESSAGE(!first.has_value(), name << ": expected a diagnostic");
-  CHECK_MESSAGE(first.error().code == geom::Errc::unsupported, name << ": unexpected error code");
+  CHECK_MESSAGE(first.error().code == code, name << ": unexpected error code");
   CHECK_MESSAGE(!failure_message(first).empty(), name << ": empty message");
   CHECK_MESSAGE(failure_message(first) == message,
                 name << ": message " << failure_message(first));
@@ -562,27 +563,6 @@ TEST_CASE("brep: boolean_solid_curved unions two boxes like boolean_solid") {
   CHECK(std::abs(actual - 15.0) <= 1e-9);
   CHECK(result.value().report.kept ==
         static_cast<std::uint32_t>(result.value().brep.face_ids().size()));
-}
-
-TEST_CASE("brep: boolean_solid_curved refuses a curved partner for NURBS") {
-  const double tolerance = 1e-9;
-  const geom::Brep nurbs =
-      make_nurbs_box(geom::Point3d{0.0, 0.0, 0.0}, geom::Point3d{1.0, 1.0, 1.0}, tolerance);
-  REQUIRE(geom::validate_topology(nurbs).ok());
-  const geom::Brep cylinder =
-      geom::make_cylinder(geom::Point3d{0.5, 0.5, -1.0}, geom::Vec3d{0.0, 0.0, 1.0}, 0.5, 3.0,
-                          tolerance)
-          .value();
-  REQUIRE(geom::validate_topology(cylinder).ok());
-
-  // A NURBS operand may only meet a plane-only partner; a curved cutter is
-  // deferred to the milestone that carries NURBS against curved operands.
-  const geom::Result<geom::CurvedBooleanResult> result = geom::boolean_solid_curved(
-      nurbs, only_solid(nurbs), cylinder, only_solid(cylinder), geom::SolidBooleanOp::union_,
-      geom::CurvedBooleanOptions{tolerance});
-  REQUIRE(!result.has_value());
-  CHECK(result.error().code == geom::Errc::unsupported);
-  CHECK(failure_message(result) == "boolean_solid_curved: NURBS operands need a plane operand");
 }
 
 TEST_CASE("curved boolean: a trimmed cone fragment is refused as an operand") {
@@ -2670,7 +2650,11 @@ TEST_CASE("brep: boolean_solid_curved QA corpus") {
   // Diagnosed rejections. The expected messages are the ones the driver
   // documents:
   //   cone     "boolean_solid_curved: cone operands only support plane cutters"
-  //   NURBS    "boolean_solid_curved: NURBS operands need a plane operand"
+  //   NURBS    a NURBS operand and a cylinder cutter are accepted by the gate
+  //            since M4d-5b, so the rejection now comes from the cut curve:
+  //            the box face x = 1 is tangent to the unit cylinder, and the SSI
+  //            reports no convergence for that pair instead of a clean tangent
+  //            face contact.
   //   tangent  "boolean_solid_curved: tangent face contact is not supported yet"
   //   coplanar "boolean_solid_curved: coplanar face contact is not supported yet"
   const geom::Brep cone =
@@ -2694,19 +2678,23 @@ TEST_CASE("brep: boolean_solid_curved QA corpus") {
     const geom::Brep* b;
     geom::SolidBooleanOp op;
     const char* message;
+    geom::Errc code;
   };
   const std::array<RejectionCase, 4> rejections{{
       {"cone cylinder", &cone, &cylinder, geom::SolidBooleanOp::union_,
-       "boolean_solid_curved: cone operands only support plane cutters"},
+       "boolean_solid_curved: cone operands only support plane cutters",
+       geom::Errc::unsupported},
       {"NURBS box", &nurbs, &cylinder, geom::SolidBooleanOp::union_,
-       "boolean_solid_curved: NURBS operands need a plane operand"},
+       "boolean_solid_curved: cut curve did not converge", geom::Errc::numeric_failure},
       {"tangent box", &tangent_box, &cylinder, geom::SolidBooleanOp::union_,
-       "boolean_solid_curved: tangent face contact is not supported yet"},
+       "boolean_solid_curved: tangent face contact is not supported yet",
+       geom::Errc::unsupported},
       {"coplanar cap", &cylinder, &resting_box, geom::SolidBooleanOp::union_,
-       "boolean_solid_curved: coplanar face contact is not supported yet"},
+       "boolean_solid_curved: coplanar face contact is not supported yet",
+       geom::Errc::unsupported},
   }};
   for (const RejectionCase& entry : rejections) {
-    check_qa_rejection(entry.name, *entry.a, *entry.b, entry.op, entry.message);
+    check_qa_rejection(entry.name, *entry.a, *entry.b, entry.op, entry.message, entry.code);
   }
 }
 

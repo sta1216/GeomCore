@@ -93,6 +93,7 @@ set(GEOM_TEST_SOURCES
   unit/brep_split_solid_test.cpp
   unit/brep_mesh_inside_test.cpp
   unit/trimmed_domain_test.cpp
+  unit/trimmed_cdt_test.cpp
   unit/tessellate_trimmed_test.cpp
   unit/chamfer_test.cpp
   unit/fillet_test.cpp
@@ -113,6 +114,8 @@ set(GEOM_TEST_SOURCES
   unit/nurbs_tessellate_test.cpp
   unit/nurbs_measure_test.cpp
   unit/boolean_nurbs_plane_test.cpp
+  unit/boolean_nurbs_cylinder_test.cpp
+  unit/boolean_nurbs_cone_test.cpp
   unit/nurbs_edge_solid_test.cpp
   unit/nurbs_profile_prism_test.cpp
   unit/nurbs_profile_loft_test.cpp

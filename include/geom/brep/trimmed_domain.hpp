@@ -2,6 +2,7 @@
 
 #include <geom/brep/face_uv.hpp>
 #include <geom/cgeom/polygon2.hpp>
+#include <geom/brep/trimmed_monotone.hpp>
 #include <geom/cgeom/triangulate2.hpp>
 #include <geom/core/result.hpp>
 #include <geom/numeric/predicates2.hpp>
@@ -12,6 +13,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <map>
 #include <optional>
 #include <span>
 #include <utility>
@@ -50,6 +52,12 @@ inline constexpr double kTrimmedTolerance = 1e-12;
 // parameters (radians), so it is an absolute angle tolerance and must not be
 // scaled by the circle radius.
 inline constexpr double kTrimmedArcMergeTolerance = 1e-9;
+
+// Above this many vertices the monotone decomposer is not worth its cost: it
+// shaves one ear per split, so a non-convex ring costs about n^3 (measured
+// 2026-12-08: 1 ms at 640 vertices, 39 s at 800, no return at 3508). Above the
+// gate the ear clipper is the scalable path (3508 vertices in 3.8 s).
+inline constexpr std::size_t kTrimmedMonotoneMaxVertices = 512u;
 
 inline bool trimmed_point_finite(const Point2d& p) noexcept {
   return std::isfinite(p[0]) && std::isfinite(p[1]);
@@ -203,6 +211,24 @@ inline bool trimmed_collapsed_v(const FaceUvProjection& projection, double v) {
   return false;
 }
 
+// A collapsed row (a cone apex, a sphere pole) is one 3D point for every
+// azimuth, so a ring may carry the chart window's closing edge as an explicit
+// full-period step between two copies of that point (u = 0 next to u = 2*pi).
+// Unwrapping such a step lands exactly one period from its reference, which is
+// the tie `trimmed_unwrap_u` resolves by folding, and folding the two copies
+// onto each other collapses the whole window into a sliver along the seam: the
+// ring then bounds the complement of the trimmed region and every area taken
+// from it is wrong. Keep the loop's own branch across that step instead.
+inline bool trimmed_collapsed_period_step(const FaceUvProjection& projection, const Point2d& from,
+                                          const Point2d& to) noexcept {
+  if (!trimmed_collapsed_v(projection, from[1]) || !trimmed_collapsed_v(projection, to[1])) {
+    return false;
+  }
+  const double step = std::abs(to[0] - from[0]);
+  const double periods = std::round(step / kTrimmedTwoPi);
+  return periods >= 1.0 && std::abs(step - periods * kTrimmedTwoPi) <= kTrimmedArcMergeTolerance;
+}
+
 inline void trimmed_expand_collapsed_side(TrimmedBoundary& ring,
                                           const FaceUvProjection& projection) {
   struct Item {
@@ -287,7 +313,9 @@ inline Result<TrimmedBoundary> trimmed_build_ring(const FaceUvLoop& loop,
   for (const TrimmedRingRun& run : runs) {
     if (!run.arc) {
       Point2d end = loop.points[(run.last_segment + 1u) % n];
-      if (periodic_u) end[0] = trimmed_unwrap_u(end[0], previous_u);
+      if (periodic_u && !trimmed_collapsed_period_step(projection, ring.points.back(), end)) {
+        end[0] = trimmed_unwrap_u(end[0], previous_u);
+      }
       ring.points.push_back(end);
       ring.arcs.push_back(std::nullopt);
       previous_u = end[0];
@@ -329,7 +357,9 @@ inline Result<TrimmedBoundary> trimmed_build_ring(const FaceUvLoop& loop,
     // vertex is unwrapped against the running branch before the closeness test,
     // so a raw loop u that sits 2*pi away cannot look like a distinct point.
     Point2d end = loop.points[(run.last_segment + 1u) % n];
-    if (periodic_u) end[0] = trimmed_unwrap_u(end[0], previous_u);
+    if (periodic_u && !trimmed_collapsed_period_step(projection, ring.points.back(), end)) {
+      end[0] = trimmed_unwrap_u(end[0], previous_u);
+    }
     if (!trimmed_points_close(ring.points.back(), end)) {
       ring.points.push_back(end);
       ring.arcs.push_back(std::nullopt);
@@ -356,8 +386,12 @@ inline Result<TrimmedBoundary> trimmed_build_ring(const FaceUvLoop& loop,
   ring.points.pop_back();  // implicitly closed ring: drop the repeated first point
 
   // Re-unwrap the ring so no consecutive u step jumps across the periodic seam.
+  // A collapsed-row period step is the window edge, not a seam jump.
   if (periodic_u) {
     for (std::size_t k = 1u; k < ring.points.size(); ++k) {
+      if (trimmed_collapsed_period_step(projection, ring.points[k - 1u], ring.points[k])) {
+        continue;
+      }
       ring.points[k][0] = trimmed_unwrap_u(ring.points[k][0], ring.points[k - 1u][0]);
     }
   }
@@ -397,6 +431,195 @@ inline Result<TrimmedBoundary> trimmed_build_ring(const FaceUvLoop& loop,
   if ((outer && winding < 0) || (!outer && winding > 0)) trimmed_reverse_ring(ring);
 
   return ring;
+}
+
+// Even-odd ray cast along +u. A point on the ring's boundary counts as inside:
+// the pinch vertex lies on both sub-rings a split produces, and a hole vertex
+// touching the outer ring is refused by the caller before this test is reached.
+inline bool trimmed_point_in_ring(const std::vector<Point2d>& ring, const Point2d& p) {
+  const std::size_t n = ring.size();
+  if (n < 3u) return false;
+  bool inside = false;
+  for (std::size_t i = 0; i < n; ++i) {
+    const Point2d& a = ring[i];
+    const Point2d& b = ring[(i + 1u) % n];
+    if (geom::sign_orient2d(a[0], a[1], b[0], b[1], p[0], p[1]) == 0 &&
+        p[0] >= std::min(a[0], b[0]) && p[0] <= std::max(a[0], b[0]) &&
+        p[1] >= std::min(a[1], b[1]) && p[1] <= std::max(a[1], b[1])) {
+      return true;
+    }
+    if ((a[1] > p[1]) != (b[1] > p[1])) {
+      const double u = a[0] + (p[1] - a[1]) * (b[0] - a[0]) / (b[1] - a[1]);
+      if (u > p[0]) inside = !inside;
+    }
+  }
+  return inside;
+}
+
+// A trimmed ring whose boundary runs into another boundary vertex meets itself at
+// that vertex: the ear clipper's simple-ring contract cannot describe it, and a
+// clipper that tolerates the repeat drops the repeated vertices, which breaks the
+// conforming seam with the neighbouring patch. Split at the first repeated vertex
+// into two sub-rings that each close on a copy of the pinch point, and recurse on
+// both: the copies keep identical coordinates so the caller can weld them.
+inline bool trimmed_split_pinched_ring(const TrimmedBoundary& ring,
+                                       std::vector<TrimmedBoundary>& out) {
+  const std::size_t n = ring.points.size();
+  if (n < 4u) return false;
+  for (std::size_t i = 0; i < n; ++i) {
+    for (std::size_t j = i + 2u; j < n; ++j) {
+      if (i == 0u && j == n - 1u) continue;  // the implicit closing segment
+      if (!same_xy(ring.points[i], ring.points[j])) continue;
+      // A piece keeps its source indices in walk order; a segment keeps the
+      // source arc only while the walk follows consecutive ring vertices (the
+      // closing segment of a piece is zero length at the pinch and has none).
+      const auto build = [&](const std::vector<std::size_t>& indices) {
+        TrimmedBoundary piece;
+        piece.outer = ring.outer;
+        const std::size_t m = indices.size();
+        piece.points.reserve(m);
+        piece.arcs.reserve(m);
+        for (std::size_t k = 0; k < m; ++k) piece.points.push_back(ring.points[indices[k]]);
+        for (std::size_t k = 0; k < m; ++k) {
+          const std::size_t from = indices[k];
+          const bool consecutive = indices[(k + 1u) % m] == (from + 1u) % n;
+          piece.arcs.push_back(consecutive ? ring.arcs[from] : std::nullopt);
+        }
+        return piece;
+      };
+      std::vector<std::size_t> first;
+      for (std::size_t k = i; k <= j; ++k) first.push_back(k);
+      std::vector<std::size_t> second;
+      for (std::size_t k = j; k < n; ++k) second.push_back(k);
+      for (std::size_t k = 0; k <= i; ++k) second.push_back(k);
+      const auto append = [&](TrimmedBoundary piece) {
+        std::vector<TrimmedBoundary> deeper;
+        if (trimmed_split_pinched_ring(piece, deeper)) {
+          for (TrimmedBoundary& sub : deeper) out.push_back(std::move(sub));
+        } else {
+          out.push_back(std::move(piece));
+        }
+      };
+      append(build(first));
+      append(build(second));
+      return true;
+    }
+  }
+  return false;
+}
+
+// A proper crossing: both segments put their endpoints strictly on opposite
+// sides of the other, so the intersection lies in the interior of both. The
+// orientation predicates decide the sides exactly, and the point is then solved
+// from the crossing pair the predicates have already certified.
+inline std::optional<Point2d> trimmed_proper_crossing(const Point2d& a, const Point2d& b,
+                                                      const Point2d& c, const Point2d& d) {
+  const int o1 = sign_orient2d(a[0], a[1], b[0], b[1], c[0], c[1]);
+  const int o2 = sign_orient2d(a[0], a[1], b[0], b[1], d[0], d[1]);
+  const int o3 = sign_orient2d(c[0], c[1], d[0], d[1], a[0], a[1]);
+  const int o4 = sign_orient2d(c[0], c[1], d[0], d[1], b[0], b[1]);
+  if (!(o1 * o2 < 0 && o3 * o4 < 0)) return std::nullopt;
+  const double rx = b[0] - a[0];
+  const double ry = b[1] - a[1];
+  const double sx = d[0] - c[0];
+  const double sy = d[1] - c[1];
+  const double denominator = rx * sy - ry * sx;
+  if (!(denominator != 0.0)) return std::nullopt;
+  const double t = ((c[0] - a[0]) * sy - (c[1] - a[1]) * sx) / denominator;
+  Point2d out{};
+  out[0] = a[0] + t * rx;
+  out[1] = a[1] + t * ry;
+  return out;
+}
+
+// ADR-0049: a trimmed ring can meet itself along a zero-width tangency, which in
+// uv means one of its segments properly crosses another (typically the closing
+// segment across the cut curve). Every consumer needs simple rings, so the ring
+// is cut at the crossing: the crossing point is inserted after both crossed
+// vertices, which makes the walk visit it twice, and `trimmed_split_pinched_ring`
+// then separates the two loops. The pieces keep the caller's coordinates, so the
+// contact points stay identical and the domain is their signed sum. Returns
+// nullopt when a crossing cannot be resolved (a piece still crosses itself, or
+// the recursion bound is reached), so the caller can refuse with its own message.
+inline std::optional<std::vector<std::vector<Point2d>>> trimmed_split_self_intersections_impl(
+    const std::vector<Point2d>& ring, int depth) {
+  const std::size_t n = ring.size();
+  if (n < 4u) return std::vector<std::vector<Point2d>>{ring};
+  if (depth <= 0) return std::nullopt;
+  for (std::size_t i = 0; i < n; ++i) {
+    for (std::size_t j = i + 1u; j < n; ++j) {
+      const std::size_t next_i = (i + 1u) % n;
+      const std::size_t next_j = (j + 1u) % n;
+      if (next_i == j || next_j == i) continue;  // neighbour or closing segment
+      const std::optional<Point2d> crossing =
+          trimmed_proper_crossing(ring[i], ring[next_i], ring[j], ring[next_j]);
+      if (!crossing.has_value()) continue;
+      std::vector<Point2d> walk;
+      walk.reserve(n + 2u);
+      for (std::size_t k = 0; k < n; ++k) {
+        walk.push_back(ring[k]);
+        if (k == i || k == j) walk.push_back(*crossing);
+      }
+      TrimmedBoundary patch;
+      patch.outer = true;
+      patch.points = std::move(walk);
+      patch.arcs.assign(patch.points.size(), std::nullopt);
+      std::vector<TrimmedBoundary> pieces;
+      if (!trimmed_split_pinched_ring(patch, pieces)) return std::nullopt;
+      std::vector<std::vector<Point2d>> out;
+      for (const TrimmedBoundary& piece : pieces) {
+        std::optional<std::vector<std::vector<Point2d>>> deeper =
+            trimmed_split_self_intersections_impl(piece.points, depth - 1);
+        if (!deeper.has_value()) return std::nullopt;
+        for (std::vector<Point2d>& sub : *deeper) out.push_back(std::move(sub));
+      }
+      return out;
+    }
+  }
+  return std::vector<std::vector<Point2d>>{ring};
+}
+
+// A trimmed ring can carry hundreds of collinear chord samples and zero-width
+// spikes where two branches meet (ADR-0049: the cone chart's base run against the
+// cut curve). They do not change the region, but they hide the real crossing from
+// the segment tests and inflate the piece count, so they are dropped before the
+// split. Removing points never flips the ring's orientation.
+inline std::vector<Point2d> trimmed_simplify_ring(const std::vector<Point2d>& ring) {
+  std::vector<Point2d> dropped;
+  dropped.reserve(ring.size());
+  for (const Point2d& point : ring) {
+    if (!dropped.empty() && same_xy(dropped.back(), point)) continue;
+    dropped.push_back(point);
+  }
+  if (dropped.size() >= 2u && same_xy(dropped.front(), dropped.back())) dropped.pop_back();
+  std::vector<Point2d> spikeless;
+  spikeless.reserve(dropped.size());
+  const std::size_t m = dropped.size();
+  for (std::size_t i = 0; i < m; ++i) {
+    if (m >= 3u && same_xy(dropped[(i + m - 1u) % m], dropped[(i + 1u) % m])) continue;
+    spikeless.push_back(dropped[i]);
+  }
+  if (spikeless.size() < 3u) return spikeless;
+  std::vector<Point2d> straight;
+  straight.reserve(spikeless.size());
+  const std::size_t k = spikeless.size();
+  for (std::size_t i = 0; i < k; ++i) {
+    const Point2d& previous = spikeless[(i + k - 1u) % k];
+    const Point2d& current = spikeless[i];
+    const Point2d& next = spikeless[(i + 1u) % k];
+    if (sign_orient2d(previous[0], previous[1], current[0], current[1], next[0], next[1]) == 0) {
+      continue;
+    }
+    straight.push_back(current);
+  }
+  return straight.size() >= 3u ? straight : spikeless;
+}
+
+inline std::optional<std::vector<std::vector<Point2d>>> trimmed_split_self_intersections(
+    const std::vector<Point2d>& ring) {
+  const std::vector<Point2d> simplified = trimmed_simplify_ring(ring);
+  if (simplified.size() < 4u) return std::vector<std::vector<Point2d>>{simplified};
+  return trimmed_split_self_intersections_impl(simplified, 16);
 }
 
 }  // namespace detail
@@ -459,16 +682,14 @@ inline Result<std::vector<TrimmedBoundary>> trimmed_face_boundaries(
 // Triangulates the trimmed uv domain described by `boundaries`. The outer ring
 // comes first in the output point pool. Duplicate, non-finite, or structurally
 // invalid rings are rejected; a failed ear clipping is reported as
-// Errc::degenerate.
+// Errc::degenerate. A ring that touches itself at a repeated vertex (a cut that
+// ends on another boundary vertex) is split into simple pieces first, and the
+// pieces are triangulated as separate domains that share the pinch vertex.
 inline Result<TrimmedUvTriangulation> triangulate_trimmed_domain(
     std::span<const TrimmedBoundary> boundaries) {
-  std::size_t outer_index = boundaries.size();
   std::size_t outer_count = 0u;
-  for (std::size_t i = 0; i < boundaries.size(); ++i) {
-    if (boundaries[i].outer) {
-      ++outer_count;
-      outer_index = i;
-    }
+  for (const TrimmedBoundary& ring : boundaries) {
+    if (ring.outer) ++outer_count;
   }
   if (outer_count != 1u) {
     return Error{Errc::invalid_topology,
@@ -509,62 +730,180 @@ inline Result<TrimmedUvTriangulation> triangulate_trimmed_domain(
     }
   }
 
-  std::vector<Point2d> ordered;
-  ordered.reserve(total);
-  Polygon2d polygon;
-  polygon.ring_starts.push_back(0u);
-  polygon.vertices.reserve(total);
+  // A pinched ring is normalised before assembly: each simple piece gets its own
+  // polygon, and the pieces share the pinch vertex by identical coordinates.
+  std::vector<TrimmedBoundary> rings;
+  rings.reserve(boundaries.size());
+  bool pinched = false;
+  for (const TrimmedBoundary& ring : boundaries) {
+    if (detail::trimmed_split_pinched_ring(ring, rings)) {
+      pinched = true;
+    } else {
+      rings.push_back(ring);
+    }
+  }
 
-  const auto append_ring = [&](const TrimmedBoundary& ring) {
-    ordered.insert(ordered.end(), ring.points.begin(), ring.points.end());
-    polygon.vertices.insert(polygon.vertices.end(), ring.points.begin(), ring.points.end());
-    polygon.ring_starts.push_back(static_cast<std::uint32_t>(polygon.vertices.size()));
+  std::vector<std::size_t> outer_rings;
+  std::vector<std::size_t> hole_rings;
+  for (std::size_t i = 0; i < rings.size(); ++i) {
+    (rings[i].outer ? outer_rings : hole_rings).push_back(i);
+  }
+  if (outer_rings.empty()) {
+    return Error{Errc::invalid_topology,
+                 "triangulate_trimmed_domain: exactly one outer ring is required", 0u, 0u};
+  }
+
+  // A hole may not touch the outer boundary: the contact is the same pinch, and
+  // splitting a hole against the outer ring would need a bridging edge the
+  // callers cannot represent today.
+  if (pinched) {
+    for (const std::size_t hole : hole_rings) {
+      for (const std::size_t outer : outer_rings) {
+        for (const Point2d& hole_point : rings[hole].points) {
+          for (const Point2d& outer_point : rings[outer].points) {
+            if (detail::same_xy(hole_point, outer_point)) {
+              return Error{Errc::degenerate, "trimmed domain: hole touches the outer ring", 0u,
+                           0u};
+            }
+          }
+        }
+      }
+    }
+  }
+
+  struct Group {
+    std::size_t outer = 0u;
+    std::vector<std::size_t> holes;
   };
-
-  append_ring(boundaries[outer_index]);
-  for (std::size_t i = 0; i < boundaries.size(); ++i) {
-    if (i == outer_index) continue;
-    append_ring(boundaries[i]);
-  }
-
-  // Translate by the outer ring's first vertex: keeps the exact predicates in
-  // their well-conditioned range and is undone by returning `ordered` verbatim.
-  const Point2d origin = polygon.vertices.front();
-  for (Point2d& vertex : polygon.vertices) {
-    vertex[0] -= origin[0];
-    vertex[1] -= origin[1];
-  }
-
-  if (const Errc status = validate_polygon2(polygon); status != Errc::none) {
-    return Error{status, "triangulate_trimmed_domain: polygon is invalid", 0u, 0u};
-  }
-
-  const Triangulation2 triangulation = triangulate_polygon2(polygon);
-  if (!triangulation.ok) {
-    return Error{Errc::degenerate, "triangulate_trimmed_domain: triangulation failed", 0u, 0u};
-  }
-  for (std::size_t i = 0; i < triangulation.triangles.size(); ++i) {
-    const std::array<std::uint32_t, 3>& triangle = triangulation.triangles[i];
-    if (triangle[0] >= polygon.vertices.size() || triangle[1] >= polygon.vertices.size() ||
-        triangle[2] >= polygon.vertices.size()) {
-      return Error{Errc::degenerate, "triangulate_trimmed_domain: triangle index is out of range",
-                   static_cast<std::uint32_t>(i), 0u};
+  std::vector<Group> groups(outer_rings.size());
+  for (std::size_t g = 0; g < outer_rings.size(); ++g) groups[g].outer = outer_rings[g];
+  bool unassigned = false;
+  for (const std::size_t hole : hole_rings) {
+    std::size_t target = groups.size();
+    if (groups.size() == 1u) {
+      target = 0u;
+    } else {
+      for (std::size_t g = 0; g < groups.size(); ++g) {
+        if (detail::trimmed_point_in_ring(rings[groups[g].outer].points,
+                                          rings[hole].points.front())) {
+          target = g;
+          break;
+        }
+      }
     }
-    const Point2d& a = polygon.vertices[triangle[0]];
-    const Point2d& b = polygon.vertices[triangle[1]];
-    const Point2d& c = polygon.vertices[triangle[2]];
-    // Exact predicate: a thin-but-valid triangle must not be rejected because a
-    // floating-point cross product rounded to zero or the wrong sign.
-    if (geom::sign_orient2d(a[0], a[1], b[0], b[1], c[0], c[1]) <= 0) {
-      return Error{Errc::degenerate,
-                   "triangulate_trimmed_domain: triangle is not positively oriented",
-                   static_cast<std::uint32_t>(i), 0u};
+    if (target == groups.size()) {
+      unassigned = true;
+      break;
     }
+    groups[target].holes.push_back(hole);
+  }
+  if (unassigned) {
+    return Error{Errc::invalid_topology, "triangulate_trimmed_domain: polygon is invalid", 0u,
+                 0u};
   }
 
   TrimmedUvTriangulation out;
-  out.points = std::move(ordered);
-  out.triangles = triangulation.triangles;
+  std::vector<std::uint32_t> ring_base(rings.size(), 0u);
+  std::map<std::pair<double, double>, std::uint32_t> pool;
+  const auto pool_index = [&](const Point2d& p) {
+    const std::pair<double, double> key{p[0] == 0.0 ? 0.0 : p[0], p[1] == 0.0 ? 0.0 : p[1]};
+    const auto found = pool.find(key);
+    if (found != pool.end()) return found->second;
+    const auto index = static_cast<std::uint32_t>(out.points.size());
+    pool.emplace(key, index);
+    out.points.push_back(p);
+    return index;
+  };
+  // The outer ring comes first in the output pool, matching the un-pinched layout
+  // that callers have always received.
+  std::vector<std::size_t> order;
+  order.reserve(rings.size());
+  order.insert(order.end(), outer_rings.begin(), outer_rings.end());
+  order.insert(order.end(), hole_rings.begin(), hole_rings.end());
+  for (const std::size_t r : order) {
+    ring_base[r] = static_cast<std::uint32_t>(out.points.size());
+    for (const Point2d& point : rings[r].points) {
+      if (pinched) {
+        pool_index(point);
+      } else {
+        out.points.push_back(point);
+      }
+    }
+  }
+
+  const auto map_vertex = [&](const Group& group, std::uint32_t local) -> std::uint32_t {
+    const std::vector<Point2d>& outer_points = rings[group.outer].points;
+    if (static_cast<std::size_t>(local) < outer_points.size()) {
+      return pinched ? pool_index(outer_points[local])
+                     : static_cast<std::uint32_t>(ring_base[group.outer] + local);
+    }
+    std::size_t offset = outer_points.size();
+    for (const std::size_t hole : group.holes) {
+      const std::vector<Point2d>& hole_points = rings[hole].points;
+      if (static_cast<std::size_t>(local) < offset + hole_points.size()) {
+        const std::size_t inside = static_cast<std::size_t>(local) - offset;
+        return pinched ? pool_index(hole_points[inside])
+                       : static_cast<std::uint32_t>(ring_base[hole] + inside);
+      }
+      offset += hole_points.size();
+    }
+    return 0u;  // unreachable: every local index is range-checked before use
+  };
+
+  for (const Group& group : groups) {
+    Polygon2d polygon;
+    polygon.ring_starts.push_back(0u);
+    const auto append_ring = [&](const std::vector<Point2d>& points) {
+      polygon.vertices.insert(polygon.vertices.end(), points.begin(), points.end());
+      polygon.ring_starts.push_back(static_cast<std::uint32_t>(polygon.vertices.size()));
+    };
+    append_ring(rings[group.outer].points);
+    for (const std::size_t hole : group.holes) append_ring(rings[hole].points);
+    if (polygon.vertices.empty()) continue;
+
+    // Translate by the group's first vertex: keeps the exact predicates in their
+    // well-conditioned range. Output points are stored untranslated.
+    const Point2d origin = polygon.vertices.front();
+    for (Point2d& vertex : polygon.vertices) {
+      vertex[0] -= origin[0];
+      vertex[1] -= origin[1];
+    }
+
+    if (const Errc status = validate_polygon2(polygon); status != Errc::none) {
+      return Error{status, "triangulate_trimmed_domain: polygon is invalid", 0u, 0u};
+    }
+
+    const std::optional<Triangulation2> monotone =
+        polygon.vertices.size() <= detail::kTrimmedMonotoneMaxVertices
+            ? detail::triangulate_polygon2_monotone(polygon)
+            : std::nullopt;
+    const Triangulation2 triangulation = monotone ? *monotone : triangulate_polygon2(polygon);
+    if (!triangulation.ok) {
+      return Error{Errc::degenerate, "triangulate_trimmed_domain: triangulation failed", 0u, 0u};
+    }
+    for (std::size_t i = 0; i < triangulation.triangles.size(); ++i) {
+      const std::array<std::uint32_t, 3>& local = triangulation.triangles[i];
+      if (local[0] >= polygon.vertices.size() || local[1] >= polygon.vertices.size() ||
+          local[2] >= polygon.vertices.size()) {
+        return Error{Errc::degenerate,
+                     "triangulate_trimmed_domain: triangle index is out of range",
+                     static_cast<std::uint32_t>(i), 0u};
+      }
+      const Point2d& a = polygon.vertices[local[0]];
+      const Point2d& b = polygon.vertices[local[1]];
+      const Point2d& c = polygon.vertices[local[2]];
+      // Exact predicate: a thin-but-valid triangle must not be rejected because a
+      // floating-point cross product rounded to zero or the wrong sign.
+      if (geom::sign_orient2d(a[0], a[1], b[0], b[1], c[0], c[1]) <= 0) {
+        return Error{Errc::degenerate,
+                     "triangulate_trimmed_domain: triangle is not positively oriented",
+                     static_cast<std::uint32_t>(i), 0u};
+      }
+      std::array<std::uint32_t, 3> triangle{};
+      for (std::size_t k = 0; k < 3; ++k) triangle[k] = map_vertex(group, local[k]);
+      out.triangles.push_back(triangle);
+    }
+  }
   return out;
 }
 

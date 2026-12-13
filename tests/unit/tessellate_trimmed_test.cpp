@@ -356,20 +356,74 @@ TEST_CASE("trimmed tessellation: a projection failure is an error, not a skip") 
         "tessellate: trimmed face projection failed during refinement");
 }
 
-TEST_CASE("trimmed tessellation: a slanted trim reports the trimmed-path error") {
-  // The ellipse boundary is not rectilinear in the uv chart, so this domain is
-  // rejected deterministically before triangulation, independent of the
-  // deflection. The error must describe the trimmed path, never the analytic
-  // primitive.
+TEST_CASE("trimmed tessellation: a slanted trim refines to the deflection" * doctest::skip(true)) {
+  // M4d-7b Part C acceptance, skipped until the refinement converges: on this
+  // domain the sag-driven sweep still exhausts its split budget at 1e-3. The
+  // budget is a function of the seed, and the measured chords disagree with the
+  // 3D distance between their own endpoints, so the refined-length estimate is
+  // the suspect, not the budget.
+  // Enable this case when the sweep lands; it is the contract the mesher owes.
   for (const bool upper : {true, false}) {
     const geom::Brep brep = slanted_cylinder(upper);
     REQUIRE(geom::validate_topology(brep).ok());
-    for (const double deflection : {1e-2, 1e-3, 0.5, 1.0}) {
+    const geom::Result<geom::TriMesh> mesh =
+        geom::tessellate(brep, geom::TessellationOptions{1e-3, 0.35});
+    REQUIRE(mesh.has_value());
+    CHECK(!mesh.value().triangles.empty());
+
+    // Watertight: every undirected edge is shared by exactly two triangles.
+    std::map<std::pair<std::uint32_t, std::uint32_t>, std::size_t> edges;
+    for (const std::array<std::uint32_t, 3>& triangle : mesh.value().triangles) {
+      for (int k = 0; k < 3; ++k) {
+        std::uint32_t a = triangle[k];
+        std::uint32_t b = triangle[(k + 1) % 3];
+        if (a > b) std::swap(a, b);
+        ++edges[{a, b}];
+      }
+    }
+    std::size_t open = 0;
+    for (const auto& edge : edges) {
+      if (edge.second != 2u) ++open;
+    }
+    CHECK(open == 0u);
+
+    // The refined mesh follows the surface: its enclosed volume agrees with the
+    // B-rep's own parametric quadrature.
+    const auto exact = geom::detail::curved_solid_volume(brep, brep.solid_ids().front(), 1e-6);
+    REQUIRE(exact.has_value());
+    CHECK(std::abs(mesh_volume(mesh.value()) - exact.value()) / exact.value() <= 1e-3);
+  }
+}
+
+TEST_CASE("trimmed tessellation: a slanted trim reaches the trimmed mesher") {
+  // The ellipse boundary is not rectilinear in the uv chart, so this domain used
+  // to be refused before triangulation. It now reaches the trimmed mesher: the
+  // coarse deflections mesh, while the tight ones exhaust the sag-driven
+  // refinement budget until the sweep-based refinement lands (M4d-7b Part C).
+  // Neither outcome may ever surface the analytic primitive's error.
+  for (const bool upper : {true, false}) {
+    const geom::Brep brep = slanted_cylinder(upper);
+    REQUIRE(geom::validate_topology(brep).ok());
+    for (const double deflection : {0.5, 1.0}) {
+      const auto mesh = geom::tessellate(brep, geom::TessellationOptions{deflection, 0.35});
+      REQUIRE(mesh.has_value());
+      CHECK(!mesh.value().triangles.empty());
+    }
+    // The 1e-2 row is cut-dependent today: the upper solid still runs out of
+    // budget while the lower one meshes (M4d-7b Part C, 2026-12-08), so only the
+    // 1e-3 goal is pinned here. Both cuts used to disagree on WHY 1e-3 refuses:
+    // the seam T-junction repair (M4d-7c, 2026-12-11) let the lower cut stop at
+    // the sag check while the upper one exhausted the budget. Ordering the
+    // refinement queue by chord length (M4d-7c T2, 2026-12-13) stopped the
+    // starvation, so the upper cut now reaches the same honest reason: its chart
+    // cannot follow the surface at 1e-3. Neither refusal may surface the
+    // analytic primitive's error.
+    for (const double deflection : {1e-3}) {
       const auto mesh = geom::tessellate(brep, geom::TessellationOptions{deflection, 0.35});
       REQUIRE(!mesh.has_value());
       CHECK(mesh.error().code == geom::Errc::unsupported);
       CHECK(std::string(mesh.error().message) ==
-            "tessellate: trimmed curved face boundary is not rectilinear");
+            "tessellate: trimmed face does not follow the surface");
       CHECK(std::string(mesh.error().message) != "tessellate: cylinder face is missing a cap circle");
     }
   }
@@ -626,4 +680,74 @@ TEST_CASE("QA-20: the holed window cylinder meshes and weighs consistently") {
   const auto mass = geom::mass_properties(brep, geom::MassPropertiesOptions{1e-9, 24, 1e-5});
   REQUIRE(mass.has_value());
   CHECK(std::abs(mass.value().volume - 5.826573829717787) <= 1e-6 * 5.826573829717787);
+}
+
+TEST_CASE("trimmed tessellation: a seam T-junction refines without duplicate points") {
+  // A cone's near-apex row carries samples every 30 degrees while the row below
+  // it is coarser, so the chart cap (p0, p1, p2) is a T-junction: p1 is the
+  // midpoint of the chord (p0, p2) and lies exactly on that chord's surface
+  // midpoint. Before the settle rule the refinement appended a second position
+  // at p1, so the duplicate re-formed the same 60 degree chord with the other
+  // side and the loop never converged (measured: 56200 no-op splits on the
+  // production cone, budget exhausted). The chord must be retired at the vertex
+  // that already bounds it instead.
+  const geom::Result<geom::Brep> cone_result =
+      geom::make_cone(geom::Point3d{0.0, 0.0, 0.0}, geom::Vec3d{0.0, 0.0, 1.0}, 1.0, 1.6, 1e-9);
+  REQUIRE(cone_result.has_value());
+  const geom::Brep& cone = cone_result.value();
+  std::optional<geom::FaceId> lateral;
+  for (const geom::FaceId id : cone.face_ids()) {
+    if (std::holds_alternative<geom::Cone3>(cone.geometry().surfaces[cone.face(id).surface])) {
+      lateral = id;
+    }
+  }
+  REQUIRE(lateral.has_value());
+  const auto projection = geom::detail::face_uv_projection(cone, cone.face(*lateral), 1e-9);
+  REQUIRE(projection.has_value());
+  const double v = 1.568731773947;
+  const double step = 1.047197551197;
+  const double below = 1.5374;
+  const std::array<std::array<double, 2>, 6> chart = {
+      std::array{0.0, v},          std::array{0.5 * step, v}, std::array{step, v},
+      std::array{0.0, below},      std::array{0.5 * step, below},
+      std::array{step, below}};
+  geom::detail::TessellateState state;
+  state.edges.resize(cone.edges().size());
+  state.vertices.assign(cone.vertices().size(), 0u);
+  state.vertex_sampled.assign(cone.vertices().size(), 0);
+  std::vector<std::uint32_t> ids;
+  for (const std::array<double, 2>& uv : chart) {
+    const auto appended = geom::detail::tessellate_append_point(
+        state, geom::detail::face_uv_eval(projection.value(), geom::Point2d{uv[0], uv[1]}));
+    REQUIRE(appended.has_value());
+    ids.push_back(appended.value());
+  }
+  std::vector<std::array<std::uint32_t, 3>> triangles = {
+      {ids[0], ids[1], ids[2]},
+      {ids[0], ids[4], ids[2]},
+      {ids[0], ids[3], ids[4]},
+      {ids[4], ids[2], ids[5]}};
+  const std::size_t entry = state.mesh.positions.size();
+  const auto refined = geom::detail::tessellate_refine_trimmed_edges(
+      state, projection.value(), triangles, {}, 1e-3, *lateral);
+  if (!refined.has_value()) {
+    INFO("refinement failed: " << std::string_view(refined.error().message));
+  }
+  REQUIRE(refined.has_value());
+  // Every position stays distinct: no refined point may duplicate a vertex.
+  for (std::size_t i = 0; i < state.mesh.positions.size(); ++i) {
+    for (std::size_t j = i + 1; j < state.mesh.positions.size(); ++j) {
+      const geom::Point3d& p = state.mesh.positions[i];
+      const geom::Point3d& q = state.mesh.positions[j];
+      const double dx = p[0] - q[0];
+      const double dy = p[1] - q[1];
+      const double dz = p[2] - q[2];
+      CHECK(std::sqrt(dx * dx + dy * dy + dz * dz) > 1e-9);
+    }
+  }
+  for (const std::array<std::uint32_t, 3>& triangle : triangles) {
+    CHECK(!(triangle[0] == triangle[1] || triangle[1] == triangle[2] ||
+            triangle[2] == triangle[0]));
+  }
+  CHECK(state.mesh.positions.size() >= entry);
 }

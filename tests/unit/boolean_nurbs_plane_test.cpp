@@ -164,17 +164,17 @@ TEST_CASE("nurbs boolean: survives every tolerance") {
   }
 }
 
-TEST_CASE("nurbs boolean: a cylinder cutter is refused") {
+TEST_CASE("nurbs boolean: a sphere cutter is deferred") {
   const geom::Brep prism = section_prism(3.0, kTolerance);
-  const geom::Result<geom::Brep> cylinder =
-      geom::make_cylinder({0.0, 0.0, -2.0}, {0.0, 0.0, 1.0}, 0.5, 4.0, 1e-9);
-  REQUIRE(cylinder.has_value());
+  const geom::Result<geom::Brep> sphere =
+      geom::make_sphere({0.0, 0.0, 1.5}, 0.6, 1e-9);
+  REQUIRE(sphere.has_value());
   const geom::Result<geom::Brep> result =
-      boolean(prism, cylinder.value(), geom::SolidBooleanOp::intersection, kTolerance);
+      boolean(prism, sphere.value(), geom::SolidBooleanOp::intersection, kTolerance);
   REQUIRE(!result.has_value());
   CHECK(result.error().code == geom::Errc::unsupported);
   CHECK(std::string_view(result.error().message) ==
-        "boolean_solid_curved: NURBS operands need a plane operand");
+        "boolean_solid_curved: sphere cutters are deferred to M4d-5c");
 }
 
 TEST_CASE("nurbs boolean: a plane cutter never closes a cut chain") {

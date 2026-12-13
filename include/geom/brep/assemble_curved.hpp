@@ -53,6 +53,15 @@ struct CurvedAssembledFace {
   // point that starts the segment. Declared last and defaulted so every
   // existing aggregate initialiser keeps compiling.
   std::vector<std::vector<std::optional<NurbsCurve>>> curve_spans;
+  // Optional stored pcurve of the operand coedge for the same segment: a uv
+  // polyline in this face's chart, running the way this loop traverses the
+  // segment. The boolean driver fills it for every segment the cut never
+  // touched, so the assembler reuses the operand's own polygon instead of
+  // sampling the boundary again. The volume reader integrates this polygon, and
+  // a re-sampled one makes the same operand face contribute two different areas
+  // to the two bodies (M4d-5e). Same shape as `arc_spans`; defaulted so every
+  // existing aggregate initialiser keeps compiling.
+  std::vector<std::vector<std::optional<std::vector<Point2d>>>> pcurve_spans;
 };
 
 namespace detail {
@@ -294,6 +303,12 @@ inline Result<assemble_curved_piece> assemble_curved_make_run(
   }
   const double angle_tolerance =
       std::min(kFaceUvPi, std::max(1e-12, 2.0 * tolerance / circle.radius));
+  // The topology welds ring vertices within the junction slack (64 * tolerance),
+  // so a span interval carried over from the producer may be that much stale in
+  // angle. Anything beyond that is a span paired with the wrong points, not a
+  // transported interval; the vertex sweep is only adopted inside this bound.
+  const double stale_tolerance =
+      std::min(kFaceUvPi, std::max(angle_tolerance, 64.0 * tolerance / circle.radius));
   double total = 0.0;
   int sign = 0;
   for (std::size_t offset = 0; offset < length; ++offset) {
@@ -314,11 +329,23 @@ inline Result<assemble_curved_piece> assemble_curved_make_run(
     const double begin_angle = face_uv_circle_angle(circle, points[index]);
     const double end_angle = face_uv_circle_angle(circle, points[next]);
     const double delta = assemble_curved_wrapped_delta(end_angle - begin_angle);
+    // The ring vertices are the authoritative geometry: the topology welds them
+    // and the tessellation runs through them, while the span interval is a
+    // producer-side record whose end parameters can be up to one junction slack
+    // short of the vertices they bound. Inside that bound the sweep is read from
+    // the vertices; a wider disagreement means the span was paired with the
+    // wrong points and is still rejected. The interval also has to describe a
+    // positive, non-full turn (checked above) and every vertex has to lie on the
+    // span circle (checked above).
     int segment_sign = 0;
+    double segment_width = width;
     if (std::abs(delta - width) <= angle_tolerance) {
       segment_sign = 1;
     } else if (std::abs(delta + width) <= angle_tolerance) {
       segment_sign = -1;
+    } else if (std::abs(std::abs(delta) - width) <= stale_tolerance) {
+      segment_sign = delta >= 0.0 ? 1 : -1;
+      segment_width = std::abs(delta);
     } else {
       return Error{Errc::invalid_topology, "assemble_curved_solid: arc run is inconsistent", 0u,
                    0u};
@@ -328,7 +355,7 @@ inline Result<assemble_curved_piece> assemble_curved_make_run(
                    0u};
     }
     sign = segment_sign;
-    total += segment_sign > 0 ? width : -width;
+    total += segment_sign > 0 ? segment_width : -segment_width;
   }
   assemble_curved_piece piece;
   piece.arc = true;
@@ -502,6 +529,28 @@ inline Result<std::uint32_t> assemble_curved_add_pcurve(
     if (projection.periodic_u()) uv[0] = face_uv_unwrap(uv[0], previous_u);
     previous_u = uv[0];
     points.push_back(uv);
+  }
+  // A NURBS chart inverts every sample to the face tolerance, so the polyline
+  // can stop a few weld units short of the edge's own vertices. The trim loops
+  // are built from those ends, and a face and its fragments have to agree on
+  // where the trim corner is: a corner that stops short leaves a sliver out of
+  // the trimmed area, and the sliver shows up as a normal-integral residue that
+  // makes the divergence volume depend on where its origin is. Solve the two
+  // ends again from their own parameter, which converges to the vertex instead
+  // of to the seed's stopping point.
+  if (projection.is_nurbs && points.size() >= 2u) {
+    const NurbsSurface* nurbs = std::get_if<NurbsSurface>(projection.surface);
+    if (nurbs != nullptr) {
+      const auto [u_low, u_high] = nurbs->domain_u();
+      const auto [v_low, v_high] = nurbs->domain_v();
+      const double scale = 1.0 + std::fabs(u_high - u_low) + std::fabs(v_high - v_low);
+      const std::size_t ends[2] = {0u, points.size() - 1u};
+      for (const std::size_t end : ends) {
+        const Result<Point2d> solved =
+            nurbs_project_point(*nurbs, samples[end], points[end], scale, 1e-12);
+        if (solved.has_value()) points[end] = solved.value();
+      }
+    }
   }
   Pcurve2d pcurve;
   pcurve.points = std::move(points);
@@ -708,6 +757,96 @@ inline Result<Brep> assemble_curved_impl(std::span<const CurvedAssembledFace> fa
     }
   }
 
+  // One edge can arrive spelled as the exact arc on one face and as the chord
+  // between its samples on the other: the face whose corner the trim pinned to
+  // the cut circle keeps a vertex on the rim, while the face whose chain stops a
+  // chord short keeps two samples apart and its span stays straight. Both faces
+  // describe the same edge, so the chord adopts the arc's circle, sweep and
+  // representation before the uses are grouped; an arc piece is never rewritten.
+  //
+  // The upgrade is provenance-gated: a chord only becomes an arc when one of the
+  // two loops carrying the shared edge came out of a sampled cut curve, i.e. at
+  // least one segment of that loop has a NURBS payload. Two analytic faces that
+  // merely spell one shared edge as an arc and as a straight chord must stay
+  // mismatched - their chord is real geometry, not the chordal approximation of a
+  // cut chain, and rewriting it would silently change the face. This keeps
+  // analytic booleans exactly as they were before the NURBS slice while the
+  // mixed-spelling cut rims still collapse onto the arc. The payload does not sit
+  // on the arc's own segment (the chain is collapsed onto the short chord, then
+  // the remaining rim heals into arc runs), so the test is per loop, not per
+  // segment.
+  const auto loop_has_cut_payload = [&faces](std::size_t face, std::size_t loop) {
+    if (face >= faces.size() || loop >= faces[face].curve_spans.size()) return false;
+    return std::any_of(faces[face].curve_spans[loop].begin(),
+                       faces[face].curve_spans[loop].end(),
+                       [](const std::optional<NurbsCurve>& span) { return span.has_value(); });
+  };
+  std::vector<std::vector<bool>> cut_loop(layouts.size());
+  for (std::size_t face = 0; face < layouts.size(); ++face) {
+    cut_loop[face].resize(layouts[face].size());
+    for (std::size_t loop = 0; loop < layouts[face].size(); ++loop) {
+      cut_loop[face][loop] = loop_has_cut_payload(face, loop);
+    }
+  }
+  for (std::size_t face = 0; face < layouts.size(); ++face) {
+    for (std::size_t loop = 0; loop < layouts[face].size(); ++loop) {
+      for (assemble_curved_piece& chord : layouts[face][loop]) {
+        if (chord.arc || chord.count != 1) continue;
+        const std::uint64_t chord_key = assemble_curved_edge_key(chord.v0, chord.v1);
+        bool upgraded = false;
+        for (std::size_t other_face = 0; other_face < layouts.size() && !upgraded; ++other_face) {
+          // A spelling mismatch is always across the two faces that share the
+          // edge. An arc on the chord's own face that happens to span the same
+          // two vertices is a different edge: the region between the chord and
+          // that arc is a real (if thin) face of this solid, and rewriting the
+          // chord as the arc would degenerate that face into a zero-area lens
+          // whose edge is then used four times. Such a face is an ordinary
+          // chord whose endpoints merely lie on one circle.
+          if (other_face == face) continue;
+          for (std::size_t other_loop = 0;
+               other_loop < layouts[other_face].size() && !upgraded; ++other_loop) {
+            if (!cut_loop[face][loop] && !cut_loop[other_face][other_loop]) continue;
+            for (const assemble_curved_piece& arc : layouts[other_face][other_loop]) {
+              if (!arc.arc || !arc.circle.is_valid() || !(arc.circle.radius > 0.0)) continue;
+              if (assemble_curved_edge_key(arc.v0, arc.v1) != chord_key) continue;
+              const Vec3d normal = cross(arc.circle.x_axis, arc.circle.y_axis);
+              const auto offset = [&](std::uint32_t vertex) {
+                const Vec3d radial = welder.points()[vertex] - arc.circle.center;
+                const double axial = dot(radial, normal);
+                const double planar =
+                    std::sqrt(std::max(0.0, dot(radial, radial) - axial * axial));
+                const double gap = planar - arc.circle.radius;
+                return std::sqrt(axial * axial + gap * gap);
+              };
+              if (!(offset(chord.v0) <= tolerance && offset(chord.v1) <= tolerance)) continue;
+              // The endpoints alone cannot tell the arc this chord spells from a
+              // different arc that merely passes through the same two vertices
+              // (two circles through the cut corners, say). A chord that spells an
+              // arc hugs it, so its span and the arc it replaces have nearly the
+              // same length: the ratio is 1.006 for the 32-chord cut chains and
+              // 1.11 even for a single chord over 90 degrees. A chord that cuts a
+              // long way across its circle (the straight line closing a lens
+              // between two arcs) has a ratio well above that and is real geometry
+              // of its own, not a chordal spelling.
+              const Vec3d chord_span = welder.points()[chord.v1] - welder.points()[chord.v0];
+              const double chord_length = std::sqrt(dot(chord_span, chord_span));
+              const double first = face_uv_circle_angle(arc.circle, welder.points()[chord.v0]);
+              const double second = face_uv_circle_angle(arc.circle, welder.points()[chord.v1]);
+              double sweep = second - first;
+              while (sweep > kFaceUvPi) sweep -= 2.0 * kFaceUvPi;
+              while (sweep < -kFaceUvPi) sweep += 2.0 * kFaceUvPi;
+              if (!(chord_length > 0.0)) continue;
+              if (!(std::abs(sweep) * arc.circle.radius <= 1.2 * chord_length)) continue;
+              chord.arc = true;
+              chord.circle = arc.circle;
+              chord.sweep = sweep;
+              upgraded = true;
+            }
+          }
+        }
+      }
+    }
+  }
   // Step 4: group the uses by undirected key and check that every edge is
   // shared by exactly two compatible pieces. A closed arc can start and end at
   // the same vertex, and two different circles (the outer equator and the tube
@@ -755,10 +894,12 @@ inline Result<Brep> assemble_curved_impl(std::span<const CurvedAssembledFace> fa
           // No slot on this key accepts the piece. If the key already holds an
           // edge of the other kind, attach to it so the compatibility checks
           // below report the mismatch (an arc shared with a chord) instead of
-          // leaving two half-used edges behind.
+          // leaving two half-used edges behind. That only applies when the piece
+          // is alone on its side: when the same vertex pair carries two pieces
+          // of this kind, they are an edge of their own and get their own slot.
           if (found != edges_of_key.end()) {
             for (const std::size_t candidate : found->second) {
-              if (edges[candidate].arc != piece.arc) {
+              if (edges[candidate].arc != piece.arc && edges[candidate].uses.size() == 1u) {
                 edge = candidate;
                 break;
               }
@@ -804,7 +945,8 @@ inline Result<Brep> assemble_curved_impl(std::span<const CurvedAssembledFace> fa
     }
   }
 
-  for (const assemble_curved_edge_slot& slot : edges) {
+  for (std::size_t e = 0; e < edges.size(); ++e) {
+    const assemble_curved_edge_slot& slot = edges[e];
     if (slot.uses.size() != 2u) {
       return Error{Errc::invalid_topology, "assemble_curved_solid: edge is used once", 0u, 0u};
     }
@@ -929,7 +1071,22 @@ inline Result<Brep> assemble_curved_impl(std::span<const CurvedAssembledFace> fa
       slot.curve = editor.add_curve(CurveGeometry{slot.circle});
     } else if (slot.has_nurbs) {
       // The caller's own curve becomes the edge geometry; its parameter domain
-      // is the edge's range, so the pcurve sampler walks the real spline.
+      // is the edge's range, so the pcurve sampler walks the real spline. Both
+      // faces of a shared edge trim their corners independently, so their payload
+      // copies can end a fraction of the trim weld apart; re-anchoring the
+      // control polygon on the welded vertices makes the payload agree with the
+      // topology, with the pcurves sampled from it, and with the tessellation
+      // weld, which requires the curve to meet its vertices exactly.
+      std::vector<Point3d> control = slot.nurbs.control_points();
+      if (control.size() >= 2u) {
+        std::vector<double> knots = slot.nurbs.knots();
+        std::vector<double> weights = slot.nurbs.weights();
+        control.front() = welder.points()[slot.v0];
+        control.back() = welder.points()[slot.v1];
+        const NurbsCurve anchored(slot.nurbs.degree(), std::move(knots), std::move(control),
+                                  std::move(weights));
+        if (anchored.is_valid()) slot.nurbs = anchored;
+      }
       const std::pair<double, double> domain = slot.nurbs.domain();
       slot.curve = editor.add_curve(CurveGeometry{slot.nurbs});
       slot.t0 = domain.first;
@@ -971,33 +1128,71 @@ inline Result<Brep> assemble_curved_impl(std::span<const CurvedAssembledFace> fa
       for (const assemble_curved_piece& piece : layouts[f][l]) {
         const assemble_curved_use& use = uses[piece.use];
         const assemble_curved_edge_slot& slot = edges[use.edge];
-        std::vector<Point3d> samples;
-        if (slot.arc) {
-          const double span = slot.t1 - slot.t0;
-          const double ratio = std::min(std::min(tolerance, 1e-6) / slot.circle.radius, 1.0);
-          const double step = 2.0 * std::acos(1.0 - ratio);
-          double count = std::ceil(span / step);
-          if (!std::isfinite(count) || count < 32.0) count = 32.0;
-          if (count > 4096.0) count = 4096.0;
-          const std::size_t segments = static_cast<std::size_t>(count);
-          samples.reserve(segments + 1);
-          for (std::size_t k = 0; k <= segments; ++k) {
-            const double fraction =
-                static_cast<double>(k) / static_cast<double>(segments);
-            samples.push_back(slot.circle.eval(slot.t0 + span * fraction));
-          }
-        } else if (slot.has_nurbs) {
-          samples = assemble_curved_sample_curve(slot.nurbs, slot.t0, slot.t1, tolerance);
-        } else {
-          samples.push_back(welder.points()[slot.v0]);
-          samples.push_back(welder.points()[slot.v1]);
+        // M4d-5e: an operand coedge the cut never touched hands its stored
+        // pcurve down as a uv polyline. The volume reader integrates that
+        // polygon, so re-sampling it here would make the same face contribute
+        // two different areas to the two bodies. The stored points are used as
+        // they are, with the two welded ends proving that the polyline belongs
+        // to this piece; a piece the split carved out of a healed run has no
+        // span of its own and keeps the sampled boundary.
+        std::vector<Point2d> adopted;
+        bool has_adopted = false;
+        if (l < face.pcurve_spans.size() && piece.start < face.pcurve_spans[l].size() &&
+            face.pcurve_spans[l][piece.start].has_value()) {
+          adopted = *face.pcurve_spans[l][piece.start];
+          if (use.reversed) std::reverse(adopted.begin(), adopted.end());
+          const double slack = std::max(8.0 * tolerance, 1e-12);
+          has_adopted = adopted.size() >= 2u &&
+                        assemble_curved_distance(face_uv_eval(projection.value(), adopted.front()),
+                                                 welder.points()[slot.v0]) <= slack &&
+                        assemble_curved_distance(face_uv_eval(projection.value(), adopted.back()),
+                                                 welder.points()[slot.v1]) <= slack;
         }
-        const std::size_t seed_index =
-            use.reversed ? (piece.start + piece.count) % size : piece.start;
-        const Result<std::uint32_t> pcurve = assemble_curved_add_pcurve(
-            editor, projection.value(), samples, face.loops_uv[l][seed_index]);
-        if (!pcurve) return pcurve.error();
-        coedges.push_back(CoedgeSpec{slot.id, use.reversed, pcurve.value(), tolerance});
+        std::uint32_t pcurve = 0u;
+        if (has_adopted) {
+          pcurve = editor.add_pcurve(Pcurve2d{std::move(adopted)});
+        } else {
+          std::vector<Point3d> samples;
+          if (slot.arc) {
+            const double span = slot.t1 - slot.t0;
+            const double ratio = std::min(std::min(tolerance, 1e-6) / slot.circle.radius, 1.0);
+            const double step = 2.0 * std::acos(1.0 - ratio);
+            double count = std::ceil(span / step);
+            if (!std::isfinite(count) || count < 32.0) count = 32.0;
+            if (count > 4096.0) count = 4096.0;
+            const std::size_t segments = static_cast<std::size_t>(count);
+            samples.reserve(segments + 1);
+            for (std::size_t k = 0; k <= segments; ++k) {
+              const double fraction =
+                  static_cast<double>(k) / static_cast<double>(segments);
+              samples.push_back(slot.circle.eval(slot.t0 + span * fraction));
+            }
+          } else if (slot.has_nurbs) {
+            // A planar face's contribution to the volume is its area times a linear
+            // function of position, so the chord bias of its boundary polyline,
+            // -(2/3) * length * sagitta per curve, never cancels: the top and bottom
+            // caps of a cut prism disagree by exactly that much, and a
+            // reference-free volume reports the mismatch as error. Sampling the
+            // pcurves of planar faces finer keeps that bias well below the volume
+            // tolerance. Curved faces keep the model tolerance: their chord error is
+            // a consistent approximation that both sides of a cut share, and
+            // densifying them only costs points.
+            const double pcurve_tolerance =
+                std::holds_alternative<Plane3>(faces[f].surface) ? tolerance * (1.0 / 8.0)
+                                                                 : tolerance;
+            samples = assemble_curved_sample_curve(slot.nurbs, slot.t0, slot.t1, pcurve_tolerance);
+          } else {
+            samples.push_back(welder.points()[slot.v0]);
+            samples.push_back(welder.points()[slot.v1]);
+          }
+          const std::size_t seed_index =
+              use.reversed ? (piece.start + piece.count) % size : piece.start;
+          const Result<std::uint32_t> added = assemble_curved_add_pcurve(
+              editor, projection.value(), samples, face.loops_uv[l][seed_index]);
+          if (!added) return added.error();
+          pcurve = added.value();
+        }
+        coedges.push_back(CoedgeSpec{slot.id, use.reversed, pcurve, tolerance});
       }
       const Result<LoopId> loop = editor.add_loop(face_ids[f], coedges, l == 0);
       if (!loop) return loop.error();

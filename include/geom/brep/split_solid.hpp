@@ -579,10 +579,10 @@ inline Result<void> split_solid_heal_fragment_curves(CurvedFragment& fragment,
 // non-negative angle around the circle. Both uses read the circle from the same
 // edge geometry (or from the same constructed cut circle), so the choice is
 // consistent. Rotation cannot split a run because the whole loop is one run.
-inline void split_solid_canonicalize_all_arc_loop(std::vector<Point3d>& points,
-                                                  std::vector<Point2d>& uv,
-                                                  std::vector<std::optional<CurvedArcSpan>>& spans,
-                                                  double tolerance) {
+inline void split_solid_canonicalize_all_arc_loop(
+    std::vector<Point3d>& points, std::vector<Point2d>& uv,
+    std::vector<std::optional<CurvedArcSpan>>& spans, double tolerance,
+    std::vector<std::optional<std::vector<Point2d>>>* pcurves = nullptr) {
   const std::size_t count = points.size();
   if (count < 3 || spans.size() != count || uv.size() != count) return;
   if (!spans.front().has_value()) return;
@@ -617,15 +617,20 @@ inline void split_solid_canonicalize_all_arc_loop(std::vector<Point3d>& points,
   std::vector<Point3d> rotated_points(count);
   std::vector<Point2d> rotated_uv(count);
   std::vector<std::optional<CurvedArcSpan>> rotated_spans(count);
+  const bool rotate_pcurves = pcurves != nullptr && pcurves->size() == count;
+  std::vector<std::optional<std::vector<Point2d>>> rotated_pcurves(
+      rotate_pcurves ? count : 0u);
   for (std::size_t i = 0; i < count; ++i) {
     const std::size_t source = (start + i) % count;
     rotated_points[i] = points[source];
     rotated_uv[i] = uv[source];
     rotated_spans[i] = spans[source];
+    if (rotate_pcurves) rotated_pcurves[i] = (*pcurves)[source];
   }
   points = std::move(rotated_points);
   uv = std::move(rotated_uv);
   spans = std::move(rotated_spans);
+  if (rotate_pcurves) *pcurves = std::move(rotated_pcurves);
 }
 
 inline void split_solid_canonicalize_face(CurvedAssembledFace& face, double tolerance) {
@@ -643,8 +648,10 @@ inline void split_solid_canonicalize_face(CurvedAssembledFace& face, double tole
       }
     }
     if (carries_curve) continue;
+    std::vector<std::optional<std::vector<Point2d>>>* pcurves =
+        l < face.pcurve_spans.size() ? &face.pcurve_spans[l] : nullptr;
     split_solid_canonicalize_all_arc_loop(face.loops[l], face.loops_uv[l], face.arc_spans[l],
-                                          tolerance);
+                                          tolerance, pcurves);
   }
 }
 

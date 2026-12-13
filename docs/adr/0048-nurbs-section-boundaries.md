@@ -72,6 +72,23 @@ tolerance, which is what makes a closed-form volume assertion possible.
   on the first half of a tight-tolerance curve and left the rest as one chord: a
   teardrop cap measured 6.4% short and the prism volume 2.1% high.
 
+### Pcurve sharing
+
+`CurvedAssembledFace` also carries `pcurve_spans`, one optional stored-pcurve
+polyline per ring segment, expressed in the face's chart and walked the way the
+loop traverses the segment. The boolean driver reads the operand coedge's stored
+pcurve back with `face_uv_coedge_run` for every segment the cut never touched
+(matched by edge geometry, accepting a reversed span curve, and pinned by the
+segment's own corners) and the assembler writes those points as the coedge's
+pcurve verbatim, falling back to the sampler only when the stored ends do not
+evaluate onto the piece's welded vertices. The volume reader integrates that
+stored polygon, so re-sampling the same operand face at another tolerance makes it
+contribute two different areas to the two bodies of a boolean: carrying the
+operand's own polygon across is what lets the cone/prism difference and union
+identities hold at `1e-9` relative, where they used to miss by `6.4e-6`. Cut edges
+still sample, but their parameterisation no longer decides an area that must
+cancel between the bodies.
+
 ### Generators
 
 New `include/geom/brep/curved_section.hpp`:
@@ -187,8 +204,16 @@ NURBS curve splitter).
   may be cut by a plane-only operand, because each plane cut becomes one
   degree-one NURBS chain carried on both neighbouring fragments, so the shared
   edge keeps a single curve and the analytic operands keep their exact circle
-  healing. Curved cutters (cylinder, cone, sphere, torus) are still refused
-  against a NURBS operand, and so are closed NURBS cut chains; both are M4d-5b.
+  healing. M4d-5b admits a `Cylinder3` cutter and M4d-5c a whole `Cone3` cutter
+  against a NURBS operand; sphere and torus cutters, trimmed cone fragments and
+  closed NURBS cut chains are still refused against a NURBS operand. The cone lane
+  is exercised at `1e-5` only: at `1e-4` the coarser trace samples no longer
+  weld across the cut faces and the boolean refuses with `result touches itself
+  along an edge`. Its trimmed result is still refused by `tessellate` and
+  `mass_properties` because the wall carries a non-rectilinear trim (ADR-0027),
+  and the cut identity is `6.4e-06` relative instead of the cylinder's
+  `2.1e-12` because the cone's chart radius grows with height, so each face
+  reads the shared trace through its own projection.
 
 M4d-5a residuals: a NURBS operand is cut only by plane operands (curved cutters
 are M4d-5b); the two faces of a cut build their chains from their own projection
@@ -239,3 +264,8 @@ tests and the benchmark use `1e-7` and assert `1e-6`.
   `2,869.749 / 3,098.937 / 3,447.730` ms, volume
   `1,680.507 / 1,787.143 / 1,877.014` ms on six faces and twelve edges), and the
   cut curve survives as one degree-one NURBS edge shared by both fragments.
+- After M4d-5e the boolean stores the operand's own pcurve on every coedge its
+  cut never touched (`pcurve_spans`, see Assembly), so keeping an operand face
+  no longer re-samples its boundary: the cone/prism difference and union volume
+  identities hold at `1e-9` relative where they missed by `6.4e-6`, and a direct
+  cross-body check asserts the kept pcurves are the operand's point for point.

@@ -5,6 +5,7 @@
 #include <geom/brep/face_uv.hpp>
 #include <geom/brep/primitives.hpp>
 #include <geom/cgeom/polygon2.hpp>
+#include <geom/brep/tessellate.hpp>
 #include <geom/brep/trimmed_domain.hpp>
 #include <geom/core/result.hpp>
 
@@ -13,6 +14,7 @@
 #include <cstdint>
 #include <numbers>
 #include <optional>
+#include <span>
 #include <string_view>
 #include <variant>
 #include <vector>
@@ -191,6 +193,84 @@ TEST_CASE("trimmed domain: triangulation covers the ring area exactly") {
     area += 0.5 * twice;
   }
   CHECK(area == doctest::Approx(polygon_area(boundaries.value())).epsilon(1e-12));
+}
+
+TEST_CASE("trimmed domain: a ring that touches itself at a repeated vertex triangulates") {
+  // Two unit squares sharing the edge from (1, 0) to (1, 1), written as one ring
+  // of eight points: the shared edge is walked once in each direction, so the
+  // ring meets itself at the repeated vertices (1, 0) and (1, 1). A cone cut that
+  // runs out through a corner of the wall produces exactly this shape. The union
+  // of the two squares is a 2 x 1 rectangle, so a triangulation that ignores the
+  // ring's path would still cover the right area with two triangles; what makes
+  // the ring weak is that both squares' boundary segments must stay in the mesh,
+  // which is what keeps the trimmed patch conforming with its neighbours.
+  geom::TrimmedBoundary ring;
+  ring.outer = true;
+  ring.points = {{1.0, 0.0}, {1.0, 1.0}, {0.0, 1.0}, {0.0, 0.0},
+                 {1.0, 0.0}, {2.0, 0.0}, {2.0, 1.0}, {1.0, 1.0}};
+  ring.arcs.resize(ring.points.size());
+
+  const geom::Result<geom::TrimmedUvTriangulation> triangulation =
+      geom::triangulate_trimmed_domain(std::span<const geom::TrimmedBoundary>(&ring, 1));
+  REQUIRE(triangulation.has_value());
+  CHECK(triangulation.value().triangles.size() == 4u);  // two triangles per unit square
+  CHECK(triangle_area(triangulation.value()) ==
+        doctest::Approx(geom::signed_area2(ring.points)).epsilon(1e-12));
+
+  const auto has_edge = [](const geom::TrimmedUvTriangulation& mesh, const geom::Point2d& a,
+                           const geom::Point2d& b) {
+    const auto equal = [](const geom::Point2d& u, const geom::Point2d& v) {
+      return u[0] == v[0] && u[1] == v[1];
+    };
+    for (const std::array<std::uint32_t, 3>& triangle : mesh.triangles) {
+      for (std::size_t k = 0; k < 3; ++k) {
+        const geom::Point2d& u = mesh.points[triangle[k]];
+        const geom::Point2d& v = mesh.points[triangle[(k + 1) % 3]];
+        if ((equal(u, a) && equal(v, b)) || (equal(u, b) && equal(v, a))) return true;
+      }
+    }
+    return false;
+  };
+  std::size_t covered = 0u;
+  for (std::size_t i = 0; i < ring.points.size(); ++i) {
+    if (has_edge(triangulation.value(), ring.points[i], ring.points[(i + 1) % ring.points.size()])) {
+      ++covered;
+    }
+  }
+  CHECK(covered == ring.points.size());
+}
+
+TEST_CASE("trimmed domain: a pinched ring splits into simple sub-rings") {
+  geom::TrimmedBoundary ring;
+  ring.outer = true;
+  ring.points = {{1.0, 0.0}, {1.0, 1.0}, {0.0, 1.0}, {0.0, 0.0},
+                 {1.0, 0.0}, {2.0, 0.0}, {2.0, 1.0}, {1.0, 1.0}};
+  ring.arcs.resize(ring.points.size());
+
+  std::vector<geom::TrimmedBoundary> pieces;
+  REQUIRE(geom::detail::trimmed_split_pinched_ring(ring, pieces));
+  REQUIRE(pieces.size() == 2u);
+  CHECK(pieces[0].points.size() + pieces[1].points.size() == ring.points.size() + 2u);
+  CHECK(geom::detail::trimmed_point_in_ring(pieces[0].points, geom::Point2d{0.5, 0.5}));
+  CHECK(!geom::detail::trimmed_point_in_ring(pieces[0].points, geom::Point2d{1.5, 0.5}));
+  CHECK(geom::detail::trimmed_point_in_ring(pieces[1].points, geom::Point2d{1.5, 0.5}));
+}
+
+TEST_CASE("trimmed domain: a hole touching the pinched outer ring is refused") {
+  geom::TrimmedBoundary outer;
+  outer.outer = true;
+  outer.points = {{1.0, 0.0}, {1.0, 1.0}, {0.0, 1.0}, {0.0, 0.0},
+                  {1.0, 0.0}, {2.0, 0.0}, {2.0, 1.0}, {1.0, 1.0}};
+  outer.arcs.resize(outer.points.size());
+  geom::TrimmedBoundary hole;
+  hole.points = {{1.0, 0.0}, {1.5, 0.25}, {1.5, 0.75}};
+  hole.arcs.resize(hole.points.size());
+
+  const std::array<geom::TrimmedBoundary, 2> rings{outer, hole};
+  const geom::Result<geom::TrimmedUvTriangulation> mesh = geom::triangulate_trimmed_domain(rings);
+  REQUIRE(!mesh.has_value());
+  CHECK(mesh.error().code == geom::Errc::degenerate);
+  CHECK(mesh.error().message == "trimmed domain: hole touches the outer ring");
 }
 
 TEST_CASE("trimmed domain: triangulation subtracts a hole ring") {
@@ -444,4 +524,198 @@ TEST_CASE("trimmed domain: a cone lateral face yields one boundary spanning the 
     twice_area += a[0] * b[1] - b[0] * a[1];
   }
   CHECK(0.5 * twice_area == doctest::Approx(4.0 * kPi).epsilon(1e-12));
+}
+
+TEST_CASE("trimmed tessellation: a cone window ring keeps both apex copies") {
+  // The window ring of a cone's lateral chart runs along the base rim and closes
+  // up the two seam meridians to the collapsed apex row. Both apex copies are the
+  // same 3D point, so the shared sample in the middle is dropped unless the
+  // sampler keeps it: the ring then folds onto the seam and bounds the complement
+  // of the chart instead of the chart window. This is the tessellator's side of
+  // the ring the mass path already expands.
+  const geom::Brep cone = geom::make_cone(geom::Point3d{0.0, 0.0, 0.0},
+                                          geom::Vec3d{0.0, 0.0, 1.0}, 1.0, 2.0, 1e-9)
+                              .value();
+  geom::FaceId lateral{};
+  for (const geom::FaceId id : cone.face_ids()) {
+    const geom::Face& face = cone.face(id);
+    if (face.surface < cone.geometry().surfaces.size() &&
+        std::holds_alternative<geom::Cone3>(cone.geometry().surfaces[face.surface])) {
+      lateral = id;
+      break;
+    }
+  }
+  REQUIRE_FALSE(lateral.is_null());
+
+  const auto projection = geom::detail::face_uv_projection(cone, cone.face(lateral), 1e-2);
+  REQUIRE(projection.has_value());
+  geom::detail::TessellateState state;
+  state.edges.resize(cone.edges().size());
+  state.vertices.assign(cone.vertices().size(), 0u);
+  state.vertex_sampled.assign(cone.vertices().size(), 0);
+  std::vector<geom::detail::TessellateTrimmedRing> rings;
+  const geom::Result<void> built =
+      geom::detail::tessellate_trimmed_rings(state, cone, lateral, projection.value(), 1e-2, rings);
+  REQUIRE(built.has_value());
+  REQUIRE(rings.size() == 1u);
+  const geom::detail::TessellateTrimmedRing& ring = rings.front();
+  REQUIRE(ring.points.size() == ring.positions.size());
+  REQUIRE(ring.points.size() >= 3u);
+
+  const double v_apex = 1.0 / std::tan(std::atan2(1.0, 2.0));
+  std::size_t apex_points = 0u;
+  for (const geom::Point2d& point : ring.points) {
+    if (std::abs(point[1] - v_apex) <= 1e-12) ++apex_points;
+  }
+  CHECK(apex_points == 2u);
+
+  double twice_area = 0.0;
+  for (std::size_t i = 0; i < ring.points.size(); ++i) {
+    const geom::Point2d& a = ring.points[i];
+    const geom::Point2d& b = ring.points[(i + 1u) % ring.points.size()];
+    twice_area += a[0] * b[1] - b[0] * a[1];
+  }
+  CHECK(0.5 * twice_area == doctest::Approx(4.0 * kPi).epsilon(1e-12));
+}
+
+TEST_CASE("trimmed domain: an apex-row window edge across the seam keeps the chart") {
+  // A cone cut by a slanted wall hands back its apex row as one explicit
+  // full-period segment between the two seam copies of the apex (u = 0 and
+  // u = 2*pi). Both copies are the same 3D point, so the segment is the chart
+  // window's closing edge; unwrapping it onto its twin collapses the window into
+  // a sliver along the seam and the ring then bounds the complement of the
+  // trimmed region. The window has to survive.
+  const geom::Brep cone = geom::make_cone(geom::Point3d{0.0, 0.0, 0.0},
+                                          geom::Vec3d{0.0, 0.0, 1.0}, 1.0, 2.0, 1e-9)
+                              .value();
+  geom::FaceId lateral{};
+  for (const geom::FaceId id : cone.face_ids()) {
+    const geom::Face& face = cone.face(id);
+    if (face.surface < cone.geometry().surfaces.size() &&
+        std::holds_alternative<geom::Cone3>(cone.geometry().surfaces[face.surface])) {
+      lateral = id;
+      break;
+    }
+  }
+  REQUIRE_FALSE(lateral.is_null());
+  const double v_apex = 1.0 / std::tan(std::atan2(1.0, 2.0));
+
+  geom::FaceUvLoop loop;
+  loop.outer = true;
+  loop.points = {{2.0 * kPi, 0.0}, {2.0 * kPi, v_apex}, {0.0, v_apex}, {0.0, 0.0}};
+  loop.arcs.resize(loop.points.size());
+  const geom::Result<geom::TrimmedBoundary> ring =
+      build_ring_direct(loop, uv_projection(cone, lateral), lateral);
+  REQUIRE(ring.has_value());
+  std::size_t apex_points = 0u;
+  for (const geom::Point2d& point : ring.value().points) {
+    if (point[1] == v_apex) ++apex_points;
+  }
+  CHECK(apex_points == 2u);
+  double twice_area = 0.0;
+  for (std::size_t i = 0; i < ring.value().points.size(); ++i) {
+    const geom::Point2d& a = ring.value().points[i];
+    const geom::Point2d& b = ring.value().points[(i + 1u) % ring.value().points.size()];
+    twice_area += a[0] * b[1] - b[0] * a[1];
+  }
+  CHECK(0.5 * std::abs(twice_area) == doctest::Approx(4.0 * kPi).epsilon(1e-12));
+}
+
+TEST_CASE("trimmed domain: a many-vertex star triangulates monotonically with the same area") {
+  std::vector<geom::Point2d> ring;
+  constexpr std::size_t kSpokes = 200;
+  for (std::size_t i = 0; i < kSpokes; ++i) {
+    const double angle = 2.0 * std::numbers::pi * static_cast<double>(i) / static_cast<double>(kSpokes);
+    const double radius = (i % 2u == 0u) ? 3.0 : 1.0;
+    ring.push_back(geom::Point2d{radius * std::cos(angle), radius * std::sin(angle)});
+  }
+  geom::TrimmedBoundary boundary;
+  boundary.outer = true;
+  boundary.points = ring;
+  boundary.arcs.resize(ring.size());
+
+  const geom::Result<geom::TrimmedUvTriangulation> mesh =
+      geom::triangulate_trimmed_domain(std::span<const geom::TrimmedBoundary>(&boundary, 1));
+  REQUIRE(mesh.has_value());
+  CHECK(mesh.value().triangles.size() == ring.size() - 2u);
+  CHECK(triangle_area(mesh.value()) == doctest::Approx(std::fabs(geom::signed_area2(ring))));
+
+  const geom::Result<geom::TrimmedUvTriangulation> again =
+      geom::triangulate_trimmed_domain(std::span<const geom::TrimmedBoundary>(&boundary, 1));
+  REQUIRE(again.has_value());
+  CHECK(again.value().triangles == mesh.value().triangles);
+  CHECK(again.value().points.size() == mesh.value().points.size());
+}
+
+TEST_CASE("trimmed domain: a star with a hole keeps the domain area") {
+  std::vector<geom::Point2d> outer;
+  constexpr std::size_t kSpokes = 120;
+  for (std::size_t i = 0; i < kSpokes; ++i) {
+    const double angle = 2.0 * std::numbers::pi * static_cast<double>(i) / static_cast<double>(kSpokes);
+    const double radius = (i % 2u == 0u) ? 2.0 : 1.2;
+    outer.push_back(geom::Point2d{radius * std::cos(angle), radius * std::sin(angle)});
+  }
+  geom::TrimmedBoundary ring_outer;
+  ring_outer.outer = true;
+  ring_outer.points = outer;
+  ring_outer.arcs.resize(outer.size());
+  geom::TrimmedBoundary ring_hole;
+  ring_hole.points = {{-0.3, -0.3}, {0.3, -0.3}, {0.3, 0.3}, {-0.3, 0.3}};
+  ring_hole.arcs.resize(ring_hole.points.size());
+
+  const std::array<geom::TrimmedBoundary, 2> rings{ring_outer, ring_hole};
+  const geom::Result<geom::TrimmedUvTriangulation> mesh = geom::triangulate_trimmed_domain(rings);
+  REQUIRE(mesh.has_value());
+  // A hole takes area away from the domain.
+  CHECK(triangle_area(mesh.value()) ==
+        doctest::Approx(std::fabs(geom::signed_area2(outer)) -
+                        std::fabs(geom::signed_area2(ring_hole.points))));
+}
+
+TEST_CASE("trimmed domain: a ring that crosses itself splits into simple pieces") {
+  // ADR-0049: the cone-cut cap's trim ring overlaps itself along a zero-width
+  // tangency, which in uv means the ring's closing edge properly crosses the cut
+  // curve. A bowtie is the smallest witness: edge 0->1 crosses edge 2->3 at
+  // (1, 1). The split inserts that point after both crossed vertices, so the
+  // walk visits it twice and `trimmed_pinch_pieces` can cut the ring there.
+  const std::vector<geom::Point2d> ring{{0.0, 0.0}, {2.0, 2.0}, {2.0, 0.0}, {0.0, 2.0}};
+  const std::optional<std::vector<std::vector<geom::Point2d>>> pieces =
+      geom::detail::trimmed_split_self_intersections(ring);
+  REQUIRE(pieces.has_value());
+  REQUIRE(pieces->size() == 2u);
+  double signed_area = 0.0;
+  double magnitude = 0.0;
+  for (const std::vector<geom::Point2d>& piece : *pieces) {
+    // The piece walks out of the crossing and back into it, so the pinch vertex
+    // closes the piece explicitly: four points, three distinct corners.
+    CHECK(piece.size() == 4u);
+    CHECK(geom::detail::trimmed_points_close(piece.front(), piece.back()));
+    signed_area += geom::signed_area2(piece);
+    magnitude += std::fabs(geom::signed_area2(piece));
+  }
+  // The pieces are the two halves of the crossing, with opposite windings: their
+  // signed areas cancel exactly and each has area 1.
+  CHECK(std::fabs(signed_area) <= 1e-12);
+  CHECK(magnitude == doctest::Approx(2.0).epsilon(1e-12));
+}
+
+TEST_CASE("trimmed domain: a simple ring is not split") {
+  const std::vector<geom::Point2d> ring{{0.0, 0.0}, {1.0, 0.0}, {1.0, 1.0}, {0.0, 1.0}};
+  const std::optional<std::vector<std::vector<geom::Point2d>>> pieces =
+      geom::detail::trimmed_split_self_intersections(ring);
+  REQUIRE(pieces.has_value());
+  REQUIRE(pieces->size() == 1u);
+  CHECK((*pieces)[0].size() == 4u);
+  CHECK(geom::signed_area2((*pieces)[0]) == doctest::Approx(1.0).epsilon(1e-12));
+}
+
+TEST_CASE("trimmed domain: the monotone kernel triangulates without the ear fallback") {
+  geom::Polygon2d polygon;
+  polygon.ring_starts = {0u, 6u};
+  polygon.vertices = {{0.0, 0.0}, {4.0, 0.0}, {4.0, 4.0}, {3.0, 1.0}, {1.0, 1.0}, {0.0, 4.0}};
+  const std::optional<geom::Triangulation2> triangulation =
+      geom::detail::triangulate_polygon2_monotone(polygon);
+  REQUIRE(triangulation.has_value());
+  CHECK(triangulation->ok);
+  CHECK(triangulation->triangles.size() == 4u);
 }
