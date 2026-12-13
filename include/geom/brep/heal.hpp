@@ -31,6 +31,7 @@
 #include <geom/brep/topology.hpp>
 #include <geom/brep/validate.hpp>
 #include <geom/core/result.hpp>
+#include <geom/curves/nurbs_distance.hpp>
 #include <geom/primitives/vec.hpp>
 #include <geom/surfaces/nurbs_distance.hpp>
 
@@ -1178,27 +1179,62 @@ inline bool heal_surfaces_coincide_along(const SurfaceGeometry& a,
   return true;
 }
 
-// Distance from `point` to a line or circle curve; infinity for a kind the
-// caller does not understand (NURBS is rejected by the heal_brep guards).
-inline double heal_curve_residual(const CurveGeometry& curve,
-                                  const Point3d& point) {
+// Distance from `point` to the part of `curve` the edge actually covers,
+// [t0, t1]. A line is clamped to its segment and a circle to its arc (the
+// search tries the equivalent angles inside the covered interval), so a point
+// that lies on the infinite carrier but off the segment is reported at its
+// true distance instead of passing. A NURBS curve asks the dense nearest-point
+// query on the same interval; a curve kind this function does not know returns
+// an unsupported error, which the caller treats as "does not match".
+inline Result<double> heal_curve_segment_residual(const CurveGeometry& curve,
+                                                  const Point3d& point,
+                                                  double t0, double t1,
+                                                  double scale) {
   if (const auto* line = std::get_if<LineCurve3>(&curve)) {
     const Vec3d offset = point - line->origin;
-    return norm2(offset - line->direction * dot(offset, line->direction));
+    const double low = std::min(t0, t1);
+    const double high = std::max(t0, t1);
+    const double clamped =
+        std::clamp(dot(offset, line->direction), low, high);
+    return norm2(offset - line->direction * clamped);
   }
   if (const auto* circle = std::get_if<CircleCurve3>(&curve)) {
     const Vec3d normal = cross(circle->x_axis, circle->y_axis);
     const Vec3d delta = point - circle->center;
     const double axial = dot(delta, normal);
-    const Vec3d radial = delta - normal * axial;
-    return std::hypot(norm2(radial) - circle->radius, axial);
+    const double angle =
+        std::atan2(dot(delta, circle->y_axis), dot(delta, circle->x_axis));
+    const double low = std::min(t0, t1);
+    const double high = std::max(t0, t1);
+    if (!(high > low)) {
+      const Vec3d radial = delta - normal * axial;
+      return std::hypot(norm2(radial) - circle->radius, axial);
+    }
+    double best = std::numeric_limits<double>::infinity();
+    for (int turn = -2; turn <= 2; ++turn) {
+      const double candidate = angle + 2.0 * kFaceUvPi * static_cast<double>(turn);
+      const double clamped = std::clamp(candidate, low, high);
+      const Point3d on_arc = circle->eval(clamped);
+      best = std::min(best, norm2(point - on_arc));
+    }
+    return best;
   }
-  return std::numeric_limits<double>::infinity();
+  if (const auto* nurbs = std::get_if<NurbsCurve>(&curve)) {
+    const auto parameter =
+        nurbs_curve_nearest_point(*nurbs, point, t0, t1, scale, 1e-12 * scale);
+    if (!parameter.has_value()) return parameter.error();
+    return norm2(point - nurbs->eval(parameter.value()));
+  }
+  return Error{Errc::unsupported,
+               "heal_brep: curve type has no segment distance", 0u, 0u};
 }
 
 // Samples the edge curve at t0, the parameter midpoint and t1 and requires every
 // sample to sit on `surface` within `tolerance`. Edges without geometry, and
-// curve kinds without an on-surface test here, pass through.
+// curve kinds without an on-surface test here, pass through. NURBS carriers are
+// measured through the dense nearest-point query, so a NURBS face is checked
+// like an analytic one; a query that fails to converge counts as not lying on
+// the surface.
 inline bool heal_edge_lies_on_surface(const Brep& brep, const Edge& edge,
                                       const SurfaceGeometry& surface,
                                       double tolerance) {
@@ -1207,6 +1243,8 @@ inline bool heal_edge_lies_on_surface(const Brep& brep, const Edge& edge,
     return true;
   }
   const CurveGeometry& curve = brep.geometry().curves[edge.curve];
+  const double scale =
+      1.0 + norm2(brep.vertex(edge.v1).point - brep.vertex(edge.v0).point);
   for (int sample = 0; sample < 3; ++sample) {
     const double fraction = 0.5 * static_cast<double>(sample);
     const double t = edge.t0 + (edge.t1 - edge.t0) * fraction;
@@ -1215,10 +1253,13 @@ inline bool heal_edge_lies_on_surface(const Brep& brep, const Edge& edge,
       point = line->eval(t);
     } else if (const auto* circle = std::get_if<CircleCurve3>(&curve)) {
       point = circle->eval(t);
+    } else if (const auto* nurbs = std::get_if<NurbsCurve>(&curve)) {
+      point = nurbs->eval(t);
     } else {
       return true;
     }
-    if (!(heal_surface_residual(surface, point) <= tolerance)) return false;
+    const auto distance = heal_surface_distance(surface, point, scale, tolerance);
+    if (!distance.has_value() || !(distance.value() <= tolerance)) return false;
   }
   return true;
 }
@@ -1895,9 +1936,14 @@ inline Result<HealResult> heal_brep(const Brep& brep, SolidId solid,
       continue;
     }
     const CurveGeometry& curve = curves[keep_edge.curve];
+    const double curve_scale =
+        1.0 + norm2(work.vertex(keep_edge.v1).point -
+                    work.vertex(keep_edge.v0).point);
     for (const VertexId endpoint : {keep_edge.v0, keep_edge.v1}) {
       const Point3d mapped = work.vertices()[root_of(endpoint.index())].point;
-      if (!(detail::heal_curve_residual(curve, mapped) <= check_tolerance)) {
+      const auto residual = detail::heal_curve_segment_residual(
+          curve, mapped, keep_edge.t0, keep_edge.t1, curve_scale);
+      if (!residual.has_value() || !(residual.value() <= check_tolerance)) {
         return Error{Errc::unsupported,
                      "heal_brep: kept edge curve does not match its welded "
                      "vertices",
@@ -1999,14 +2045,15 @@ inline Result<HealResult> heal_brep(const Brep& brep, SolidId solid,
       continue;
     }
     const CurveGeometry& curve = editor.brep().geometry().curves[edge.curve];
-    // NOTE: heal_curve_residual checks a LineCurve3 against the infinite line,
-    // not against the segment covered by [t0, t1]. A carrier whose parameter
-    // span no longer covers a welded endpoint therefore still passes; only the
-    // direction is repaired by the flip handling above.
+    const double curve_scale =
+        1.0 + norm2(editor.brep().vertex(edge.v1).point -
+                    editor.brep().vertex(edge.v0).point);
     for (const VertexId endpoint : {edge.v0, edge.v1}) {
       const Point3d mapped =
           editor.brep().vertices()[root_of(endpoint.index())].point;
-      if (!(detail::heal_curve_residual(curve, mapped) <= check_tolerance)) {
+      const auto residual = detail::heal_curve_segment_residual(
+          curve, mapped, edge.t0, edge.t1, curve_scale);
+      if (!residual.has_value() || !(residual.value() <= check_tolerance)) {
         return Error{Errc::unsupported,
                      "heal_brep: kept edge curve does not match its welded "
                      "vertices",

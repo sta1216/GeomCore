@@ -114,6 +114,7 @@ set(GEOM_TEST_SOURCES
   unit/nurbs_curve_distance_test.cpp
   unit/nurbs_curve_segment_test.cpp
   unit/heal_coincidence_test.cpp
+  unit/heal_curve_guard_test.cpp
   unit/nurbs_assemble_test.cpp
   unit/nurbs_tessellate_test.cpp
   unit/nurbs_measure_test.cpp

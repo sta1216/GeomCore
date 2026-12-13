@@ -98,6 +98,20 @@ inline Result<double> nurbs_curve_nearest_point(const NurbsCurve& curve, const P
 
   const auto distance_at = [&](double t) { return detail::nurbs_curve_distance(curve, point, t); };
 
+  // True when neither neighbour of `t` inside the span is measurably closer,
+  // so a stall at `t` is a real minimum (a kink of the curve, or an end of the
+  // range) rather than one the descent should back out of. The probe is a
+  // millionth of the span, tiny enough that a smooth slope moves the distance
+  // by far more than the floor.
+  const auto is_local_minimum = [&](double t, double low, double high, double best) {
+    const double probe = 1e-6 * (high - low) + 1e-12;
+    const double left = std::clamp(t - probe, low, high);
+    const double right = std::clamp(t + probe, low, high);
+    const double floor = 1e-13 * (best + 1.0);
+    return !(distance_at(left) < best - floor) &&
+           !(distance_at(right) < best - floor);
+  };
+
   // One descent from a seed inside [low, high].
   const auto solve_between = [&](double seed, double low, double high) -> std::optional<double> {
     double t = std::clamp(seed, low, high);
@@ -123,7 +137,14 @@ inline Result<double> nurbs_curve_nearest_point(const NurbsCurve& curve, const P
       const double h = speed2 + curvature_term;
       if (!std::isfinite(g) || !std::isfinite(h)) return std::nullopt;
       const double lambda = 1e-12 * speed2 + 1e-300;
-      if (!(h + lambda > 0.0)) return std::nullopt;
+      // A central difference that straddles a knot can report a strongly
+      // negative curvature even where the distance really has a corner
+      // minimum; let the neighbours decide instead of backing out.
+      if (!(h + lambda > 0.0)) {
+        return is_local_minimum(t, low, high, best)
+                   ? std::optional<double>{t}
+                   : std::nullopt;
+      }
       double step = -g / (h + lambda);
       const bool pushed_out = std::clamp(t + step, low, high) == t && std::fabs(step) > 0.0;
       bool improved = false;
@@ -153,9 +174,13 @@ inline Result<double> nurbs_curve_nearest_point(const NurbsCurve& curve, const P
       if (!improved) {
         // A frozen component at the range boundary is a constrained minimum;
         // a vanishing gradient is an interior stationary point. Anything else
-        // is a spurious stall and the span is reseeded.
+        // is either a kink of the curve (the one-sided gradient can point into
+        // the range even though the distance grows on both sides) or a spurious
+        // stall. Both neighbours of the point decide which: a real minimum has
+        // no closer neighbour within a probe of the span.
         const double gradient_scale = 1e-12 * (best + std::sqrt(speed2) + 1.0);
         if (pushed_out || std::fabs(g) <= gradient_scale) return t;
+        if (is_local_minimum(t, low, high, best)) return t;
         return std::nullopt;
       }
     }
