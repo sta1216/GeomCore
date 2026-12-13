@@ -411,19 +411,19 @@ TEST_CASE("trimmed tessellation: a slanted trim reaches the trimmed mesher") {
     }
     // The 1e-2 row is cut-dependent today: the upper solid still runs out of
     // budget while the lower one meshes (M4d-7b Part C, 2026-12-08), so only the
-    // 1e-3 goal is pinned here. The cuts also disagree on WHY 1e-3 refuses: the
-    // seam T-junction repair (M4d-7c, 2026-12-11) lets the lower cut finish
-    // refinement and stop at the sag check, while the upper cut still exhausts
-    // the budget (a self-feeding chord on another trim row). Neither refusal may
-    // surface the analytic primitive's error.
+    // 1e-3 goal is pinned here. Both cuts used to disagree on WHY 1e-3 refuses:
+    // the seam T-junction repair (M4d-7c, 2026-12-11) let the lower cut stop at
+    // the sag check while the upper one exhausted the budget. Ordering the
+    // refinement queue by chord length (M4d-7c T2, 2026-12-13) stopped the
+    // starvation, so the upper cut now reaches the same honest reason: its chart
+    // cannot follow the surface at 1e-3. Neither refusal may surface the
+    // analytic primitive's error.
     for (const double deflection : {1e-3}) {
       const auto mesh = geom::tessellate(brep, geom::TessellationOptions{deflection, 0.35});
       REQUIRE(!mesh.has_value());
-      CHECK(mesh.error().code ==
-            (upper ? geom::Errc::numeric_failure : geom::Errc::unsupported));
+      CHECK(mesh.error().code == geom::Errc::unsupported);
       CHECK(std::string(mesh.error().message) ==
-            (upper ? "tessellate: trimmed face refinement budget is exhausted"
-                   : "tessellate: trimmed face does not follow the surface"));
+            "tessellate: trimmed face does not follow the surface");
       CHECK(std::string(mesh.error().message) != "tessellate: cylinder face is missing a cap circle");
     }
   }

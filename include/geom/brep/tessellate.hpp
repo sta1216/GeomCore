@@ -11,6 +11,7 @@
 #include <span>
 #include <utility>
 #include <variant>
+#include <queue>
 #include <vector>
 
 #include <geom/brep/detail/nurbs_chord_sampling.hpp>
@@ -2591,18 +2592,31 @@ inline Result<void> tessellate_refine_trimmed_edges(
   // limit. Hitting the budget is a failure, not a silent stop: the caller must
   // not accept a mesh whose chord error was never resolved.
   const std::size_t split_budget = 8 * triangles.size() + 64;
-  std::vector<std::uint64_t> queue;
+  // The widest deviation is refined first. A last-in-first-out walk spends the
+  // budget inside the region it entered last: measured 2026-12-13 on the cone
+  // intersection at 1e-3, 89408 splits left 770000 edges queued and 6909
+  // triangles carrying chords of 0.1 to 1.3, so the face was refused. Ordering
+  // by chord length attacks the worst chord first, so the bound is reached with
+  // the fewest splits and no region is starved; the same page then needs 14482
+  // triangles instead of the 368800 it had grown to.
+  const auto queued_chord = [&](std::uint64_t edge) {
+    return std::make_pair(
+        edge_length(static_cast<std::uint32_t>(edge >> 32),
+                    static_cast<std::uint32_t>(edge & 0xffffffffu)),
+        edge);
+  };
+  std::priority_queue<std::pair<double, std::uint64_t>> queue;
   for (const auto& entry : adjacency) {
     if (is_boundary(entry.first)) continue;
-    queue.push_back(entry.first);
+    queue.push(queued_chord(entry.first));
   }
   while (!queue.empty()) {
     if (splits >= split_budget) {
       return Error{Errc::numeric_failure,
                    "tessellate: trimmed face refinement budget is exhausted", id.index(), 0u};
     }
-    const std::uint64_t edge = queue.back();
-    queue.pop_back();
+    const std::uint64_t edge = queue.top().second;
+    queue.pop();
     const auto found = adjacency.find(edge);
     if (found == adjacency.end()) continue;
     if (is_boundary(edge)) continue;
@@ -2702,7 +2716,7 @@ inline Result<void> tessellate_refine_trimmed_edges(
         for (int k = 0; k < 3; ++k) {
           const std::uint64_t other = key(piece[k], piece[(k + 1) % 3]);
           adjacency[other].push_back(index);
-          if (!is_boundary(other)) queue.push_back(other);
+          if (!is_boundary(other)) queue.push(queued_chord(other));
         }
       }
       if (triangles.size() > kTrimmedMaxTriangles) {

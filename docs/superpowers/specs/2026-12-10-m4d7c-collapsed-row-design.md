@@ -647,14 +647,39 @@ one the tests now encode:
 documented limit, not a defect being worked on: section 15 measures that the face would need
 of order 450000 triangles, and the owner's decision of 2026-12-13 fixes the floor at 1e-3.
 
-`union` guarantees 1e-4 as of T2b (section 14b).  `intersection` at 1e-3 and 1e-4 is T2, the
-next task: its cone face burns the refinement budget in the chart's bulk band, not at the
-apex, with every split on a fresh edge and every split halving its chord -- so neither the
-metric nor the split placement is wrong, and the open question is why that cone wants more
-than 2e6 triangles at 1e-3 where the same cone on the difference body wants 13397.
+`union` guarantees 1e-4 as of T2b (section 14b).  `intersection` at 1e-3 is closed by T2
+(section 17); its 1e-4 page is the same sag floor as the difference's, so the documented limit
+applies to both.
 
-The three merged commits of this series are T1b (`0f3a5bd`, the collapsed row keeps bisecting),
-T2a (`932af01`, a densified chord is tested against its own surface) and T2b (`62190a2`, the
-CDT perturbation stays below every edge -- the perturbation was 1e-13 with a quadratic growth
-that reached 4e-05 at the point counts of the 1e-4 charts and left 145 single-use edges in the
-union's belly mesh).
+The four merged commits of this series are T1b (`0f3a5bd`, the collapsed row keeps bisecting),
+T2a (`932af01`, a densified chord is tested against its own surface), T2b (`62190a2`, the CDT
+perturbation stays below every edge -- the perturbation was 1e-13 with a quadratic growth that
+reached 4e-05 at the point counts of the 1e-4 charts and left 145 single-use edges in the union's
+belly mesh) and T2 (the refinement queue is ordered by chord length).
+
+## 17. T2: the refinement was starved, not diverging
+
+Section 16 asked why the intersection's cone wanted more than 2e6 triangles at 1e-3 where the
+same cone on the difference body wanted 13397.  The answer is that it did not: the refinement
+was spending its budget in the wrong place.
+
+Counting every decision of the loop (`POPSTAT`) gives `pops=889693 splits=89408 retires=11460
+okays=640326 queue=199918`, and the triangles still over the bound when the budget died
+(`STUCK`) are 6909 strong, with chords from 0.088 to 1.341, one of them spanning the apex.  Their
+edges are neither protected nor retired: every edge of the sampled stuck triangles reports
+`adj=1 settled=0 queued=1`.  The queue was a `std::vector` used last-in-first-out, so the walk
+descended into the region it entered last and burned all 89408 splits inside it while 769957
+edges waited; 640326 of the pops were re-checks of chords that already met the bound.
+
+The fix is the order, not the metric: the queue is a max-heap on chord length, so the widest
+deviation is refined first and the bound is reached with the fewest splits.  The intersection at
+1e-3 now needs 14482 triangles instead of 368800 and meshes watertight; every other page is bit
+identical to section 16's table, and the intersection at 1e-4 now refuses on the sag bound like
+the difference body rather than on the budget.
+
+Two options were measured dead on the way.  Retriangulating the 1-ring of an interior point
+(the owner's first choice) is conforming by construction but cannot shorten the parent's long
+edge, so it converges to a floor set by that edge (`sag=9.018443e-04 longest=1.254336e-01` on
+face 3) and then manufactures slivers.  Splicing a chord at the existing vertex that blocks its
+midpoint, instead of retiring it, still exhausted the budget, because most retirements were not
+the blocker.

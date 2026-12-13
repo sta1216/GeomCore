@@ -121,11 +121,12 @@ TEST_CASE("nurbs cone boolean: intersects the prism") {
   // the trace. The intersection's volume must be a part of the cone's; the
   // identities in the next two cases pin the rest.
   //
-  // The result is not tessellated yet: the cone chart's window ring now spans the
-  // chart (M4d-7b Part A), so the constrained Delaunay path accepts that face and
-  // the mesh only stops in the sag refinement, which still runs out of budget on
-  // this body (M4d-7b Part C). Pinned here so a change of that decision shows up
-  // as a test change rather than as silent drift.
+  // The mesh used to stop here (M4d-7b Part C: the sag refinement ran out of
+  // budget on this body). M4d-7c T2 fixed the refinement's order, not its metric:
+  // the queue was last-in-first-out, so the whole budget went into the region it
+  // had entered last and 6909 triangles kept chords of 0.1 to 1.3 (89408 splits,
+  // 770000 edges still queued). Refining the widest chord first reaches the same
+  // bound with 14482 triangles, so the intersection meshes at the default 1e-3.
   const geom::Brep prism = section_prism(3.0, kTolerance);
   const geom::Brep cone = cone_cutter();
   const geom::Result<geom::Brep> result =
@@ -139,10 +140,9 @@ TEST_CASE("nurbs cone boolean: intersects the prism") {
   CHECK(volume <= std::min(prism_volume, cone_volume) * (1.0 + 1e-9));
   const geom::Result<geom::TriMesh> mesh =
       geom::tessellate(result.value(), geom::TessellationOptions{});
-  REQUIRE(!mesh.has_value());
-  CHECK(mesh.error().code == geom::Errc::numeric_failure);
-  CHECK(std::string_view(mesh.error().message) ==
-        "tessellate: trimmed face refinement budget is exhausted");
+  REQUIRE_MESSAGE(mesh.has_value(), mesh.error().message);
+  check_watertight(mesh.value());
+  CHECK(!mesh.value().triangles.empty());
 }
 
 TEST_CASE("nurbs cone boolean: the difference keeps the rest") {
