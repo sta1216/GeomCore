@@ -640,8 +640,8 @@ one the tests now encode:
 | page | difference | union | intersection |
 |---|---|---|---|
 | 5e-1 | watertight, 2154 triangles | watertight, 1616 | watertight, 1996 |
-| 1e-3 | watertight, 19104 triangles | watertight, 8838 | refused, reason 4 (T2) |
-| 1e-4 | refused, reason 4 (budget) | watertight, 44582 | refused, reason 4 (T2) |
+| 1e-3 | watertight, 19104 triangles | watertight, 8838 | watertight, 14482 |
+| 1e-4 | refused, reason 6 (sag) | watertight, 44582 | refused, reason 6 (sag) |
 
 `difference` guarantees a watertight mesh down to `deflection = 1e-3`.  The 1e-4 page is a
 documented limit, not a defect being worked on: section 15 measures that the face would need
@@ -655,7 +655,7 @@ The four merged commits of this series are T1b (`0f3a5bd`, the collapsed row kee
 T2a (`932af01`, a densified chord is tested against its own surface), T2b (`62190a2`, the CDT
 perturbation stays below every edge -- the perturbation was 1e-13 with a quadratic growth that
 reached 4e-05 at the point counts of the 1e-4 charts and left 145 single-use edges in the union's
-belly mesh) and T2 (the refinement queue is ordered by chord length).
+belly mesh) and T2 (2efaf93, the refinement queue is ordered by chord length).
 
 ## 17. T2: the refinement was starved, not diverging
 
