@@ -2970,9 +2970,12 @@ inline Result<CurvedBooleanResult> boolean_solid_curved(const Brep& a, SolidId a
   // Decide that from the operation and the operand bounds before any cut work:
   // such a fragment is discarded anyway, and a cut that cannot be traced would
   // otherwise mask the real limitation with a numeric failure.
-  // Closed cut chains are refused below: carrying one would need a closed NURBS
-  // payload plus a seam vertex that neither operand owns. The flag also decides
-  // how a flipped curved fragment can be baked (see the pre-check below).
+  // A closed cut chain on a NURBS face is refused below: carrying one would need
+  // a closed NURBS payload plus a seam vertex that neither operand owns. The same
+  // flag decides how a flipped curved fragment can be baked (see the pre-check
+  // below). A closed chain on a planar or other analytic face is not refused: the
+  // analytic lane already carries it, and gating that refusal on this per-call
+  // flag used to reject every NURBS-bounded solid whose caps meet a closed cutter.
   const bool nurbs_chains =
       detail::curved_boolean_has_nurbs(infos_a) || detail::curved_boolean_has_nurbs(infos_b);
   {
@@ -3216,7 +3219,7 @@ inline Result<CurvedBooleanResult> boolean_solid_curved(const Brep& a, SolidId a
           for (std::vector<Point2d>& piece : detail::curved_boolean_clip_pair(
                    face_a, chain, face_b, snap_circle, tolerance)) {
             const std::vector<Point2d> kept = piece;
-            if (nurbs_chains &&
+            if (std::holds_alternative<NurbsSurface>(*face_a.surface) &&
                 detail::curved_boolean_chain_is_closed(face_a, kept, tolerance)) {
               record_failure();
               return Error{Errc::unsupported,
@@ -3227,8 +3230,12 @@ inline Result<CurvedBooleanResult> boolean_solid_curved(const Brep& a, SolidId a
               ++report.cuts;
               // Only a NURBS operand needs the curve payload: the analytic
               // operands keep their exact circle healing, which a degree-one
-              // chain would replace with a polyline.
-              if (nurbs_chains) {
+              // chain would replace with a polyline. An open chain keeps the
+              // payload it always had (a NURBS call's open cuts need it); only a
+              // closed chain on an analytic face drops it.
+              if (nurbs_chains &&
+                  (std::holds_alternative<NurbsSurface>(*face_a.surface) ||
+                   !detail::curved_boolean_chain_is_closed(face_a, kept, tolerance))) {
                 const Result<NurbsCurve> span =
                     detail::curved_boolean_chain_curve(face_a, kept, tolerance);
                 if (!span.has_value()) {
@@ -3244,7 +3251,7 @@ inline Result<CurvedBooleanResult> boolean_solid_curved(const Brep& a, SolidId a
           for (std::vector<Point2d>& piece : detail::curved_boolean_clip_pair(
                    face_b, chain, face_a, snap_circle, tolerance)) {
             const std::vector<Point2d> kept = piece;
-            if (nurbs_chains &&
+            if (std::holds_alternative<NurbsSurface>(*face_b.surface) &&
                 detail::curved_boolean_chain_is_closed(face_b, kept, tolerance)) {
               record_failure();
               return Error{Errc::unsupported,
@@ -3253,7 +3260,12 @@ inline Result<CurvedBooleanResult> boolean_solid_curved(const Brep& a, SolidId a
             }
             if (detail::curved_boolean_push_cut(cuts_b[ib], std::move(piece), tolerance)) {
               ++report.cuts;
-              if (nurbs_chains) {
+              // A closed chain on an analytic face keeps the exact circle
+              // healing; an open chain of a NURBS call still gets the curve
+              // payload it always had.
+              if (nurbs_chains &&
+                  (std::holds_alternative<NurbsSurface>(*face_b.surface) ||
+                   !detail::curved_boolean_chain_is_closed(face_b, kept, tolerance))) {
                 const Result<NurbsCurve> span =
                     detail::curved_boolean_chain_curve(face_b, kept, tolerance);
                 if (!span.has_value()) {
