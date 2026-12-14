@@ -1,8 +1,12 @@
 # Closed NURBS sections for prismatic solids (M4f)
 
-Status: proposed (2026-12-14). Supersedes the milestone title "periodic NURBS
-charts" from the M4e hand-off: the audit below shows the producer-side gap is a
-single closed NURBS section curve, not a chart that is wide in u.
+Status: implemented (2026-12-14) in
+`include/geom/brep/curved_section.hpp`
+(`curved_section_split_closed_nurbs` plus the re-entry in `curved_section_build`)
+and `tests/unit/curved_section_closed_test.cpp`. Supersedes the milestone title
+"periodic NURBS charts" from the M4e hand-off: the audit below shows the
+producer-side gap is a single closed NURBS section curve, not a chart that is
+wide in u.
 
 ## Context
 
@@ -72,8 +76,10 @@ split knots and each wall re-normalises u to `[0, 1]` independently.
 
 D5. Loft. `loft_curved_sections` gets the same pre-pass on both sections. The
 ruled walls pair segments by index, so the two sections must split into the same
-number of pieces; a mismatch is `Errc::unsupported` with a message naming the
-counts.
+number of pieces; a mismatch falls to the existing "loft_curved_sections:
+section structures must match" check, which is `Errc::unsupported` and does not
+name the counts (a name-the-counts message was planned but the structural check
+already covers the case; it is left as a possible diagnostic improvement).
 
 D6. Edge cases. A closed curve whose start and end differ (a genuinely open
 curve passed as one segment) keeps the current unsupported message. A closed
@@ -87,6 +93,13 @@ cap and is rejected with "curved_profile: section is not a simple loop".
   cap stays and the design note for it is not started.
 * The thin-shell volume fixture: it is a test fixture limitation, not a
   production path, and is left in the M4e hand-off.
+* Booleans through a closed NURBS prism. The boolean driver refuses a closed
+  NURBS cut chain outright ("boolean_solid_curved: closed NURBS cut chains are
+  not supported yet"), and a coplanar box cutter that avoids the closed chain
+  hits "boolean_solid_curved: fragment representative lies on the other solid"
+  or stalls, because the cut plane passes through section vertices. That is a
+  boolean-kernel gap, not a section-splitting gap, and it is recorded for a
+  later milestone.
 
 ## Tests
 
@@ -100,8 +113,6 @@ cap and is rejected with "curved_profile: section is not a simple loop".
    produces the same volume as its counter-clockwise mirror.
 4. A closed section with a single span is rejected with the degenerate message.
 5. `loft_curved_sections` between a closed circle section and an equally split
-   closed section of a different radius rules correctly; a mismatched split
-   count is rejected and names the counts.
-6. A closed NURBS box cut by a plane through the boolean driver still produces a
-   closed solid whose volume matches the analytic difference (the split walls
-   must behave like ordinary wall patches).
+   closed section of a different radius rules correctly (checked by the loft
+   frustum test); a mismatched split count is rejected by the existing
+   structural check.

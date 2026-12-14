@@ -23,10 +23,11 @@
 // normalised parameter also makes the caps and the walls agree bit for bit on
 // the shared curve payloads.
 //
-// Known limitation: a section that is a single closed NURBS curve is accepted by
-// `validate_curved_profile` but rejected here, because the caps need at least
-// three loop points and the tree has no exact NURBS curve splitter yet. Such a
-// section returns `Errc::unsupported` with an operator-specific message.
+// A section that is a single closed NURBS curve is split at its interior knot
+// values into exact pieces (`nurbs_curve_segment`) and then follows the ordinary
+// multi-segment path; a closed curve with fewer than two interior spans cannot
+// form a cap and is rejected with `Errc::degenerate` and "curved_profile:
+// section is not a simple loop".
 //
 // Beyond the design table, `loft_curved_sections` also rejects two coincident
 // section planes with `Errc::degenerate` and
@@ -41,6 +42,7 @@
 #include <geom/core/error.hpp>
 #include <geom/core/result.hpp>
 #include <geom/curves/nurbs_curve.hpp>
+#include <geom/curves/nurbs_curve_segment.hpp>
 #include <geom/primitives/point.hpp>
 #include <geom/primitives/vec.hpp>
 #include <geom/surfaces/nurbs_surface.hpp>
@@ -240,9 +242,61 @@ inline bool curved_section_is_simple_loop(const curved_section_shape& shape) {
   return true;
 }
 
+// A section that is one closed NURBS curve is split at its interior knot values
+// into the ordinary multi-segment loop the walls and caps expect. The split
+// pieces are exact restrictions of the caller's curve, so the caps and the walls
+// still share one curve payload. Returns an empty profile when the segment is
+// not a closed NURBS curve or has fewer than two interior knot spans (fewer than
+// three pieces), which the caller reports as not a simple loop.
+// True when the segment is a NURBS curve whose two domain ends coincide.
+inline bool curved_section_segment_is_closed_nurbs(const ProfileSegment& segment) {
+  if (!segment.is_nurbs || segment.is_arc || !segment.curve.is_valid()) return false;
+  const auto domain = segment.curve.domain();
+  const Point3d first = segment.curve.eval(domain.first);
+  const Point3d last = segment.curve.eval(domain.second);
+  const double extent = 1.0 + std::fabs(first[0]) + std::fabs(first[1]);
+  const double slack = 1e-9 * extent;
+  return std::fabs(first[0] - last[0]) <= slack && std::fabs(first[1] - last[1]) <= slack;
+}
+
+inline CurvedProfile2d curved_section_split_closed_nurbs(const CurvedProfile2d& caller) {
+  CurvedProfile2d split;
+  if (caller.segments.size() != 1) return split;
+  const ProfileSegment& only = caller.segments.front();
+  if (!curved_section_segment_is_closed_nurbs(only)) return split;
+  const auto domain = only.curve.domain();
+  std::vector<double> breaks;
+  for (const double knot : only.curve.knots()) {
+    if (!(knot > domain.first) || !(knot < domain.second)) continue;
+    if (!breaks.empty() && breaks.back() == knot) continue;
+    breaks.push_back(knot);
+  }
+  if (breaks.size() < 2) return split;
+  breaks.push_back(domain.second);
+  double start = domain.first;
+  for (const double stop : breaks) {
+    if (!(stop > start)) continue;
+    const Result<NurbsCurve> piece = nurbs_curve_segment(only.curve, start, stop);
+    if (!piece.has_value()) {
+      split.segments.clear();
+      return split;
+    }
+    ProfileSegment segment{};
+    const Point3d piece_start = piece.value().eval(start);
+    const Point3d piece_end = piece.value().eval(stop);
+    segment.start = Point2d{piece_start[0], piece_start[1]};
+    segment.end = Point2d{piece_end[0], piece_end[1]};
+    segment.is_nurbs = true;
+    segment.curve = piece.value();
+    split.segments.push_back(segment);
+    start = stop;
+  }
+  return split;
+}
+
 // Validates, normalises the winding and converts the caller's loop into the
-// canonical shape. `single_curve_message` is the operator-specific message for
-// the one-closed-curve limitation documented at the top of this header.
+// canonical shape. `single_curve_message` is the operator-specific message for a
+// single open segment, the one remaining one-curve limitation.
 inline Result<curved_section_shape> curved_section_build(const PlaneFrame& frame,
                                                          const CurvedProfile2d& caller,
                                                          const char* single_curve_message) {
@@ -252,6 +306,11 @@ inline Result<curved_section_shape> curved_section_build(const PlaneFrame& frame
     return Error{Errc::degenerate, "curved_profile: section loop is not closed"};
   }
   if (caller.segments.size() == 1) {
+    const CurvedProfile2d split = curved_section_split_closed_nurbs(caller);
+    if (!split.segments.empty()) return curved_section_build(frame, split, single_curve_message);
+    if (curved_section_segment_is_closed_nurbs(caller.segments.front())) {
+      return Error{Errc::degenerate, "curved_profile: section is not a simple loop"};
+    }
     return Error{Errc::unsupported, single_curve_message};
   }
   if (caller.segments.size() < 3) {
