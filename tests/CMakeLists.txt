@@ -124,6 +124,7 @@ set(GEOM_TEST_SOURCES
   unit/boolean_nurbs_cone_test.cpp
   unit/nurbs_edge_solid_test.cpp
   unit/nurbs_profile_prism_test.cpp
+  unit/curved_section_closed_test.cpp
   unit/nurbs_profile_loft_test.cpp
   unit/extrude_test.cpp
 )
