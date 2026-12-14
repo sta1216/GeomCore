@@ -3059,23 +3059,43 @@ inline Result<std::vector<CurvedFragment>> split_face_curved(
 
     record.material = arrangement.winding(index, 0u) != 0;
 
-    Polygon2d polygon;
-    polygon.vertices = record.ring;
-    polygon.ring_starts.push_back(0u);
-    polygon.ring_starts.push_back(
-        static_cast<std::uint32_t>(record.ring.size()));
-    const Triangulation2 triangulation = triangulate_polygon2(polygon);
-    if (triangulation.ok && !triangulation.triangles.empty()) {
-      const std::array<std::uint32_t, 3>& triangle =
-          triangulation.triangles.front();
-      record.rep = Point2d{
-          (polygon.vertices[triangle[0]][0] + polygon.vertices[triangle[1]][0] +
-           polygon.vertices[triangle[2]][0]) /
-              3.0,
-          (polygon.vertices[triangle[0]][1] + polygon.vertices[triangle[1]][1] +
-           polygon.vertices[triangle[2]][1]) /
-              3.0};
+    // The representative is only used to test which larger cycle contains this
+    // one, so any point strictly inside the ring will do. A chain that refines a
+    // circular rim carries tens of thousands of vertices, and ear-clipping such a
+    // ring costs O(n^2) work that dominates the whole split (measured 190 s for a
+    // 32768-vertex cap at 1e-7). The vertex centroid is O(n) and is inside every
+    // convex ring, which covers a densified rim and a cut island; a ring whose
+    // centroid falls outside (a genuinely non-convex trim) keeps the exact
+    // triangulated representative below.
+    Point2d centroid{0.0, 0.0};
+    for (const Point2d& vertex : record.ring) {
+      centroid[0] += vertex[0];
+      centroid[1] += vertex[1];
+    }
+    centroid[0] /= static_cast<double>(record.ring.size());
+    centroid[1] /= static_cast<double>(record.ring.size());
+    if (detail::face_query_point_in_ring(record.ring, centroid)) {
+      record.rep = centroid;
       record.has_rep = true;
+    } else {
+      Polygon2d polygon;
+      polygon.vertices = record.ring;
+      polygon.ring_starts.push_back(0u);
+      polygon.ring_starts.push_back(
+          static_cast<std::uint32_t>(record.ring.size()));
+      const Triangulation2 triangulation = triangulate_polygon2(polygon);
+      if (triangulation.ok && !triangulation.triangles.empty()) {
+        const std::array<std::uint32_t, 3>& triangle =
+            triangulation.triangles.front();
+        record.rep = Point2d{
+            (polygon.vertices[triangle[0]][0] + polygon.vertices[triangle[1]][0] +
+             polygon.vertices[triangle[2]][0]) /
+                3.0,
+            (polygon.vertices[triangle[0]][1] + polygon.vertices[triangle[1]][1] +
+             polygon.vertices[triangle[2]][1]) /
+                3.0};
+        record.has_rep = true;
+      }
     }
     cycles.push_back(std::move(record));
   }
