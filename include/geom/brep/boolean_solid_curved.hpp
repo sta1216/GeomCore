@@ -1005,20 +1005,21 @@ inline bool curved_boolean_rebase_closed_chain(std::vector<Point2d>& chain, cons
     const Vec3d span = points[(i + 1) % count] - points[i];
     chord = std::max(chord, std::sqrt(dot(span, span)));
   }
-  if (!(best <= 0.5 * chord)) {
-    return false;
-  }
+  if (!(best <= 0.5 * chord)) return false;
   const Result<Point2d> seam = face_uv_project(projection, start, chain[segment][0], true);
-  if (!seam.has_value()) {
-    return false;
-  }
+  if (!seam.has_value()) return false;
   const Result<Point3d> seam_point = face_uv_eval(projection, seam.value());
   if (!seam_point.has_value()) return false;
   const Vec3d seam_offset = seam_point.value() - start;
   const double seam_distance = std::sqrt(dot(seam_offset, seam_offset));
   const double start_scale = 1.0 + std::sqrt(start[0] * start[0] + start[1] * start[1] +
                                             start[2] * start[2]);
-  if (!(seam_distance <= 1e-6 * start_scale)) return false;
+  // A NURBS chart is inverted numerically, so the projected seam point can sit
+  // a trace chord error off the periodic side's interpolation. Bound that gap
+  // by the weld slack the assembler already accepts between the two copies,
+  // not by the far tighter rounding allowance analytic pairs achieve.
+  const double seam_limit = std::max(1e-6 * start_scale, 64.0 * tolerance);
+  if (!(seam_distance <= seam_limit)) return false;
   const std::size_t last_step = fraction <= 1e-12 ? count - 1 : count;
   std::vector<Point2d> rebased;
   rebased.reserve(last_step + 2);
@@ -1655,9 +1656,9 @@ inline bool curved_boolean_push_cut(std::vector<FaceCut>& cuts, std::vector<Poin
 // the first operand. The same 3D chain is projected into two different faces, so
 // its two copies differ by the projection error; healing each face with its own
 // copy would leave the shared edge with two curves that are not bit-identical and
-// the vertices either side of the edge would not weld. The chains are matched by
-// their endpoints (either orientation) and the second operand adopts the first
-// operand's curve.
+// the vertices either side of the edge would not weld. Open chains keep the
+// endpoint/degree/control-count first-match; closed chains have no endpoints to
+// orient by and are matched geometrically.
 inline void curved_boolean_unify_cut_curves(std::vector<std::vector<NurbsCurve>>& target,
                                             const std::vector<std::vector<NurbsCurve>>& source,
                                             double tolerance) {
@@ -1668,30 +1669,111 @@ inline void curved_boolean_unify_cut_curves(std::vector<std::vector<NurbsCurve>>
   for (std::vector<NurbsCurve>& face_curves : target) {
     for (NurbsCurve& curve : face_curves) {
       if (!curve.is_valid()) continue;
-      bool adopted = false;
       const std::pair<double, double> domain = curve.domain();
       const Point3d first = curve.eval(domain.first);
       const Point3d last = curve.eval(domain.second);
+      const bool closed = norm2(first - last) <= slack;
+      if (!closed) {
+        // Open chains keep the endpoint/degree/control-count first-match. A
+        // geometric match here would adopt the other side's exact arc for a
+        // shared-endpoint cut and turn a healed polyline into a dense NURBS
+        // edge on one face only, which changes the existing cone tessellation
+        // and tolerance-window behavior. Only closed chains have no endpoint
+        // orientation to go on, so only they need the geometric match.
+        bool adopted = false;
+        for (const std::vector<NurbsCurve>& others : source) {
+          for (const NurbsCurve& candidate : others) {
+            if (!candidate.is_valid()) continue;
+            if (candidate.degree() != curve.degree()) continue;
+            if (candidate.control_points().size() != curve.control_points().size()) continue;
+            const std::pair<double, double> candidate_domain = candidate.domain();
+            const Point3d candidate_first = candidate.eval(candidate_domain.first);
+            const Point3d candidate_last = candidate.eval(candidate_domain.second);
+            if (norm2(first - candidate_first) <= slack &&
+                norm2(last - candidate_last) <= slack) {
+              curve = candidate;
+              adopted = true;
+              break;
+            }
+            if (norm2(first - candidate_last) <= slack &&
+                norm2(last - candidate_first) <= slack) {
+              curve = candidate.reversed();
+              adopted = true;
+              break;
+            }
+          }
+          if (adopted) break;
+        }
+        continue;
+      }
+      // `curved_boolean_chain_curve` subdivides every chain chord in the face's
+      // own chart, so two closed copies follow different 3D curves between the
+      // shared chain samples: their control counts differ and the straight
+      // chart segments sag apart by the chord's curvature error. Match the
+      // whole closed curve geometrically with a relative slack; the
+      // complementary arc of a closed intersection bulges far enough apart to
+      // be rejected.
+      const auto curve_size = [](const NurbsCurve& curve) {
+        const std::vector<Point3d>& control = curve.control_points();
+        Point3d lo = control.front();
+        Point3d hi = control.front();
+        for (const Point3d& point : control) {
+          for (int axis = 0; axis < 3; ++axis) {
+            lo[axis] = std::min(lo[axis], point[axis]);
+            hi[axis] = std::max(hi[axis], point[axis]);
+          }
+        }
+        double diagonal = 0.0;
+        for (int axis = 0; axis < 3; ++axis) {
+          const double extent = hi[axis] - lo[axis];
+          diagonal += extent * extent;
+        }
+        return std::sqrt(diagonal);
+      };
+      const auto sample_count = [](const NurbsCurve& c) {
+        return std::max<std::size_t>(64u, std::min<std::size_t>(256u,
+                                                                 c.control_points().size()));
+      };
+      const auto symmetric_distance = [&](const NurbsCurve& a, const NurbsCurve& b) {
+        const std::vector<Point3d>& control = a.control_points();
+        const std::size_t n = sample_count(a);
+        double worst = 0.0;
+        for (std::size_t k = 0; k < n; ++k) {
+          const std::size_t index =
+              (k * (control.size() - 1u)) / std::max<std::size_t>(1u, n - 1u);
+          worst = std::max(worst, split_solid_curve_distance(b, control[index]));
+        }
+        return worst;
+      };
+      const double match_slack = std::max(64.0 * tolerance, 0.02 * curve_size(curve));
+      const NurbsCurve* best = nullptr;
+      bool best_reverse = false;
+      double best_distance = std::numeric_limits<double>::infinity();
       for (const std::vector<NurbsCurve>& others : source) {
         for (const NurbsCurve& candidate : others) {
           if (!candidate.is_valid()) continue;
-          if (candidate.degree() != curve.degree()) continue;
-          if (candidate.control_points().size() != curve.control_points().size()) continue;
           const std::pair<double, double> candidate_domain = candidate.domain();
           const Point3d candidate_first = candidate.eval(candidate_domain.first);
           const Point3d candidate_last = candidate.eval(candidate_domain.second);
-          if (norm2(first - candidate_first) <= slack && norm2(last - candidate_last) <= slack) {
-            curve = candidate;
-            adopted = true;
-            break;
-          }
-          if (norm2(first - candidate_last) <= slack && norm2(last - candidate_first) <= slack) {
-            curve = candidate.reversed();
-            adopted = true;
-            break;
-          }
+          // A closed chain has no distinguishable endpoints: match the two
+          // copies geometrically, with both curves starting at the same seam
+          // vertex. The orientation is decided by where a point just past the
+          // target's seam falls along the candidate.
+          if (norm2(candidate_first - candidate_last) > slack) continue;
+          if (norm2(first - candidate_first) > slack) continue;
+          const double distance =
+              std::max(symmetric_distance(curve, candidate), symmetric_distance(candidate, curve));
+          if (!(distance <= match_slack) || !(distance < best_distance)) continue;
+          const Point3d probe =
+              curve.eval(domain.first + 0.01 * (domain.second - domain.first));
+          const double fraction = split_solid_curve_fraction(candidate, probe);
+          best = &candidate;
+          best_reverse = fraction >= 0.5;
+          best_distance = distance;
         }
-        if (adopted) break;
+      }
+      if (best != nullptr) {
+        curve = best_reverse ? best->reversed() : *best;
       }
     }
   }
@@ -1720,7 +1802,8 @@ inline bool curved_boolean_chain_is_closed(const CurvedBooleanFaceInfo& face,
 
 inline Result<NurbsCurve> curved_boolean_chain_curve(const CurvedBooleanFaceInfo& face,
                                                      const std::vector<Point2d>& chain,
-                                                     double tolerance) {
+                                                     double tolerance,
+                                                     const CurvedBooleanFaceInfo* other = nullptr) {
   // The traced chain is a polyline through the SSI segments, whose chord error
   // is far above the cut tolerance. Subdividing each segment in the face's own
   // chart follows the face exactly (the chart is affine on the wall patches and
@@ -1728,7 +1811,9 @@ inline Result<NurbsCurve> curved_boolean_chain_curve(const CurvedBooleanFaceInfo
   // volume does not inherit the traced chord error.
   constexpr std::size_t kCutChainSubdivision = 32u;
   std::vector<Point3d> points;
+  std::vector<Point2d> point_uvs;
   points.reserve(chain.size() * kCutChainSubdivision);
+  point_uvs.reserve(chain.size() * kCutChainSubdivision);
   for (std::size_t i = 0; i < chain.size(); ++i) {
     const Point2d& from = chain[i];
     const Point2d& to = chain[(i + 1u) % chain.size()];
@@ -1747,6 +1832,35 @@ inline Result<NurbsCurve> curved_boolean_chain_curve(const CurvedBooleanFaceInfo
       const Point3d point = face_uv_eval(face.projection, clamped);
       if (!points.empty() && norm2(points.back() - point) <= tolerance) continue;
       points.push_back(point);
+      point_uvs.push_back(clamped);
+    }
+  }
+  if (other != nullptr) {
+    // The chart chord between two traced SSI samples follows this face, not the
+    // intersection curve: on two curved charts its sag is the trace chord error
+    // even though every vertex is exact on this surface. Refine the interior
+    // samples back onto both patches so the shared edge lies on the partner
+    // face within the cut tolerance as well (the boundary endpoints stay
+    // untouched because they are the exact crossings the loops are built on).
+    SsiPatch this_patch;
+    this_patch.surface = *face.surface;
+    this_patch.u = face.u;
+    this_patch.v = face.v;
+    SsiPatch other_patch;
+    other_patch.surface = *other->surface;
+    other_patch.u = other->u;
+    other_patch.v = other->v;
+    for (std::size_t index = 1; index + 1u < points.size(); ++index) {
+      const Result<Point2d> projected =
+          face_uv_project(other->projection, points[index], 0.0, false);
+      if (!projected.has_value()) continue;
+      const std::array<double, 4> seed{point_uvs[index][0], point_uvs[index][1],
+                                       projected.value()[0], projected.value()[1]};
+      const Result<SsiPoint> refined =
+          refine_ssi_point(this_patch, other_patch, seed, tolerance);
+      if (refined.has_value() && refined.value().residual <= tolerance) {
+        points[index] = refined.value().p;
+      }
     }
   }
   if (points.size() < 2) {
@@ -3219,25 +3333,21 @@ inline Result<CurvedBooleanResult> boolean_solid_curved(const Brep& a, SolidId a
           for (std::vector<Point2d>& piece : detail::curved_boolean_clip_pair(
                    face_a, chain, face_b, snap_circle, tolerance)) {
             const std::vector<Point2d> kept = piece;
-            if (std::holds_alternative<NurbsSurface>(*face_a.surface) &&
-                detail::curved_boolean_chain_is_closed(face_a, kept, tolerance)) {
-              record_failure();
-              return Error{Errc::unsupported,
-                           "boolean_solid_curved: closed NURBS cut chains are not supported yet",
-                           face_a.id.index(), 0u};
-            }
+            const bool closed = detail::curved_boolean_chain_is_closed(face_a, kept, tolerance);
             if (detail::curved_boolean_push_cut(cuts_a[ia], std::move(piece), tolerance)) {
               ++report.cuts;
-              // Only a NURBS operand needs the curve payload: the analytic
-              // operands keep their exact circle healing, which a degree-one
-              // chain would replace with a polyline. An open chain keeps the
-              // payload it always had (a NURBS call's open cuts need it); only a
-              // closed chain on an analytic face drops it.
-              if (nurbs_chains &&
-                  (std::holds_alternative<NurbsSurface>(*face_a.surface) ||
-                   !detail::curved_boolean_chain_is_closed(face_a, kept, tolerance))) {
+              // Only a NURBS operand needs the curve payload: analytic/analytic
+              // pairs keep their exact circle healing, which a degree-one chain
+              // would replace with a polyline. A closed chain on the analytic
+              // partner of a NURBS face needs the payload too: the two sides of
+              // the shared edge must carry the same closed curve so their seam
+              // vertices weld.
+              const bool this_nurbs = std::holds_alternative<NurbsSurface>(*face_a.surface);
+              const bool other_nurbs = std::holds_alternative<NurbsSurface>(*face_b.surface);
+              if (nurbs_chains && (!closed || this_nurbs || other_nurbs)) {
                 const Result<NurbsCurve> span =
-                    detail::curved_boolean_chain_curve(face_a, kept, tolerance);
+                    detail::curved_boolean_chain_curve(face_a, kept, tolerance,
+                                                       closed ? &face_b : nullptr);
                 if (!span.has_value()) {
                   record_failure();
                   return span.error();
@@ -3251,23 +3361,18 @@ inline Result<CurvedBooleanResult> boolean_solid_curved(const Brep& a, SolidId a
           for (std::vector<Point2d>& piece : detail::curved_boolean_clip_pair(
                    face_b, chain, face_a, snap_circle, tolerance)) {
             const std::vector<Point2d> kept = piece;
-            if (std::holds_alternative<NurbsSurface>(*face_b.surface) &&
-                detail::curved_boolean_chain_is_closed(face_b, kept, tolerance)) {
-              record_failure();
-              return Error{Errc::unsupported,
-                           "boolean_solid_curved: closed NURBS cut chains are not supported yet",
-                           face_b.id.index(), 0u};
-            }
+            const bool closed = detail::curved_boolean_chain_is_closed(face_b, kept, tolerance);
             if (detail::curved_boolean_push_cut(cuts_b[ib], std::move(piece), tolerance)) {
               ++report.cuts;
-              // A closed chain on an analytic face keeps the exact circle
-              // healing; an open chain of a NURBS call still gets the curve
-              // payload it always had.
-              if (nurbs_chains &&
-                  (std::holds_alternative<NurbsSurface>(*face_b.surface) ||
-                   !detail::curved_boolean_chain_is_closed(face_b, kept, tolerance))) {
+              // A closed chain on the analytic partner of a NURBS face carries
+              // the same payload as the NURBS side; analytic/analytic pairs keep
+              // their exact circle healing.
+              const bool this_nurbs = std::holds_alternative<NurbsSurface>(*face_b.surface);
+              const bool other_nurbs = std::holds_alternative<NurbsSurface>(*face_a.surface);
+              if (nurbs_chains && (!closed || this_nurbs || other_nurbs)) {
                 const Result<NurbsCurve> span =
-                    detail::curved_boolean_chain_curve(face_b, kept, tolerance);
+                    detail::curved_boolean_chain_curve(face_b, kept, tolerance,
+                                                       closed ? &face_a : nullptr);
                 if (!span.has_value()) {
                   record_failure();
                   return span.error();
@@ -3593,7 +3698,6 @@ inline Result<CurvedBooleanResult> boolean_solid_curved(const Brep& a, SolidId a
   for (CurvedBooleanCandidate& candidate : kept) {
     assembled_faces.push_back(std::move(candidate.face));
   }
-
   // A cone chart spans u = [0, 2*pi], and a seam-crossing cut can carry both
   // parameter copies of the same 3D point. Far from the origin the two
   // evaluations round to the same doubles; the duplicate then closes the ring

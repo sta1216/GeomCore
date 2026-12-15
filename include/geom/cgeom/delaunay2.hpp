@@ -168,57 +168,148 @@ inline std::vector<std::array<std::uint32_t, 3>> delaunay2(std::span<const Point
     }
   }
 
+  // Directed edge -> owning live triangle. The insertion below walks this map
+  // instead of scanning every triangle for every point: the scan was O(n^2)
+  // exact incircle tests, which a few thousand Steiner points turn into
+  // seconds of tessellation time per face. The walk and the cavity expansion
+  // visit only the triangles around the inserted point, so the total work is
+  // linear in the number of triangles the traversal actually touches.
+  const auto edge_key = [](std::uint32_t a, std::uint32_t b) {
+    return (static_cast<std::uint64_t>(a) << 32) | b;
+  };
+  std::unordered_map<std::uint64_t, std::uint32_t> owner;
+  owner.reserve(6 * p.size());
+  for (std::uint32_t t = 0; t < tris.size(); ++t) {
+    if (!tris[t].alive) continue;
+    for (int e = 0; e < 3; ++e) {
+      owner[edge_key(tris[t].v[e], tris[t].v[(e + 1) % 3])] = t;
+    }
+  }
+
   std::vector<bool> inserted(p.size(), false);
   for (std::uint32_t h : hull) inserted[h] = true;
 
   std::vector<std::uint32_t> bad;
-  std::unordered_map<std::uint64_t, std::uint32_t> edge;
+  std::vector<std::uint32_t> stack;
   std::vector<std::pair<std::uint32_t, std::uint32_t>> boundary;
+  std::vector<std::uint32_t> visit;
+  std::vector<std::uint32_t> bad_mark;
+  std::uint32_t stamp = 0;
+  std::uint32_t hint = 0;
 
   for (std::uint32_t i = 0; i < p.size(); ++i) {
     if (inserted[i]) continue;
+    if (visit.size() < tris.size()) {
+      visit.resize(tris.size(), 0);
+      bad_mark.resize(tris.size(), 0);
+    }
+    ++stamp;
+    if (stamp == 0) {
+      std::fill(visit.begin(), visit.end(), 0u);
+      std::fill(bad_mark.begin(), bad_mark.end(), 0u);
+      stamp = 1;
+    }
+
+    // Walk from the last insertion's triangle to a triangle containing p[i].
+    // Every uninserted point is strictly inside the convex hull (general
+    // position), so the walk cannot leave the triangulation.
+    std::uint32_t cur = hint;
+    bool located = false;
+    const std::size_t walk_cap = 4 * tris.size() + 16;
+    for (std::size_t step = 0; step <= walk_cap; ++step) {
+      const Tri& T = tris[cur];
+      if (!T.alive) break;
+      int outside = -1;
+      for (int e = 0; e < 3; ++e) {
+        const std::uint32_t a = T.v[e];
+        const std::uint32_t b = T.v[(e + 1) % 3];
+        if (sign_orient2d(p[a][0], p[a][1], p[b][0], p[b][1], p[i][0], p[i][1]) < 0) {
+          outside = e;
+          break;
+        }
+      }
+      if (outside < 0) {
+        located = true;
+        break;
+      }
+      const auto it = owner.find(edge_key(T.v[(outside + 1) % 3], T.v[outside]));
+      if (it == owner.end() || !tris[it->second].alive) break;
+      cur = it->second;
+    }
+
     bad.clear();
-    for (std::uint32_t t = 0; t < tris.size(); ++t) {
-      if (!tris[t].alive) continue;
+    boundary.clear();
+    const auto consider = [&](std::uint32_t t) {
+      if (!tris[t].alive || visit[t] == stamp) return;
+      visit[t] = stamp;
       const Tri& T = tris[t];
       const int s = sign_incircle(p[T.v[0]][0], p[T.v[0]][1], p[T.v[1]][0], p[T.v[1]][1],
                                   p[T.v[2]][0], p[T.v[2]][1], p[i][0], p[i][1]);
-      if (s > 0) bad.push_back(t);
+      if (s > 0) {
+        bad.push_back(t);
+        bad_mark[t] = stamp;
+        stack.push_back(t);
+      }
 #if !defined(NDEBUG)
       if (s == 0) {
-        // General-position precondition violated: the point lies exactly on the
-        // triangle's circumcircle, so the insertion order would matter.
+        // General-position precondition violated: the point lies exactly on
+        // the triangle's circumcircle, so the insertion order would matter.
         assert(false && "delaunay2: cocircular input is outside the M1 contract");
       }
 #endif
+    };
+
+    stack.clear();
+    if (located) {
+      consider(cur);
+      while (!stack.empty()) {
+        const std::uint32_t t = stack.back();
+        stack.pop_back();
+        const Tri& T = tris[t];
+        for (int e = 0; e < 3; ++e) {
+          const auto it = owner.find(edge_key(T.v[(e + 1) % 3], T.v[e]));
+          if (it != owner.end()) consider(it->second);
+        }
+      }
+    } else {
+      // Defensive fallback: the walk should always find a containing triangle,
+      // but an unexpected miss must not produce a partial triangulation.
+      for (std::uint32_t t = 0; t < tris.size(); ++t) consider(t);
     }
     assert(!bad.empty() && "delaunay2: interior point not covered by the triangulation");
 
-    // Directed boundary edges: an edge of a bad triangle without its reverse.
-    edge.clear();
-    boundary.clear();
-    for (std::uint32_t t : bad) {
+    // Boundary edges of the cavity: a directed edge of a bad triangle whose
+    // reverse is not owned by another bad triangle.
+    for (const std::uint32_t t : bad) {
       const Tri& T = tris[t];
       for (int e = 0; e < 3; ++e) {
-        const std::uint64_t key =
-            (static_cast<std::uint64_t>(T.v[e]) << 32) | T.v[(e + 1) % 3];
-        ++edge[key];
+        const std::uint32_t a = T.v[e];
+        const std::uint32_t b = T.v[(e + 1) % 3];
+        const auto it = owner.find(edge_key(b, a));
+        if (it == owner.end() || bad_mark[it->second] != stamp) {
+          boundary.emplace_back(a, b);
+        }
       }
-    }
-    for (const auto& entry : edge) {
-      const std::uint32_t a = static_cast<std::uint32_t>(entry.first >> 32);
-      const std::uint32_t b = static_cast<std::uint32_t>(entry.first & 0xFFFFFFFFull);
-      const std::uint64_t reverse = (static_cast<std::uint64_t>(b) << 32) | a;
-      if (edge.find(reverse) == edge.end()) boundary.emplace_back(a, b);
     }
     // Deterministic triangle creation order (the output is sorted anyway).
     std::sort(boundary.begin(), boundary.end());
 
-    for (std::uint32_t t : bad) tris[t].alive = false;
+    for (const std::uint32_t t : bad) {
+      const Tri& T = tris[t];
+      for (int e = 0; e < 3; ++e) {
+        owner.erase(edge_key(T.v[e], T.v[(e + 1) % 3]));
+      }
+      tris[t].alive = false;
+    }
     for (const auto& [a, b] : boundary) {
       Tri t{{a, b, i}, true};
       make_ccw(t);
+      const std::uint32_t index = static_cast<std::uint32_t>(tris.size());
       tris.push_back(t);
+      for (int e = 0; e < 3; ++e) {
+        owner[edge_key(tris[index].v[e], tris[index].v[(e + 1) % 3])] = index;
+      }
+      hint = index;
     }
   }
 

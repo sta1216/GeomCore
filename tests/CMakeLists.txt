@@ -123,6 +123,7 @@ set(GEOM_TEST_SOURCES
   unit/boolean_nurbs_cylinder_test.cpp
   unit/boolean_nurbs_cone_test.cpp
 unit/boolean_nurbs_closed_chain_test.cpp
+  unit/boolean_nurbs_closed_nurbs_chain_test.cpp
   unit/nurbs_edge_solid_test.cpp
   unit/nurbs_profile_prism_test.cpp
   unit/curved_section_closed_test.cpp
