@@ -3415,6 +3415,16 @@ inline Result<CurvedBooleanResult> boolean_solid_curved(const Brep& a, SolidId a
                      const std::vector<std::vector<CircleCurve3>>& circles,
                      const std::vector<std::vector<NurbsCurve>>& cut_curves, const TriMesh& other,
                      bool from_a) -> Result<void> {
+    // The operand's faces carry boundary pcurves sampled when it was built, at
+    // the tolerance its B-rep records. This cut's tolerance does not refine
+    // that stored sampling, so it is the floor under the strict healing window.
+    // The donor operand stays out of it: its straight seam payloads are exact,
+    // and its own faces are harvested separately with its own tolerance.
+    double input_tolerance = 0.0;
+    for (const SolidId solid_id : brep.solid_ids()) {
+      const double recorded = brep.solid(solid_id).tol;
+      if (std::isfinite(recorded) && recorded > input_tolerance) input_tolerance = recorded;
+    }
     for (std::size_t index = 0; index < infos.size(); ++index) {
       const detail::CurvedBooleanFaceInfo& info = infos[index];
       // A whole-cone operand's base rim is the seam-only chart's synthetic
@@ -3499,7 +3509,8 @@ inline Result<CurvedBooleanResult> boolean_solid_curved(const Brep& a, SolidId a
         if (fragment.loops.empty()) continue;
         ++report.fragments;
         const Result<void> healed_curves =
-            detail::split_solid_heal_fragment_curves(fragment, heal_curves, weld);
+            detail::split_solid_heal_fragment_curves(fragment, heal_curves, weld,
+                                                     input_tolerance);
         if (!healed_curves.has_value()) {
           record_failure();
           return healed_curves.error();

@@ -674,9 +674,17 @@ inline std::vector<std::optional<NurbsCurve>> split_solid_reversed_curve_spans(
 // curve that the segment from point i to point (i+1)%size follows, reversed
 // when the loop walks the run backwards, so both faces of a shared edge carry
 // the same curve.
+//
+// `tolerance` is the welding tolerance of this cut. `input_tolerance` is the
+// tolerance the operand's own B-rep records for its stored boundary: a boolean
+// tolerance finer than that cannot make the existing pcurve samples more
+// accurate, so the strict partial-run window is never tighter than the fidelity
+// the input itself guarantees. It defaults to zero, leaving callers that do not
+// carry an input B-rep metrology on the welding-derived window alone.
 inline Result<void> split_solid_heal_fragment_curves(CurvedFragment& fragment,
                                                      const std::vector<NurbsCurve>& curves,
-                                                     double tolerance) {
+                                                     double tolerance,
+                                                     double input_tolerance = 0.0) {
   if (curves.empty()) return Result<void>{};
   if (fragment.loops_uv.size() != fragment.loops.size()) return Result<void>{};
   if (fragment.curve_spans.size() != fragment.loops.size()) {
@@ -688,7 +696,11 @@ inline Result<void> split_solid_heal_fragment_curves(CurvedFragment& fragment,
   // carrier (they come from a pcurve sample or a cut-chain polyline), and using
   // the welding slack to find runs would let one straight boundary swallow the
   // neighbouring arc's first chords.
-  const double curve_slack = std::max(tolerance / 16.0, 1e-12);
+  // The operand's recorded tolerance is the floor: its own sampled boundary
+  // deviates from its carrier by up to that much, whatever boolean tolerance
+  // the caller asked for.
+  const double curve_slack =
+      std::max({tolerance / 16.0, input_tolerance, 1e-12});
   for (const NurbsCurve& source : curves) {
     if (!source.is_valid()) continue;
     const std::pair<double, double> domain = source.domain();

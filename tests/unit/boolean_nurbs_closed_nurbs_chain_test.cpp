@@ -83,10 +83,10 @@ geom::Brep radial_cylinder() {
 }
 
 geom::Result<Brep> boolean(const geom::Brep& a, const geom::Brep& b,
-                           geom::SolidBooleanOp op) {
+                           geom::SolidBooleanOp op, double tolerance = kTolerance) {
   const geom::Result<geom::CurvedBooleanResult> result = geom::boolean_solid_curved(
       a, a.solid_ids().front(), b, b.solid_ids().front(), op,
-      geom::CurvedBooleanOptions{kTolerance});
+      geom::CurvedBooleanOptions{tolerance});
   if (!result.has_value()) return result.error();
   return std::move(result.value().brep);
 }
@@ -322,6 +322,66 @@ TEST_CASE("a box slab trims NURBS boundary runs and heals the survivors") {
     for (const auto& operation : operations) {
       CAPTURE(operation.name);
       const auto result = boolean(prism, box, operation.op);
+      REQUIRE_MESSAGE(result.has_value(),
+                      operation.name << ": " << result.error().message);
+      const Brep& brep = result.value();
+      CHECK(brep.face_count() == operation.faces);
+      CHECK(brep.edge_count() == operation.edges);
+      const geom::ValidationReport valid = geom::validate_topology(brep);
+      CHECK_MESSAGE(valid.ok(), operation.name << ": topology is not valid");
+      double expected = box_spec.intersection_volume;
+      if (operation.op == geom::SolidBooleanOp::difference) {
+        expected = prism_volume - box_spec.intersection_volume;
+      } else if (operation.op == geom::SolidBooleanOp::union_) {
+        expected = prism_volume + box_spec.box_volume - box_spec.intersection_volume;
+      }
+      CHECK(relative_gap(volume_of(brep), expected) <= kPartialRunVolumeGap);
+      check_watertight(operation.name, brep);
+    }
+  }
+}
+
+// M4k: the same slab cuts at boolean tolerance 1e-7. The operand prism is still
+// sampled and snapped at 1e-5; asking the boolean for a finer tolerance must
+// not shrink the partial-run healing window below the fidelity of the input
+// B-rep, or the trimmed wall arcs are left as chords and the assembler refuses
+// the result with a self-touch.
+TEST_CASE("a fine boolean tolerance heals NURBS slab runs sampled at the operand tolerance") {
+  constexpr double kFineBooleanTolerance = 1e-7;
+  const Brep prism = section_prism();
+  const double sqrt_three_over_two = std::sqrt(3.0) * 0.5;
+  const struct {
+    const char* name;
+    geom::Point3d low;
+    geom::Point3d high;
+    double box_volume;
+    double intersection_volume;
+  } boxes[] = {
+      {"x0_slab", geom::Point3d{0.0, -0.5, -1.0}, geom::Point3d{2.0, 0.5, 3.0}, 8.0,
+       sqrt_three_over_two + std::numbers::pi / 3.0},
+      {"through_knot", geom::Point3d{0.5, -0.5, -1.0}, geom::Point3d{2.0, 0.5, 3.0}, 6.0,
+       sqrt_three_over_two + std::numbers::pi / 3.0 - 1.0},
+  };
+  const struct {
+    const char* name;
+    geom::SolidBooleanOp op;
+    std::size_t faces;
+    std::size_t edges;
+  } operations[] = {
+      {"difference", geom::SolidBooleanOp::difference, 9u, 21u},
+      {"intersection", geom::SolidBooleanOp::intersection, 7u, 15u},
+      {"union", geom::SolidBooleanOp::union_, 13u, 33u},
+  };
+  for (const auto& box_spec : boxes) {
+    CAPTURE(box_spec.name);
+    const auto box_result = geom::make_box(box_spec.low, box_spec.high, 1e-9);
+    REQUIRE(box_result.has_value());
+    const Brep& box = box_result.value();
+    const double prism_volume = 2.0 * std::numbers::pi;
+    for (const auto& operation : operations) {
+      CAPTURE(operation.name);
+      CAPTURE(kFineBooleanTolerance);
+      const auto result = boolean(prism, box, operation.op, kFineBooleanTolerance);
       REQUIRE_MESSAGE(result.has_value(),
                       operation.name << ": " << result.error().message);
       const Brep& brep = result.value();
