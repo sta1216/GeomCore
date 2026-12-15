@@ -641,6 +641,24 @@ inline bool trim_face_uv_on_ring(const std::vector<std::vector<Point2d>>& loops,
   return false;
 }
 
+// True when every vertex of `chain` and every segment midpoint lies on the face
+// boundary within `tolerance`. Such a chain runs along existing boundary edges
+// and adds no split; the arrangement would otherwise shave a sliver off the
+// loop where the two nearly coincide.
+inline bool trim_face_chain_on_boundary(const std::vector<std::vector<Point2d>>& loops,
+                                        std::span<const Point2d> chain,
+                                        double tolerance) noexcept {
+  for (std::size_t i = 0; i < chain.size(); ++i) {
+    if (!trim_face_uv_on_ring(loops, chain[i], tolerance)) return false;
+    if (i + 1 < chain.size()) {
+      const Point2d midpoint{0.5 * (chain[i][0] + chain[i + 1][0]),
+                             0.5 * (chain[i][1] + chain[i + 1][1])};
+      if (!trim_face_uv_on_ring(loops, midpoint, tolerance)) return false;
+    }
+  }
+  return true;
+}
+
 // True when the uv point is on the face: on a ring counts as inside, otherwise
 // the ring parity decides (a hole ring flips it back to outside).
 inline bool trim_face_uv_inside(const std::vector<std::vector<Point2d>>& loops,
@@ -2222,6 +2240,7 @@ inline Result<std::vector<CurvedFragment>> split_face_curved(
                  face.index(), 0u};
   }
   const double snap_radius = std::max(tolerance, 1e-12 * extent);
+  const double arrangement_merge = std::min(snap_radius, 1e-9 * extent);
   // Junction radius for corners where two cuts meet. The intersector traces
   // every cut over the face's parameter patch and stops where the patch ends,
   // so a trace can stop short of (or run past) the crossing with another cut by
@@ -2432,6 +2451,27 @@ inline Result<std::vector<CurvedFragment>> split_face_curved(
                    "split_face_curved: cut collapses to a point", face.index(),
                    static_cast<std::uint32_t>(c)};
     }
+  }
+  // A cut that runs along the face boundary adds no split: the arrangement
+  // sees two nearly coincident copies and shaves a sliver off the loop
+  // instead. The intersector emits such chains when the cutter passes through
+  // an existing seam edge (the NURBS patches of a prism share a vertical seam
+  // the box face crosses). Drop a chain whose vertices and segment midpoints
+  // all lie within the snap radius of the loops; a genuine chord across the
+  // face has a midpoint well away from the boundary and stays.
+  {
+    std::vector<std::vector<Point2d>> kept;
+    std::vector<char> kept_closed;
+    kept.reserve(cut_points.size());
+    kept_closed.reserve(cut_points.size());
+    for (std::size_t c = 0; c < cut_points.size(); ++c) {
+      const std::vector<Point2d>& chain = cut_points[c];
+      if (detail::trim_face_chain_on_boundary(loops, chain, snap_radius)) continue;
+      kept.push_back(chain);
+      kept_closed.push_back(cut_closed[c]);
+    }
+    cut_points.swap(kept);
+    cut_closed.swap(kept_closed);
   }
 
   // Exact arc junctions. A cut segment that meets a boundary arc is split at
@@ -3035,7 +3075,6 @@ inline Result<std::vector<CurvedFragment>> split_face_curved(
   // endpoint welds use keeps one node per point, so a chain cannot dangle.
   // Only the splitter's own rounding is merged (far below `tolerance`, so a
   // genuinely tiny island stays a distinct node).
-  const double arrangement_merge = std::min(snap_radius, 1e-9 * extent);
   const Arrangement2 arrangement = Arrangement2::build(segments, arrangement_merge);
 
   // Every bounded cycle is a candidate fragment boundary. A cycle is material
@@ -3313,6 +3352,56 @@ inline Result<std::vector<CurvedFragment>> split_face_curved(
     }
   }
   return fragments;
+}
+
+// Reports which cuts in `cuts` run entirely along the face boundary, using the
+// same uv loops and snap radius as split_face_curved. The boolean driver calls
+// this before splitting so a dropped chain's curve payload can leave the
+// fragment healing list with it; otherwise healing would attach that cut curve
+// to the unchanged boundary edge.
+inline Result<std::vector<char>> trim_face_boundary_cut_mask(
+    const Brep& brep, FaceId face, std::span<const FaceCut> cuts,
+    double tolerance) {
+  std::vector<char> mask(cuts.size(), 0);
+  const Result<std::vector<FaceUvLoop>> loops_result =
+      face_loops_uv(brep, face, tolerance);
+  if (!loops_result) return loops_result.error();
+  const std::vector<FaceUvLoop>& uv_loops = loops_result.value();
+  if (uv_loops.empty()) return mask;
+  std::vector<std::vector<Point2d>> loops;
+  loops.reserve(uv_loops.size());
+  double min_u = 0.0;
+  double max_u = 0.0;
+  double min_v = 0.0;
+  double max_v = 0.0;
+  bool have_extent = false;
+  for (const FaceUvLoop& loop : uv_loops) {
+    if (loop.points.empty()) continue;
+    loops.push_back(loop.points);
+    for (const Point2d& point : loop.points) {
+      if (!have_extent) {
+        min_u = max_u = point[0];
+        min_v = max_v = point[1];
+        have_extent = true;
+      } else {
+        min_u = std::min(min_u, point[0]);
+        max_u = std::max(max_u, point[0]);
+        min_v = std::min(min_v, point[1]);
+        max_v = std::max(max_v, point[1]);
+      }
+    }
+  }
+  const double extent = std::hypot(max_u - min_u, max_v - min_v);
+  if (!std::isfinite(extent) || !(extent > 0.0)) return mask;
+  const double snap_radius = std::max(tolerance, 1e-12 * extent);
+  for (std::size_t c = 0; c < cuts.size(); ++c) {
+    const std::vector<Point2d>& chain = cuts[c].uv;
+    if (chain.size() < 2) continue;
+    if (detail::trim_face_chain_on_boundary(loops, chain, snap_radius)) {
+      mask[c] = 1;
+    }
+  }
+  return mask;
 }
 
 }  // namespace v1
