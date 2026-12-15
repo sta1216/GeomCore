@@ -41,6 +41,8 @@
 #include <geom/core/error.hpp>
 #include <geom/core/result.hpp>
 #include <geom/curves/analytic_curve.hpp>
+#include <geom/curves/nurbs_curve_segment.hpp>
+#include <geom/curves/nurbs_distance.hpp>
 #include <geom/surfaces/analytic.hpp>
 #include <geom/surfaces/plane.hpp>
 
@@ -374,7 +376,9 @@ inline Result<void> split_solid_heal_fragment(CurvedFragment& fragment,
 // polygon is the curve and the nearest segment gives the distance exactly. A
 // degree-2 or higher curve (a section edge the fragment keeps) is projected
 // numerically: sample the domain, then refine around the best sample.
-inline double split_solid_curve_distance(const NurbsCurve& curve, const Point3d& point) {
+inline double split_solid_curve_distance(
+    const NurbsCurve& curve, const Point3d& point,
+    double limit = std::numeric_limits<double>::infinity()) {
   const std::vector<Point3d>& controls = curve.control_points();
   if (!curve.is_valid() || controls.empty()) return std::numeric_limits<double>::infinity();
   if (curve.degree() == 1) {
@@ -402,22 +406,30 @@ inline double split_solid_curve_distance(const NurbsCurve& curve, const Point3d&
                              (domain.second - domain.first) *
                                  (static_cast<double>(i) / static_cast<double>(kCoarseSamples));
     const double distance = norm2(point - curve.eval(parameter));
+    if (std::isfinite(limit) && distance <= limit) return distance;
     if (distance < best_distance) {
       best_distance = distance;
       best_parameter = parameter;
     }
   }
   double step = (domain.second - domain.first) / static_cast<double>(kCoarseSamples);
-  for (int round = 0; round < 8; ++round) {
+  // The healing checks below compare this distance with a tight on-curve
+  // tolerance (a fraction of the boolean tolerance), so the coarse sample grid
+  // alone is not accurate enough: eight halvings still leave a few 1e-5 of
+  // parameter distance, which reads as a real off-curve point once the welding
+  // slack is no longer used for membership.
+  for (int round = 0; round < 24; ++round) {
     step *= 0.5;
     const double left = std::max(domain.first, best_parameter - step);
     const double right = std::min(domain.second, best_parameter + step);
     const double left_distance = norm2(point - curve.eval(left));
+    if (std::isfinite(limit) && left_distance <= limit) return left_distance;
     if (left_distance < best_distance) {
       best_distance = left_distance;
       best_parameter = left;
     }
     const double right_distance = norm2(point - curve.eval(right));
+    if (std::isfinite(limit) && right_distance <= limit) return right_distance;
     if (right_distance < best_distance) {
       best_distance = right_distance;
       best_parameter = right;
@@ -654,12 +666,14 @@ inline std::vector<std::optional<NurbsCurve>> split_solid_reversed_curve_spans(
 
 // Collapses every run of a fragment loop that lies on one of `curves` into two
 // endpoints plus an exact curve span, exactly as `split_solid_heal_fragment`
-// collapses a run on a circle. A run that does not cover the whole curve is left
-// alone: the driver passes one curve per cut chain (and the face's own NURBS
-// edges), so a partial match means the loop was trimmed inside the curve and the
-// polyline has to stay. The payload stored for segment `i` is the curve that the
-// segment from point i to point (i+1)%size follows, reversed when the loop walks
-// the run backwards, so both faces of a shared edge carry the same curve.
+// collapses a run on a circle. A run that does not cover the whole curve is
+// still collapsed, but to the exact subcurve between its two corners: a plane
+// can trim a face's dense NURBS boundary arc inside the arc, and leaving that
+// run as thousands of chords would keep the two sides of the cut edge from
+// agreeing on the shared boundary. The payload stored for segment `i` is the
+// curve that the segment from point i to point (i+1)%size follows, reversed
+// when the loop walks the run backwards, so both faces of a shared edge carry
+// the same curve.
 inline Result<void> split_solid_heal_fragment_curves(CurvedFragment& fragment,
                                                      const std::vector<NurbsCurve>& curves,
                                                      double tolerance) {
@@ -669,6 +683,12 @@ inline Result<void> split_solid_heal_fragment_curves(CurvedFragment& fragment,
     fragment.curve_spans.resize(fragment.loops.size());
   }
   const double slack = std::max(8.0 * tolerance, 1e-12);
+  // `slack` absorbs the corner displacement left by welding two trimmed
+  // boundaries together. A segment's interior points are much closer to their
+  // carrier (they come from a pcurve sample or a cut-chain polyline), and using
+  // the welding slack to find runs would let one straight boundary swallow the
+  // neighbouring arc's first chords.
+  const double curve_slack = std::max(tolerance / 16.0, 1e-12);
   for (const NurbsCurve& source : curves) {
     if (!source.is_valid()) continue;
     const std::pair<double, double> domain = source.domain();
@@ -678,6 +698,46 @@ inline Result<void> split_solid_heal_fragment_curves(CurvedFragment& fragment,
       split_solid_heal_closed_curve(fragment, source, tolerance);
       continue;
     }
+    // A cheap convex-hull box rejects points far from the curve before the
+    // numerical distance query, which otherwise samples the whole domain for
+    // every point of a dense loop.
+    std::array<double, 3> box_low{std::numeric_limits<double>::infinity(),
+                                  std::numeric_limits<double>::infinity(),
+                                  std::numeric_limits<double>::infinity()};
+    std::array<double, 3> box_high{-std::numeric_limits<double>::infinity(),
+                                   -std::numeric_limits<double>::infinity(),
+                                   -std::numeric_limits<double>::infinity()};
+    for (const Point3d& control : source.control_points()) {
+      for (int axis = 0; axis < 3; ++axis) {
+        box_low[axis] = std::min(box_low[axis], control[axis]);
+        box_high[axis] = std::max(box_high[axis], control[axis]);
+      }
+    }
+    const auto in_box = [&](const Point3d& point) {
+      for (int axis = 0; axis < 3; ++axis) {
+        if (point[axis] < box_low[axis] - curve_slack ||
+            point[axis] > box_high[axis] + curve_slack) {
+          return false;
+        }
+      }
+      return true;
+    };
+    const auto on_source = [&](const Point3d& point) {
+      return in_box(point) &&
+             split_solid_curve_distance(source, point, curve_slack) <= curve_slack;
+    };
+    const auto parameter_at = [&](const Point3d& point) -> std::optional<double> {
+      if (norm2(point - first) <= slack) return domain.first;
+      if (norm2(point - last) <= slack) return domain.second;
+      if (source.degree() == 1) {
+        const double fraction = split_solid_curve_fraction(source, point);
+        return domain.first + fraction * (domain.second - domain.first);
+      }
+      const Result<double> parameter =
+          nurbs_curve_nearest_point(source, point, domain.first, domain.second, 1.0, 1e-12);
+      if (!parameter.has_value()) return std::nullopt;
+      return parameter.value();
+    };
     for (std::size_t l = 0; l < fragment.loops.size(); ++l) {
       std::vector<Point3d>& points = fragment.loops[l];
       std::vector<Point2d>& uv = fragment.loops_uv[l];
@@ -685,16 +745,23 @@ inline Result<void> split_solid_heal_fragment_curves(CurvedFragment& fragment,
       if (count < 4 || uv.size() != count) continue;
       std::vector<std::optional<NurbsCurve>> spans = fragment.curve_spans[l];
       if (spans.size() != count) spans.assign(count, std::nullopt);
-      const std::vector<std::optional<CurvedArcSpan>>& arcs =
-          l < fragment.arc_spans.size() ? fragment.arc_spans[l]
-                                        : std::vector<std::optional<CurvedArcSpan>>{};
+      std::vector<std::optional<CurvedArcSpan>> arcs;
+      if (l < fragment.arc_spans.size() && fragment.arc_spans[l].size() == count) {
+        arcs = fragment.arc_spans[l];
+      }
       bool healed = false;
+      // Phase 1: collapse a run that covers the whole curve using the welding
+      // slack. Cut chains sample a curved intersection coarsely (one corner per
+      // chain segment), so their chord midpoints are not near the interpolated
+      // curve; the strict midpoint test below would reject them. A whole-curve
+      // run is unambiguous and keeps the original corner-snapping behavior.
       for (std::size_t i = 0; i < count && !healed; ++i) {
         if (spans[i].has_value()) continue;
         if (i < arcs.size() && arcs[i].has_value()) continue;
-        // The loop may walk the chain forwards or backwards; the payload is the
-        // curve that the collapsed segment follows, so the run's own direction
-        // decides whether the stored span is `source` or `source.reversed()`.
+        // The loop may walk the chain forwards or backwards; the payload is
+        // the curve that the collapsed segment follows, so the run's own
+        // direction decides whether the stored span is `source` or
+        // `source.reversed()`.
         const bool starts_at_first = norm2(points[i] - first) <= slack;
         if (!starts_at_first && norm2(points[i] - last) > slack) continue;
         const std::size_t next_forward = (i + 1) % count;
@@ -717,8 +784,9 @@ inline Result<void> split_solid_heal_fragment_curves(CurvedFragment& fragment,
         while (steps + 2 < count) {
           const std::size_t next = advance(j);
           if (spans[next].has_value() || (next < arcs.size() && arcs[next].has_value())) {
-            // The run may end on a point that already belongs to the next curve's
-            // span (the shared corner); accept it when it is the expected end.
+            // The run may end on a point that already belongs to the next
+            // curve's span (the shared corner); accept it when it is the
+            // expected end.
             if (norm2(points[next] - expected_end) <= slack) {
               j = next;
               ++steps;
@@ -736,9 +804,7 @@ inline Result<void> split_solid_heal_fragment_curves(CurvedFragment& fragment,
           ++steps;
         }
         if (steps == 0) continue;
-        if (norm2(points[j] - expected_end) > slack) {
-          continue;
-        }
+        if (norm2(points[j] - expected_end) > slack) continue;
         const std::size_t keep = count - steps + 1;
         std::vector<Point3d> kept_points(keep);
         std::vector<Point2d> kept_uv(keep);
@@ -746,10 +812,10 @@ inline Result<void> split_solid_heal_fragment_curves(CurvedFragment& fragment,
         std::vector<std::optional<CurvedArcSpan>> kept_arcs;
         if (arcs.size() == count) kept_arcs.assign(keep, std::nullopt);
         // Collapse the run in the ring's own order. A ring that walks the chain
-        // backwards enters the run at its last curve end and leaves at the first,
-        // so the run's ring-order start is `j` (the far end of the walk), not `i`:
-        // rebuilding from `i` would reverse the ring and rotate the payload onto
-        // the wrong segments.
+        // backwards enters the run at its last curve end and leaves at the
+        // first, so the run's ring-order start is `j` (the far end of the
+        // walk), not `i`: rebuilding from `i` would reverse the ring and rotate
+        // the payload onto the wrong segments.
         const std::size_t a = direction > 0 ? i : j;
         const std::size_t b = direction > 0 ? j : i;
         const bool a_is_first = norm2(points[a] - first) <= slack;
@@ -760,6 +826,90 @@ inline Result<void> split_solid_heal_fragment_curves(CurvedFragment& fragment,
         kept_points[1] = a_is_first ? last : first;
         kept_uv[1] = uv[b];
         kept_spans[0] = a_is_first ? source : source.reversed();
+        if (!kept_arcs.empty()) kept_arcs[0] = arcs[a];
+        for (std::size_t m = 1; m < keep; ++m) {
+          const std::size_t tail = (b + (m - 1)) % count;
+          if (m >= 2) {
+            kept_points[m] = points[tail];
+            kept_uv[m] = uv[tail];
+          }
+          kept_spans[m] = spans[tail];
+          if (!kept_arcs.empty()) kept_arcs[m] = arcs[tail];
+        }
+        points = std::move(kept_points);
+        uv = std::move(kept_uv);
+        spans = std::move(kept_spans);
+        if (!kept_arcs.empty()) fragment.arc_spans[l] = std::move(kept_arcs);
+        fragment.curve_spans[l] = spans;
+        healed = true;
+      }
+      if (healed) continue;
+      std::vector<char> on_curve(count, 0);
+      for (std::size_t i = 0; i < count; ++i) {
+        on_curve[i] = on_source(points[i]) ? 1 : 0;
+      }
+      // A segment belongs to the run only when its chord actually follows the
+      // curve (the midpoint is on it too). This rejects a straight boundary
+      // chord whose two ends merely happen to lie on the same curved edge.
+      std::vector<char> segment_on_curve(count, 0);
+      for (std::size_t i = 0; i < count; ++i) {
+        if (spans[i].has_value()) continue;
+        if (i < arcs.size() && arcs[i].has_value()) continue;
+        const std::size_t next = (i + 1) % count;
+        if (!on_curve[i] || !on_curve[next]) continue;
+        const Point3d midpoint = points[i] + (points[next] - points[i]) * 0.5;
+        if (!on_source(midpoint)) continue;
+        segment_on_curve[i] = 1;
+      }
+      for (std::size_t start = 0; start < count && !healed; ++start) {
+        if (!segment_on_curve[start]) continue;
+        // Recover one maximal cyclic run starting at this segment.
+        const std::size_t preceding = (start + count - 1) % count;
+        if (segment_on_curve[preceding]) continue;
+        std::size_t steps = 0;
+        std::size_t cursor = start;
+        while (steps < count && segment_on_curve[cursor]) {
+          ++steps;
+          cursor = (cursor + 1) % count;
+        }
+        if (steps >= count || steps + 2 > count) continue;
+        const std::size_t a = start;
+        const std::size_t b = (start + steps) % count;
+        // The loop may walk the chain forwards or backwards; the payload is
+        // the curve that the collapsed segment follows, so the run's own
+        // direction decides the stored span's orientation.
+        const bool a_first = norm2(points[a] - first) <= slack;
+        const bool a_last = norm2(points[a] - last) <= slack;
+        const bool b_first = norm2(points[b] - first) <= slack;
+        const bool b_last = norm2(points[b] - last) <= slack;
+        std::optional<NurbsCurve> payload;
+        if ((a_first && b_last) || (a_last && b_first)) {
+          payload = a_first ? source : source.reversed();
+        } else {
+          const std::optional<double> a_parameter = parameter_at(points[a]);
+          const std::optional<double> b_parameter = parameter_at(points[b]);
+          if (!a_parameter.has_value() || !b_parameter.has_value()) continue;
+          const double low = std::min(*a_parameter, *b_parameter);
+          const double high = std::max(*a_parameter, *b_parameter);
+          if (!(high - low > 0.0)) continue;
+          const Result<NurbsCurve> segment = nurbs_curve_segment(source, low, high);
+          if (!segment.has_value()) continue;
+          payload = *a_parameter <= *b_parameter ? segment.value() : segment.value().reversed();
+        }
+        if (!payload.has_value() || !payload->is_valid()) continue;
+        const std::size_t keep = count - steps + 1;
+        std::vector<Point3d> kept_points(keep);
+        std::vector<Point2d> kept_uv(keep);
+        std::vector<std::optional<NurbsCurve>> kept_spans(keep);
+        std::vector<std::optional<CurvedArcSpan>> kept_arcs;
+        if (arcs.size() == count) kept_arcs.assign(keep, std::nullopt);
+        // Snap the collapsed endpoints onto the payload so both faces of the
+        // shared edge carry the same corner points.
+        kept_points[0] = payload->eval(payload->domain().first);
+        kept_uv[0] = uv[a];
+        kept_points[1] = payload->eval(payload->domain().second);
+        kept_uv[1] = uv[b];
+        kept_spans[0] = std::move(*payload);
         if (!kept_arcs.empty()) kept_arcs[0] = arcs[a];
         for (std::size_t m = 1; m < keep; ++m) {
           const std::size_t tail = (b + (m - 1)) % count;
