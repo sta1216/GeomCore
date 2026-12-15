@@ -280,6 +280,28 @@ inline bool assemble_curved_curve_closed(const NurbsCurve& curve, double toleran
          std::max(8.0 * tolerance, 1e-12);
 }
 
+// A degree-one NURBS with two control points is exactly the straight segment
+// between its endpoints. One face of a shared straight edge may carry that
+// payload while the other describes the same edge as a plain chord, so the
+// compatibility check treats the two representations as the same geometry.
+inline bool assemble_curved_straight_payload(const NurbsCurve& curve, const Point3d& start,
+                                             const Point3d& end, double tolerance) noexcept {
+  if (!curve.is_valid() || curve.degree() != 1 || curve.control_points().size() != 2u) {
+    return false;
+  }
+  const std::pair<double, double> domain = curve.domain();
+  const Point3d first = curve.eval(domain.first);
+  const Point3d last = curve.eval(domain.second);
+  const double slack = std::max(8.0 * tolerance, 1e-12);
+  const bool forward =
+      assemble_curved_distance(first, start) <= slack &&
+      assemble_curved_distance(last, end) <= slack;
+  const bool backward =
+      assemble_curved_distance(first, end) <= slack &&
+      assemble_curved_distance(last, start) <= slack;
+  return forward || backward;
+}
+
 struct assemble_curved_piece {
   bool arc = false;
   std::size_t start = 0;  // index of the first point of the piece in its loop
@@ -1050,7 +1072,8 @@ inline Result<Brep> assemble_curved_impl(std::span<const CurvedAssembledFace> fa
       return Error{Errc::invalid_topology, "assemble_curved_solid: edge is used once", 0u, 0u};
     }
   }
-  for (const assemble_curved_edge_slot& slot : edges) {
+  for (std::size_t e = 0; e < edges.size(); ++e) {
+    const assemble_curved_edge_slot& slot = edges[e];
     for (std::size_t k = 1; k < slot.uses.size(); ++k) {
       assemble_curved_use& use = uses[slot.uses[k]];
       const assemble_curved_piece& piece = layouts[use.face][use.loop][use.piece];
@@ -1067,6 +1090,15 @@ inline Result<Brep> assemble_curved_impl(std::span<const CurvedAssembledFace> fa
         if (matches && slot.has_nurbs) {
           matches = assemble_curved_same_curve(piece.nurbs, slot.nurbs, tolerance) ||
                     assemble_curved_same_curve(piece.nurbs.reversed(), slot.nurbs, tolerance);
+        }
+        if (!matches && piece.has_nurbs != slot.has_nurbs) {
+          if (slot.has_nurbs) {
+            matches = assemble_curved_straight_payload(
+                slot.nurbs, welder.points()[slot.v0], welder.points()[slot.v1], tolerance);
+          } else {
+            matches = assemble_curved_straight_payload(
+                piece.nurbs, welder.points()[piece.v0], welder.points()[piece.v1], tolerance);
+          }
         }
         if (!matches) {
           return Error{Errc::invalid_topology,

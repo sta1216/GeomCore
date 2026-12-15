@@ -243,3 +243,39 @@ TEST_CASE("closed NURBS cut chain: both faces share the closed curve") {
     }
   }
 }
+
+// M4i: a box face that passes through the prism's vertical patch seams used to
+// leave a sliver along the seam and then fail to mesh the NURBS patches. The
+// seam-hugging cut chains are dropped as boundary cuts, the surviving seam edge
+// takes the exact straight segment from the prism, and the box plane's chain
+// curve is not forced onto the neighbouring patch.
+TEST_CASE("plane through a NURBS seam cuts the closed-section prism") {
+  const Brep prism = section_prism();
+  const geom::Result<Brep> box_result =
+      geom::make_box(geom::Point3d{0.0, -2.0, -1.0}, geom::Point3d{2.0, 2.0, 3.0}, 1e-9);
+  REQUIRE(box_result.has_value());
+  const Brep& box = box_result.value();
+  const struct {
+    const char* name;
+    geom::SolidBooleanOp op;
+    std::size_t faces;
+    std::size_t edges;
+    double volume;
+  } cases[] = {
+      {"difference", geom::SolidBooleanOp::difference, 5u, 9u, std::numbers::pi},
+      {"intersection", geom::SolidBooleanOp::intersection, 5u, 9u, std::numbers::pi},
+      {"union", geom::SolidBooleanOp::union_, 10u, 21u, 32.0 + std::numbers::pi},
+  };
+  for (const auto& item : cases) {
+    CAPTURE(item.name);
+    const auto result = boolean(prism, box, item.op);
+    REQUIRE_MESSAGE(result.has_value(), item.name << ": " << result.error().message);
+    const Brep& brep = result.value();
+    CHECK(brep.face_count() == item.faces);
+    CHECK(brep.edge_count() == item.edges);
+    const geom::ValidationReport valid = geom::validate_topology(brep);
+    CHECK_MESSAGE(valid.ok(), item.name << ": topology is not valid");
+    CHECK(relative_gap(volume_of(brep), item.volume) <= kVolumeGap);
+    check_watertight(item.name, brep);
+  }
+}

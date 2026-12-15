@@ -3198,9 +3198,11 @@ inline Result<CurvedBooleanResult> boolean_solid_curved(const Brep& a, SolidId a
   std::vector<std::vector<FaceCut>> cuts_b(infos_b.size());
   std::vector<std::vector<CircleCurve3>> circles_a(infos_a.size());
   std::vector<std::vector<CircleCurve3>> circles_b(infos_b.size());
-  // One exact degree-1 curve per accepted cut piece, handed to the fragment
-  // healing pass so a whole cut chain becomes one edge instead of one edge per
-  // SSI sample.
+  // One curve per accepted cut piece, aligned entry for entry with cuts_a and
+  // cuts_b: a cut that carries no curve payload holds an invalid placeholder,
+  // so dropping a cut can drop its curve at the same index. Handed to the
+  // fragment healing pass so a whole cut chain becomes one edge instead of one
+  // edge per SSI sample.
   std::vector<std::vector<NurbsCurve>> cut_curves_a(infos_a.size());
   std::vector<std::vector<NurbsCurve>> cut_curves_b(infos_b.size());
 
@@ -3353,6 +3355,8 @@ inline Result<CurvedBooleanResult> boolean_solid_curved(const Brep& a, SolidId a
                   return span.error();
                 }
                 cut_curves_a[ia].push_back(span.value());
+              } else {
+                cut_curves_a[ia].push_back(NurbsCurve{});
               }
             }
           }
@@ -3378,6 +3382,8 @@ inline Result<CurvedBooleanResult> boolean_solid_curved(const Brep& a, SolidId a
                   return span.error();
                 }
                 cut_curves_b[ib].push_back(span.value());
+              } else {
+                cut_curves_b[ib].push_back(NurbsCurve{});
               }
             }
           }
@@ -3423,7 +3429,55 @@ inline Result<CurvedBooleanResult> boolean_solid_curved(const Brep& a, SolidId a
         heal_circles.push_back(CircleCurve3{cone->origin, cone->x_axis,
                                             cross(cone->axis, cone->x_axis), cone->radius});
       }
-      std::vector<NurbsCurve> heal_curves = cut_curves[index];
+      std::vector<FaceCut> kept_cuts;
+      const std::vector<FaceCut>* face_cuts = &cuts[index];
+      std::vector<char> boundary_mask;
+      if (!cuts[index].empty() &&
+          cut_curves[index].size() == cuts[index].size()) {
+        const Result<std::vector<char>> boundary =
+            trim_face_boundary_cut_mask(brep, info.id, cuts[index], tolerance);
+        if (!boundary.has_value()) {
+          record_failure();
+          return boundary.error();
+        }
+        boundary_mask = boundary.value();
+        bool any_dropped = false;
+        for (const char dropped : boundary_mask) {
+          if (dropped != 0) {
+            any_dropped = true;
+            break;
+          }
+        }
+        if (any_dropped) {
+          kept_cuts.reserve(cuts[index].size());
+          for (std::size_t ci = 0; ci < cuts[index].size(); ++ci) {
+            if (boundary.value()[ci] != 0) continue;
+            kept_cuts.push_back(cuts[index][ci]);
+          }
+          face_cuts = &kept_cuts;
+        }
+      }
+      // Straight edges of the other operand come first: a cut chain that
+      // follows an existing edge (for example a plane through a NURBS patch
+      // seam) must take that exact segment instead of a chain charted on the
+      // other side of the seam.
+      std::vector<NurbsCurve> heal_curves;
+      const Brep& donor_operand = from_a ? b : a;
+      for (const EdgeId edge_id : donor_operand.edge_ids()) {
+        const Edge& edge = donor_operand.edge(edge_id);
+        if (edge.curve == kNoGeometry) continue;
+        const auto& curves = donor_operand.geometry().curves;
+        if (edge.curve >= curves.size()) continue;
+        const NurbsCurve* nurbs = std::get_if<NurbsCurve>(&curves[edge.curve]);
+        if (nurbs == nullptr || !nurbs->is_valid()) continue;
+        if (nurbs->degree() != 1 || nurbs->control_points().size() != 2u) continue;
+        heal_curves.push_back(*nurbs);
+      }
+      for (std::size_t ci = 0; ci < cut_curves[index].size(); ++ci) {
+        if (ci < boundary_mask.size() && boundary_mask[ci] != 0) continue;
+        if (cut_curves[index][ci].is_valid()) heal_curves.push_back(cut_curves[index][ci]);
+      }
+      // Own curved boundary edges still heal the arcs of a trimmed face.
       for (const CoedgeId coedge_id : brep.coedge_ids()) {
         const Coedge& coedge = brep.coedge(coedge_id);
         if (coedge.face != info.id) continue;
@@ -3436,7 +3490,7 @@ inline Result<CurvedBooleanResult> boolean_solid_curved(const Brep& a, SolidId a
         heal_curves.push_back(*nurbs);
       }
       const Result<std::vector<CurvedFragment>> split =
-          split_face_curved(brep, info.id, cuts[index], tolerance);
+          split_face_curved(brep, info.id, *face_cuts, tolerance);
       if (!split.has_value()) {
         record_failure();
         return split.error();
@@ -3456,7 +3510,6 @@ inline Result<CurvedBooleanResult> boolean_solid_curved(const Brep& a, SolidId a
           record_failure();
           return healed.error();
         }
-
         // Classification is a numeric membership test, so a probe point that
         // lands on the other body's shell is ambiguous. Walk the fragment's
         // candidates from the deepest inradius inward and take the first answer.
