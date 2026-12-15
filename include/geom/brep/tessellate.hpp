@@ -3168,7 +3168,13 @@ inline Result<void> tessellate_trimmed_face(TessellateState& state, const Brep& 
   // only a few edges to fix. The floor keeps a very small deflection from asking
   // for a hundred thousand samples nobody needs, the ceiling leaves a coarse
   // deflection to the ear clipper.
-  const double mesher_edge = std::clamp(std::sqrt(8.0 * deflection), 1e-2, 0.5);
+  // A planar face needs no interior points to follow its surface: its boundary
+  // samples lie on the plane, so the ear clipper's boundary-only mesh is both
+  // exact and much cheaper than seeding the constrained mesher. Dense planar
+  // rings (a NURBS rim chorded at a tight tolerance) are the normal case, not
+  // the exception.
+  const double mesher_edge =
+      projection.is_plane() ? -1.0 : std::clamp(std::sqrt(8.0 * deflection), 1e-2, 0.5);
   if (!stripped) {
     triangles.clear();
     if (!pieces.has_value() && projection.periodic_u()) {

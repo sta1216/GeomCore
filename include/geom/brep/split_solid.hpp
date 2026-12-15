@@ -426,6 +426,217 @@ inline double split_solid_curve_distance(const NurbsCurve& curve, const Point3d&
   return best_distance;
 }
 
+// Fraction of the curve's domain nearest to `point`, in [0, 1]. The cut curves
+// are degree-1 with unit weights, so the control polygon gives the projection
+// exactly; other curves fall back to a coarse sample.
+inline double split_solid_curve_fraction(const NurbsCurve& curve, const Point3d& point) {
+  const std::pair<double, double> domain = curve.domain();
+  if (!curve.is_valid() || !(domain.second > domain.first)) return 0.0;
+  const std::vector<Point3d>& controls = curve.control_points();
+  if (curve.degree() == 1 && controls.size() >= 2) {
+    bool unit_weights = true;
+    for (double weight : curve.weights()) {
+      if (weight != 1.0) {
+        unit_weights = false;
+        break;
+      }
+    }
+    if (unit_weights) {
+      double best = std::numeric_limits<double>::infinity();
+      double best_fraction = 0.0;
+      for (std::size_t i = 0; i + 1 < controls.size(); ++i) {
+        const Vec3d edge = controls[i + 1] - controls[i];
+        const double length2 = dot(edge, edge);
+        double parameter = 0.0;
+        if (length2 > 0.0) {
+          parameter = dot(point - controls[i], edge) / length2;
+          parameter = std::max(0.0, std::min(1.0, parameter));
+        }
+        const Point3d nearest = controls[i] + edge * parameter;
+        const double distance = norm2(point - nearest);
+        if (distance < best) {
+          best = distance;
+          best_fraction = (static_cast<double>(i) + parameter) /
+                          static_cast<double>(controls.size() - 1u);
+        }
+      }
+      return best_fraction;
+    }
+  }
+  constexpr std::size_t kSamples = 256;
+  double best_distance = std::numeric_limits<double>::infinity();
+  double best_fraction = 0.0;
+  for (std::size_t i = 0; i <= kSamples; ++i) {
+    const double fraction = static_cast<double>(i) / static_cast<double>(kSamples);
+    const double parameter = domain.first + (domain.second - domain.first) * fraction;
+    const double distance = norm2(point - curve.eval(parameter));
+    if (distance < best_distance) {
+      best_distance = distance;
+      best_fraction = fraction;
+    }
+  }
+  return best_fraction;
+}
+
+inline double split_solid_wrapped_fraction_delta(double delta) {
+  while (delta > 0.5) delta -= 1.0;
+  while (delta <= -0.5) delta += 1.0;
+  return delta;
+}
+
+// A closed cut curve (the intersection of a NURBS face with a periodic face,
+// lifted to 3D) has coincident endpoints, so the open-run heuristic above cannot
+// tell which way the ring walks it. A ring that lies wholly on the closed curve
+// keeps all its points (classification still needs a real polygon) and engages
+// the closed curve on EVERY segment; the assembler folds an all-engaged same
+// closed curve loop into one coedge with a single welded seam vertex. A ring
+// that only visits the curve on one run (the periodic face, where the loop is
+// cut open at its seam) collapses that run into two seam endpoints carrying the
+// whole closed curve, exactly like an open run. The ring's own direction decides
+// whether the stored payload is `source` or `source.reversed()`.
+inline void split_solid_heal_closed_curve(CurvedFragment& fragment, const NurbsCurve& source,
+                                          double tolerance) {
+  const std::pair<double, double> domain = source.domain();
+  const Point3d first = source.eval(domain.first);
+  const Point3d last = source.eval(domain.second);
+  const double slack = std::max(8.0 * tolerance, 1e-12);
+  for (std::size_t l = 0; l < fragment.loops.size(); ++l) {
+    std::vector<Point3d>& points = fragment.loops[l];
+    std::vector<Point2d>& uv = fragment.loops_uv[l];
+    const std::size_t count = points.size();
+    if (count < 3 || uv.size() != count) continue;
+    std::vector<std::optional<NurbsCurve>> spans = fragment.curve_spans[l];
+    const bool had_spans = spans.size() == count;
+    if (!had_spans) spans.assign(count, std::nullopt);
+    std::vector<std::optional<CurvedArcSpan>> arcs;
+    const bool had_arcs = fragment.arc_spans.size() > l &&
+                          fragment.arc_spans[l].size() == count;
+    if (had_arcs) arcs = fragment.arc_spans[l];
+    std::vector<char> on(count, 0);
+    std::vector<double> fraction(count, 0.0);
+    bool all_on = true;
+    bool any_on = false;
+    for (std::size_t i = 0; i < count; ++i) {
+      if (split_solid_curve_distance(source, points[i]) <= slack) {
+        on[i] = 1;
+        any_on = true;
+        fraction[i] = split_solid_curve_fraction(source, points[i]);
+      } else {
+        all_on = false;
+      }
+    }
+    if (!any_on) continue;
+    if (all_on) {
+      bool free = true;
+      for (std::size_t i = 0; i < count; ++i) {
+        if ((had_spans && spans[i].has_value()) ||
+            (had_arcs && arcs[i].has_value())) {
+          free = false;
+          break;
+        }
+      }
+      if (!free) {
+        if (!had_spans && fragment.curve_spans[l].size() != count) {
+          fragment.curve_spans[l] = spans;
+        }
+        continue;
+      }
+      double winding = 0.0;
+      for (std::size_t i = 0; i < count; ++i) {
+        const std::size_t next = (i + 1) % count;
+        winding += split_solid_wrapped_fraction_delta(fraction[next] - fraction[i]);
+      }
+      if (std::abs(std::abs(winding) - 1.0) > 0.25) {
+        if (!had_spans && fragment.curve_spans[l].size() != count) {
+          fragment.curve_spans[l] = spans;
+        }
+        continue;
+      }
+      const NurbsCurve oriented = winding > 0.0 ? source : source.reversed();
+      for (std::size_t i = 0; i < count; ++i) spans[i] = oriented;
+      fragment.curve_spans[l] = spans;
+      if (!fragment.arc_spans.empty()) {
+        if (fragment.arc_spans.size() <= l) fragment.arc_spans.resize(fragment.loops.size());
+        if (fragment.arc_spans[l].size() != points.size()) {
+          fragment.arc_spans[l].assign(points.size(), std::nullopt);
+        }
+      }
+      continue;
+    }
+    // Partial visit: find a contiguous run of on-curve ring points.
+    bool healed = false;
+    for (std::size_t s = 0; s < count && !healed; ++s) {
+      if (!on[s] || on[(s + count - 1) % count]) continue;
+      std::vector<std::size_t> run;
+      std::size_t index = s;
+      while (on[index] && run.size() < count) {
+        run.push_back(index);
+        index = (index + 1) % count;
+      }
+      const std::size_t r = run.size();
+      if (r < 2) continue;
+      bool free = true;
+      for (std::size_t k = 0; k + 1 < r; ++k) {
+        const std::size_t a = run[k];
+        if ((had_spans && spans[a].has_value()) ||
+            (had_arcs && arcs[a].has_value())) {
+          free = false;
+          break;
+        }
+      }
+      if (!free) continue;
+      if (norm2(points[run.front()] - first) > slack ||
+          norm2(points[run.back()] - last) > slack) {
+        continue;
+      }
+      double winding = 0.0;
+      for (std::size_t k = 0; k + 1 < r; ++k) {
+        winding += split_solid_wrapped_fraction_delta(fraction[run[k + 1]] -
+                                                      fraction[run[k]]);
+      }
+      if (std::abs(std::abs(winding) - 1.0) > 0.25) continue;
+      const NurbsCurve oriented = winding > 0.0 ? source : source.reversed();
+      const auto rot = [s, count](std::size_t k) { return (s + k) % count; };
+      const std::size_t new_count = count - r + 2;
+      std::vector<Point3d> kept_points(new_count);
+      std::vector<Point2d> kept_uv(new_count);
+      std::vector<std::optional<NurbsCurve>> kept_spans(new_count);
+      std::vector<std::optional<CurvedArcSpan>> kept_arcs;
+      if (had_arcs) kept_arcs.assign(new_count, std::nullopt);
+      kept_points[0] = first;
+      kept_uv[0] = uv[s];
+      kept_spans[0] = oriented;
+      kept_points[1] = last;
+      kept_uv[1] = uv[rot(r - 1)];
+      for (std::size_t j = 1; j < new_count; ++j) {
+        const std::size_t orig = rot(r + j - 2);
+        if (j >= 2) {
+          kept_points[j] = points[orig];
+          kept_uv[j] = uv[orig];
+        }
+        if (had_spans) kept_spans[j] = spans[orig];
+        if (had_arcs) kept_arcs[j] = arcs[orig];
+      }
+      points = std::move(kept_points);
+      uv = std::move(kept_uv);
+      spans = std::move(kept_spans);
+      fragment.curve_spans[l] = spans;
+      if (!fragment.arc_spans.empty()) {
+        if (fragment.arc_spans.size() <= l) fragment.arc_spans.resize(fragment.loops.size());
+        if (had_arcs) {
+          fragment.arc_spans[l] = std::move(kept_arcs);
+        } else if (fragment.arc_spans[l].size() != points.size()) {
+          fragment.arc_spans[l].assign(points.size(), std::nullopt);
+        }
+      }
+      healed = true;
+    }
+    if (!healed && fragment.curve_spans[l].size() != points.size()) {
+      fragment.curve_spans[l] = spans;
+    }
+  }
+}
+
 // Reverses a curve-span ring in place. Reversing a loop maps segment i to old
 // segment (n - 2 - i) mod n walked backwards, so the payload is the partner's
 // curve traversed the other way. This mirrors `split_solid_reversed_spans`.
@@ -433,7 +644,7 @@ inline std::vector<std::optional<NurbsCurve>> split_solid_reversed_curve_spans(
     const std::vector<std::optional<NurbsCurve>>& spans) {
   const std::size_t count = spans.size();
   std::vector<std::optional<NurbsCurve>> reversed(count);
-  if (count < 2) return reversed;
+  if (count == 0) return reversed;
   for (std::size_t i = 0; i < count; ++i) {
     const std::optional<NurbsCurve>& source = spans[(2 * count - 2 - i) % count];
     if (source.has_value()) reversed[i] = source->reversed();
@@ -463,6 +674,10 @@ inline Result<void> split_solid_heal_fragment_curves(CurvedFragment& fragment,
     const std::pair<double, double> domain = source.domain();
     const Point3d first = source.eval(domain.first);
     const Point3d last = source.eval(domain.second);
+    if (norm2(first - last) <= slack) {
+      split_solid_heal_closed_curve(fragment, source, tolerance);
+      continue;
+    }
     for (std::size_t l = 0; l < fragment.loops.size(); ++l) {
       std::vector<Point3d>& points = fragment.loops[l];
       std::vector<Point2d>& uv = fragment.loops_uv[l];

@@ -443,10 +443,11 @@ inline bool trimmed_point_in_ring(const std::vector<Point2d>& ring, const Point2
   for (std::size_t i = 0; i < n; ++i) {
     const Point2d& a = ring[i];
     const Point2d& b = ring[(i + 1u) % n];
-    if (geom::sign_orient2d(a[0], a[1], b[0], b[1], p[0], p[1]) == 0 &&
-        p[0] >= std::min(a[0], b[0]) && p[0] <= std::max(a[0], b[0]) &&
+    if (p[0] >= std::min(a[0], b[0]) && p[0] <= std::max(a[0], b[0]) &&
         p[1] >= std::min(a[1], b[1]) && p[1] <= std::max(a[1], b[1])) {
-      return true;
+      if (geom::sign_orient2d(a[0], a[1], b[0], b[1], p[0], p[1]) == 0) {
+        return true;
+      }
     }
     if ((a[1] > p[1]) != (b[1] > p[1])) {
       const double u = a[0] + (p[1] - a[1]) * (b[0] - a[0]) / (b[1] - a[1]);

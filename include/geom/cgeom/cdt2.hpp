@@ -171,8 +171,8 @@ inline std::unordered_map<std::uint64_t, std::uint32_t> cdt_owners(
 // the segment into two simple polygons, and ear-clip both. The call assumes the
 // constraint does not already exist.
 inline bool cdt_recover(std::vector<CdtTri>& tris, std::span<const Point2d> p,
-                        std::uint32_t a, std::uint32_t b) {
-  auto owner = cdt_owners(tris);
+                        std::uint32_t a, std::uint32_t b,
+                        std::unordered_map<std::uint64_t, std::uint32_t>& owner) {
   if (owner.find(cdt_directed(a, b)) != owner.end() ||
       owner.find(cdt_directed(b, a)) != owner.end()) {
     return true;
@@ -323,11 +323,20 @@ inline bool cdt_recover(std::vector<CdtTri>& tris, std::span<const Point2d> p,
     if (!ear_clip(std::move(ring), fresh)) return false;
   }
 
-  for (const std::uint32_t t : cavity) tris[t].alive = false;
+  for (const std::uint32_t t : cavity) {
+    for (std::size_t e = 0; e < 3; ++e) {
+      owner.erase(cdt_directed(tris[t].v[e], tris[t].v[(e + 1) % 3]));
+    }
+    tris[t].alive = false;
+  }
   for (auto& t : fresh) {
     CdtTri added{t, true};
     cdt_make_ccw(added.v, p);
     tris.push_back(added);
+    const std::uint32_t index = static_cast<std::uint32_t>(tris.size() - 1);
+    for (std::size_t e = 0; e < 3; ++e) {
+      owner[cdt_directed(added.v[e], added.v[(e + 1) % 3])] = index;
+    }
   }
   return true;
 }
@@ -338,13 +347,13 @@ inline bool cdt_recover(std::vector<CdtTri>& tris, std::span<const Point2d> p,
 // triangle count to turn a numerical pathology into an error rather than a
 // livelock.
 inline bool cdt_restore_delaunay(std::vector<CdtTri>& tris, std::span<const Point2d> p,
-                                 const std::unordered_set<std::uint64_t>& constrained) {
+                                 const std::unordered_set<std::uint64_t>& constrained,
+                                 std::unordered_map<std::uint64_t, std::uint32_t>& owner) {
   const std::size_t cap = 4 * tris.size();
   std::size_t flips = 0;
   bool flipped = true;
   while (flipped) {
     flipped = false;
-    const auto owner = cdt_owners(tris);
     for (std::uint32_t t = 0; t < tris.size() && !flipped; ++t) {
       if (!tris[t].alive) continue;
       const std::array<std::uint32_t, 3> T = tris[t].v;
@@ -373,8 +382,17 @@ inline bool cdt_restore_delaunay(std::vector<CdtTri>& tris, std::span<const Poin
         std::array<std::uint32_t, 3> second{c, a, d};
         cdt_make_ccw(first, p);
         cdt_make_ccw(second, p);
+        const std::uint32_t u = it->second;
+        for (std::size_t k = 0; k < 3; ++k) {
+          owner.erase(cdt_directed(tris[t].v[k], tris[t].v[(k + 1) % 3]));
+          owner.erase(cdt_directed(tris[u].v[k], tris[u].v[(k + 1) % 3]));
+        }
         tris[t].v = first;
-        tris[it->second].v = second;
+        tris[u].v = second;
+        for (std::size_t k = 0; k < 3; ++k) {
+          owner[cdt_directed(first[k], first[(k + 1) % 3])] = t;
+          owner[cdt_directed(second[k], second[(k + 1) % 3])] = u;
+        }
         ++flips;
         if (flips > cap) return false;
         flipped = true;
@@ -486,6 +504,16 @@ inline Result<CdtResult> cdt2(std::span<const Point2d> points,
     const std::uint64_t key = detail::cdt_undirected(a, b);
     if (seen.find(key) != seen.end()) continue;  // duplicate, including reversed
     for (const auto& [c, d] : edges) {
+      const double lo_x = std::min(points[a][0], points[b][0]);
+      const double hi_x = std::max(points[a][0], points[b][0]);
+      const double lo_y = std::min(points[a][1], points[b][1]);
+      const double hi_y = std::max(points[a][1], points[b][1]);
+      if (hi_x < std::min(points[c][0], points[d][0]) ||
+          std::max(points[c][0], points[d][0]) < lo_x ||
+          hi_y < std::min(points[c][1], points[d][1]) ||
+          std::max(points[c][1], points[d][1]) < lo_y) {
+        continue;
+      }
       if (detail::cdt_constraints_conflict(points[a], points[b], points[c], points[d])) {
         return Error{Errc::self_intersecting, "cdt2: constraints intersect", a, b};
       }
@@ -502,28 +530,22 @@ inline Result<CdtResult> cdt2(std::span<const Point2d> points,
   std::vector<detail::CdtTri> tris;
   tris.reserve(base.size() + edges.size() * 2);
   for (const auto& t : base) tris.push_back(detail::CdtTri{t, true});
+  auto owner = detail::cdt_owners(tris);
 
   std::unordered_set<std::uint64_t> constrained;
   constrained.reserve(edges.size());
   for (const auto& [a, b] : edges) {
-    bool present = false;
-    for (const detail::CdtTri& t : tris) {
-      for (std::size_t e = 0; e < 3; ++e) {
-        if ((t.v[e] == a && t.v[(e + 1) % 3] == b) ||
-            (t.v[e] == b && t.v[(e + 1) % 3] == a)) {
-          present = true;
-        }
-      }
-    }
+    const bool present = owner.find(detail::cdt_directed(a, b)) != owner.end() ||
+                         owner.find(detail::cdt_directed(b, a)) != owner.end();
     if (!present) {
-      if (!detail::cdt_recover(tris, points, a, b)) {
+      if (!detail::cdt_recover(tris, points, a, b, owner)) {
         return Error{Errc::numeric_failure, "cdt2: constraint recovery failed", a, b};
       }
     }
     constrained.insert(detail::cdt_undirected(a, b));
   }
 
-  if (!detail::cdt_restore_delaunay(tris, points, constrained)) {
+  if (!detail::cdt_restore_delaunay(tris, points, constrained, owner)) {
     return Error{Errc::numeric_failure, "cdt2: Delaunay restoration did not converge", 0u, 0u};
   }
 

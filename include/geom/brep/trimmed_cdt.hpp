@@ -53,7 +53,7 @@ inline constexpr std::size_t kTrimmedCdtMaxTriangles = 2000000u;
 // Above this many ring samples the mesher is not worth its superlinear cost:
 // the caller's ear clipper tiles a 3508 point ring in 3.8 s and a planar face
 // needs no interior points to follow its surface.
-inline constexpr std::size_t kTrimmedCdtSizeGate = 1024u;
+inline constexpr std::size_t kTrimmedCdtSizeGate = 4096u;
 // Refinement is batched: each round triangulates once with every point queued
 // by the round before, which is why a handful of rounds reaches a near-uniform
 // interior.
@@ -212,6 +212,7 @@ inline Result<TrimmedUvTriangulation> triangulate_trimmed_domain_cdt(
   for (const std::vector<Point2d>& ring : rings) {
     result.points.insert(result.points.end(), ring.begin(), ring.end());
   }
+  const std::size_t ring_pool_count = result.points.size();
   if (result.points.size() > kTrimmedCdtMaxPoints) {
     return Error{Errc::numeric_failure, "trimmed_cdt: ring samples exceed the point limit", 0u,
                  static_cast<std::uint32_t>(kTrimmedCdtMaxPoints)};
@@ -389,21 +390,36 @@ inline Result<TrimmedUvTriangulation> triangulate_trimmed_domain_cdt(
       const Point2d& a = pristine_points[triangle[0]];
       const Point2d& b = pristine_points[triangle[1]];
       const Point2d& c = pristine_points[triangle[2]];
-      if (sign_orient2d(a[0], a[1], b[0], b[1], c[0], c[1]) <= 0) continue;
+      const int orient = sign_orient2d(a[0], a[1], b[0], b[1], c[0], c[1]);
+      const bool all_ring = mesh_index[triangle[0]] < ring_pool_count &&
+                            mesh_index[triangle[1]] < ring_pool_count &&
+                            mesh_index[triangle[2]] < ring_pool_count;
+      if (orient <= 0 && all_ring) continue;
       // A ring row can be collinear only to within rounding, so its fan triangles
       // pass the orientation test with areas around 1e-20 while each chord of the
-      // row is used twice. Such a triangle carries no area and nothing depends on
-      // it, so it is dropped: the mesh must stay a partition of the ring.
+      // row is used twice. Such a ring-only triangle carries no area and the
+      // boundary fan re-expands that chord through the ring samples, so it is
+      // dropped. Interior triangles are kept: dropping one would leave a hole.
       const double twice = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
       const double squared_ab = (b[0] - a[0]) * (b[0] - a[0]) + (b[1] - a[1]) * (b[1] - a[1]);
       const double squared_bc = (c[0] - b[0]) * (c[0] - b[0]) + (c[1] - b[1]) * (c[1] - b[1]);
       const double squared_ca = (a[0] - c[0]) * (a[0] - c[0]) + (a[1] - c[1]) * (a[1] - c[1]);
       const double longest_squared = std::max(squared_ab, std::max(squared_bc, squared_ca));
-      if (twice <= kTrimmedCdtSliver * longest_squared) continue;
+      if (all_ring && twice <= kTrimmedCdtSliver * longest_squared) {
+        continue;
+      }
       const Point2d centroid{(a[0] + b[0] + c[0]) / 3.0, (a[1] + b[1] + c[1]) / 3.0};
       if (!trimmed_cdt_in_domain(rings, outer_index, centroid)) continue;
-      triangles.push_back(
-          {mesh_index[triangle[0]], mesh_index[triangle[1]], mesh_index[triangle[2]]});
+      const std::uint32_t first = mesh_index[triangle[0]];
+      const std::uint32_t second = mesh_index[triangle[1]];
+      const std::uint32_t third = mesh_index[triangle[2]];
+      // A perturbation that decides a cocircular tie can also flip a triangle
+      // whose unperturbed area is below the perturbation scale. That triangle is
+      // still needed to keep the mesh a partition: dropping it leaves a hole.
+      // Flip its winding back instead; a ring-only row keeps its old removal
+      // because the boundary fan re-expands that chord through the ring samples.
+      triangles.push_back(orient < 0 ? std::array<std::uint32_t, 3>{first, third, second}
+                                     : std::array<std::uint32_t, 3>{first, second, third});
       mesh_triangles.push_back(triangle);
     }
     if (triangles.empty()) {

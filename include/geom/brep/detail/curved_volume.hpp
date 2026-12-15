@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <vector>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -64,25 +65,32 @@ inline int curved_volume_subdivision_level(double max_edge) noexcept {
   return std::min(8, static_cast<int>(std::ceil(std::log2(panels))));
 }
 
-// A NURBS face has a parameter domain that says nothing about its geometric
-// size, so the uv edge gives no useful panel count. Its panel count comes from
-// the sagitta instead: a panel of a surface that deviates by `sag` from its
-// chord there halves the deviation for every doubling of the panel count, so
-// `0.5 * log2(sag / tolerance)` panels bring the chord error under the model
-// tolerance. Capped at six (4^6 panels per uv triangle): the volume error of
-// the divergence sum converges quadratically in the sagitta, so six levels take
-// a capsule wall from ~1e-2 to ~1e-8 relative while keeping a face integration
-// in the millisecond range. Unbounded, a 1e-9 model tolerance asked for level
-// twelve on a 1e-2-sized triangle, i.e. sixteen million panels per triangle,
-// which never returned.
-inline int curved_volume_sag_level(double sag, double tolerance) noexcept {
-  if (!(sag > 0.0) || !(tolerance > 0.0)) return 0;
-  const double ratio = sag / tolerance;
-  if (!(ratio > 1.0)) return 0;
-  const double panels = 0.5 * std::log2(ratio);
-  const double parts = std::ceil(panels);
-  if (!(parts < 6.0)) return 6;
-  return std::max(0, static_cast<int>(parts));
+// Gauss-Legendre nodes on [0, 1] with their weights (summing to one).
+inline std::vector<std::pair<double, double>> curved_volume_gauss_legendre(int order) {
+  std::vector<std::pair<double, double>> rule;
+  rule.reserve(static_cast<std::size_t>(order));
+  for (int i = 0; i < (order + 1) / 2; ++i) {
+    double x = std::cos(3.14159265358979323846 * (static_cast<double>(i) + 0.75) /
+                        (static_cast<double>(order) + 0.5));
+    double derivative = 0.0;
+    for (int iteration = 0; iteration < 100; ++iteration) {
+      double p0 = 1.0;
+      double p1 = x;
+      for (int j = 2; j <= order; ++j) {
+        const double p = ((2.0 * j - 1.0) * x * p1 - (j - 1.0) * p0) / j;
+        p0 = p1;
+        p1 = p;
+      }
+      derivative = order * (x * p1 - p0) / (x * x - 1.0);
+      const double step = p1 / derivative;
+      x -= step;
+      if (std::fabs(step) <= 1e-15) break;
+    }
+    const double weight = 2.0 / ((1.0 - x * x) * derivative * derivative);
+    rule.push_back({0.5 * (1.0 - x), 0.5 * weight});
+    if (i != order - 1 - i) rule.push_back({0.5 * (1.0 + x), 0.5 * weight});
+  }
+  return rule;
 }
 
 // Drops samples that sit within `tolerance` of the segment through their
@@ -350,6 +358,7 @@ inline Result<double> curved_solid_volume(const Brep& brep, SolidId solid, doubl
       const bool planar = std::holds_alternative<Plane3>(surface);
       const NurbsSurface* nurbs_surface = std::get_if<NurbsSurface>(&surface);
       const Cone3* cone = std::get_if<Cone3>(&surface);
+      const Cylinder3* cylinder = std::get_if<Cylinder3>(&surface);
       // The cone chart's collapsed side is the apex row v = radius/tan(half_angle).
       // Face loops carry that row as a single uv copy, or as two copies when the
       // loop travels the back seam as well; every copy evaluates to the same 3D
@@ -541,6 +550,9 @@ inline Result<double> curved_solid_volume(const Brep& brep, SolidId solid, doubl
                      face_id.index(), 0u};
       }
 
+      const std::vector<std::pair<double, double>> gauss_rule =
+          curved_volume_gauss_legendre(16);
+
       for (const std::array<std::uint32_t, 3>& triangle : triangulation.triangles) {
         const Point2d& a = polygon.vertices[triangle[0]];
         const Point2d& b = polygon.vertices[triangle[1]];
@@ -559,6 +571,100 @@ inline Result<double> curved_solid_volume(const Brep& brep, SolidId solid, doubl
         }
         const double area_uv = 0.5 * twice_area;
 
+        if (cylinder != nullptr) {
+          // Cylinder3 has p = origin + v*axis + r*radial(u) and
+          // cross(du, dv) = r*radial(u), so the divergence integrand relative
+          // to the reference is r^2 + r*[A*cos(u) + B*sin(u)] with
+          // A = (origin - reference) . x_axis and B = (origin - reference) . y.
+          // It is constant along v, so each uv triangle is integrated in closed
+          // form: the cos/sin integrals follow from Green's theorem along the
+          // three edges. Without this, a dense analytic cylinder chart is
+          // refined by the uv edge heuristic to millions of quadrature panels.
+          if (!has_reference) {
+            const Point2d& first = loops[outer_index].points.front();
+            const Result<SurfacePoint> sample = surface_eval(surface, first[0], first[1]);
+            if (!sample.has_value()) return sample.error();
+            reference = sample.value().p;
+            has_reference = true;
+          }
+          const double radius = cylinder->radius;
+          const Vec3d x_axis = cylinder->x_axis;
+          const Vec3d y_axis = cross(cylinder->axis, cylinder->x_axis);
+          const Vec3d offset{cylinder->origin[0] - reference[0],
+                             cylinder->origin[1] - reference[1],
+                             cylinder->origin[2] - reference[2]};
+          const double cos_coefficient = dot(offset, x_axis);
+          const double sin_coefficient = dot(offset, y_axis);
+          double cos_integral = 0.0;
+          double sin_integral = 0.0;
+          const auto cylinder_edge = [&](const Point2d& p, const Point2d& q) {
+            const double u0 = p[0] + shift[0];
+            const double u1 = q[0] + shift[0];
+            const double du = u1 - u0;
+            const double mid = u0 + 0.5 * du;
+            const double half = 0.5 * du;
+            const double sinc =
+                std::fabs(half) < 1e-8 ? 1.0 - half * half / 6.0 : std::sin(half) / half;
+            // Integral of sin(u) dt along the edge with u linear in t, and of
+            // cos(u) dt; both share the same sinc factor.
+            const double sin_average = std::sin(mid) * sinc;
+            const double cos_average = std::cos(mid) * sinc;
+            const double dv = q[1] - p[1];
+            cos_integral += dv * sin_average;
+            sin_integral -= dv * cos_average;
+          };
+          cylinder_edge(a, b);
+          cylinder_edge(b, c);
+          cylinder_edge(c, a);
+          face_volume.add((radius * radius * area_uv +
+                           radius * (cos_coefficient * cos_integral +
+                                     sin_coefficient * sin_integral)) /
+                          3.0);
+          for (int k = 0; k < 3; ++k) {
+            face_normal_integral[k].add(radius * (x_axis[k] * cos_integral +
+                                                 y_axis[k] * sin_integral));
+          }
+          continue;
+        }
+
+        if (nurbs_surface != nullptr) {
+          // Gauss-Legendre quadrature with the Duffy map (s, t) -> a + s*(b-a)
+          // + s*t*(c-b), whose jacobian is s * twice_area. The rational
+          // integrand of a NURBS patch converges spectrally under this rule,
+          // so a fixed tensor grid replaces the geometric sag refinement
+          // without subdividing the parameter triangle.
+          if (!has_reference) {
+            const Result<SurfacePoint> first =
+                surface_eval(surface, a[0] + shift[0], a[1] + shift[1]);
+            if (!first.has_value()) return first.error();
+            reference = first.value().p;
+            has_reference = true;
+          }
+          CurvedVolumeAccumulator sum;
+          for (const auto& [s, s_weight] : gauss_rule) {
+            const Point2d base{a[0] + s * (b[0] - a[0]), a[1] + s * (b[1] - a[1])};
+            const Point2d direction{s * (c[0] - b[0]), s * (c[1] - b[1])};
+            for (const auto& [t, t_weight] : gauss_rule) {
+              const Point2d uv{base[0] + t * direction[0], base[1] + t * direction[1]};
+              const Result<SurfacePoint> sample =
+                  surface_eval(surface, uv[0] + shift[0], uv[1] + shift[1]);
+              if (!sample.has_value()) return sample.error();
+              const SurfacePoint& evaluated = sample.value();
+              const Vec3d position{evaluated.p[0] - reference[0],
+                                   evaluated.p[1] - reference[1],
+                                   evaluated.p[2] - reference[2]};
+              const Vec3d normal = cross(evaluated.du, evaluated.dv);
+              const double weight = s_weight * t_weight * s * twice_area;
+              sum.add(weight * dot(position, normal) / 3.0);
+              for (int k = 0; k < 3; ++k) {
+                face_normal_integral[k].add(weight * normal[k]);
+              }
+            }
+          }
+          face_volume.add(sum.value());
+          continue;
+        }
+
         const auto edge_length = [](const Point2d& p, const Point2d& q) {
           return std::hypot(q[0] - p[0], q[1] - p[1]);
         };
@@ -568,41 +674,12 @@ inline Result<double> curved_solid_volume(const Brep& brep, SolidId solid, doubl
                                                             edge_length(b, c),
                                                             edge_length(c, a)}));
         }
-        if (nurbs_surface != nullptr) {
-          // The uv edge says nothing about the geometric size of a NURBS patch,
-          // so its panel count comes from the sagitta of the triangle: the
-          // surface point at the triangle centroid against the centroid of the
-          // three corner samples.
-          const auto surface_point = [&](const Point2d& uv) {
-            return surface_eval(surface, uv[0] + shift[0], uv[1] + shift[1]);
-          };
-          const Result<SurfacePoint> sa = surface_point(a);
-          if (!sa.has_value()) return sa.error();
-          const Result<SurfacePoint> sb = surface_point(b);
-          if (!sb.has_value()) return sb.error();
-          const Result<SurfacePoint> sc = surface_point(c);
-          if (!sc.has_value()) return sc.error();
-          const Point2d centre{(a[0] + b[0] + c[0]) / 3.0, (a[1] + b[1] + c[1]) / 3.0};
-          const Result<SurfacePoint> middle = surface_point(centre);
-          if (!middle.has_value()) return middle.error();
-          const Vec3d chord{(sa.value().p[0] + sb.value().p[0] + sc.value().p[0]) / 3.0,
-                            (sa.value().p[1] + sb.value().p[1] + sc.value().p[1]) / 3.0,
-                            (sa.value().p[2] + sb.value().p[2] + sc.value().p[2]) / 3.0};
-          const Vec3d offset{middle.value().p[0] - chord[0], middle.value().p[1] - chord[1],
-                             middle.value().p[2] - chord[2]};
-          // A NURBS patch is refined by its own sagitta, never by the uv edge
-          // heuristic (which assumes an arc-length parameterisation): a flat
-          // patch integrates exactly with one panel, and the sag level already
-          // bounds the chord error of a curved one.
-          level = curved_volume_sag_level(norm2(offset), tolerance);
-        }
         if (level == 0) {
           const Result<double> contribution = integrate(a, b, c, area_uv);
           if (!contribution.has_value()) return contribution.error();
           face_volume.add(contribution.value());
           continue;
         }
-
         // Barycentric grid with 2^level parts per edge. Each subtriangle has
         // area_uv / parts^2 and the same orientation as its parent.
         const int parts = 1 << level;

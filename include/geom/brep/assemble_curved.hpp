@@ -266,6 +266,20 @@ class assemble_curved_welder {
 // Loop splitting: maximal same-circle arc runs and single straight segments.
 // ---------------------------------------------------------------------------
 
+inline bool assemble_curved_same_curve(const NurbsCurve& lhs, const NurbsCurve& rhs,
+                                       double tolerance) noexcept;
+
+// True when the curve's two ends are the same point: a closed cut curve has no
+// distinguishable endpoints, so the assembler has to treat its single edge as a
+// loop around one welded seam vertex.
+inline bool assemble_curved_curve_closed(const NurbsCurve& curve, double tolerance) noexcept {
+  if (!curve.is_valid()) return false;
+  const std::pair<double, double> domain = curve.domain();
+  if (!(domain.second > domain.first)) return false;
+  return assemble_curved_distance(curve.eval(domain.first), curve.eval(domain.second)) <=
+         std::max(8.0 * tolerance, 1e-12);
+}
+
 struct assemble_curved_piece {
   bool arc = false;
   std::size_t start = 0;  // index of the first point of the piece in its loop
@@ -275,6 +289,10 @@ struct assemble_curved_piece {
   std::uint32_t v0 = 0;  // welded id of the loop-order start point
   std::uint32_t v1 = 0;  // welded id of the loop-order end point
   std::size_t use = 0;   // index into the collected uses
+  // Exact curve payload of a non-arc piece, carried in loop order. A closed
+  // curve on every segment of a loop marks the whole loop as one closed edge.
+  bool has_nurbs = false;
+  NurbsCurve nurbs;
 };
 
 inline Result<assemble_curved_piece> assemble_curved_make_run(
@@ -368,8 +386,53 @@ inline Result<assemble_curved_piece> assemble_curved_make_run(
 
 inline Result<std::vector<assemble_curved_piece>> assemble_curved_split_loop(
     const std::vector<Point3d>& points, const std::vector<std::optional<CurvedArcSpan>>& spans,
-    double tolerance) {
+    const std::vector<std::optional<NurbsCurve>>& curve_spans, double tolerance) {
   const std::size_t size = points.size();
+  const auto assign_curve = [&curve_spans](assemble_curved_piece& piece) {
+    if (piece.arc || (curve_spans.size() != 0 && piece.start >= curve_spans.size())) return;
+    if (curve_spans.size() == 0 || !curve_spans[piece.start].has_value()) return;
+    piece.has_nurbs = true;
+    piece.nurbs = *curve_spans[piece.start];
+  };
+  // Every segment of the loop engaged with the same closed curve: the loop IS
+  // that curve. Collapse it into a single closed edge starting at the loop
+  // vertex nearest the curve's seam point, so both faces of the cut weld their
+  // one seam vertex together.
+  if (!curve_spans.empty() && curve_spans.size() == size && size >= 3u &&
+      curve_spans[0].has_value() && assemble_curved_curve_closed(*curve_spans[0], tolerance)) {
+    bool all_same = true;
+    for (std::size_t i = 1; i < size && all_same; ++i) {
+      if (!curve_spans[i].has_value()) {
+        all_same = false;
+        break;
+      }
+      const NurbsCurve& other = *curve_spans[i];
+      if (!assemble_curved_same_curve(*curve_spans[0], other, tolerance) &&
+          !assemble_curved_same_curve(curve_spans[0]->reversed(), other, tolerance)) {
+        all_same = false;
+      }
+    }
+    if (all_same) {
+      const NurbsCurve& oriented = *curve_spans[0];
+      const std::pair<double, double> domain = oriented.domain();
+      const Point3d seam = oriented.eval(domain.first);
+      std::size_t start = 0;
+      double best = assemble_curved_distance(points[0], seam);
+      for (std::size_t i = 1; i < size; ++i) {
+        const double distance = assemble_curved_distance(points[i], seam);
+        if (distance < best) {
+          best = distance;
+          start = i;
+        }
+      }
+      assemble_curved_piece piece;
+      piece.start = start;
+      piece.count = size;
+      piece.has_nurbs = true;
+      piece.nurbs = oriented;
+      return std::vector<assemble_curved_piece>{piece};
+    }
+  }
   std::vector<bool> arc(size, false);
   if (!spans.empty()) {
     for (std::size_t i = 0; i < size; ++i) arc[i] = spans[i].has_value();
@@ -398,6 +461,7 @@ inline Result<std::vector<assemble_curved_piece>> assemble_curved_split_loop(
       assemble_curved_piece piece;
       piece.start = index;
       piece.count = 1;
+      assign_curve(piece);
       pieces.push_back(piece);
       ++processed;
       continue;
@@ -650,8 +714,11 @@ inline Result<Brep> assemble_curved_impl(std::span<const CurvedAssembledFace> fa
       const std::vector<std::optional<CurvedArcSpan>> empty;
       const std::vector<std::optional<CurvedArcSpan>>& spans =
           face.arc_spans.empty() ? empty : face.arc_spans[l];
+      const std::vector<std::optional<NurbsCurve>> empty_curves;
+      const std::vector<std::optional<NurbsCurve>>& curves =
+          l < face.curve_spans.size() ? face.curve_spans[l] : empty_curves;
       Result<std::vector<assemble_curved_piece>> pieces =
-          assemble_curved_split_loop(face.loops[l], spans, tolerance);
+          assemble_curved_split_loop(face.loops[l], spans, curves, tolerance);
       if (!pieces) return pieces.error();
       layouts[f][l] = std::move(pieces.value());
       const std::size_t size = face.loops[l].size();
@@ -750,9 +817,11 @@ inline Result<Brep> assemble_curved_impl(std::span<const CurvedAssembledFace> fa
   // ends at one vertex but carries a full turn, so it stays.
   for (std::vector<std::vector<assemble_curved_piece>>& face_layouts : layouts) {
     for (std::vector<assemble_curved_piece>& loop_pieces : face_layouts) {
-      std::erase_if(loop_pieces, [](const assemble_curved_piece& piece) {
+      std::erase_if(loop_pieces, [tolerance](const assemble_curved_piece& piece) {
         if (piece.v0 != piece.v1) return false;
-        return !piece.arc || std::abs(piece.sweep) < 2.0 * kFaceUvPi - 1e-12;
+        if (piece.arc) return std::abs(piece.sweep) < 2.0 * kFaceUvPi - 1e-12;
+        if (piece.has_nurbs && assemble_curved_curve_closed(piece.nurbs, tolerance)) return false;
+        return true;
       });
     }
   }
@@ -856,6 +925,18 @@ inline Result<Brep> assemble_curved_impl(std::span<const CurvedAssembledFace> fa
   std::vector<assemble_curved_use> uses;
   std::vector<assemble_curved_edge_slot> edges;
   std::unordered_map<std::uint64_t, std::vector<std::size_t>> edges_of_key;
+  // How many pieces meet on each vertex pair. An open NURBS pair split at a
+  // seam puts two distinct edges on one key (four uses); a key with only two
+  // uses is one edge, so the uses belong to one slot even when their curves
+  // disagree and the compatibility check must report the mismatch.
+  std::unordered_map<std::uint64_t, std::size_t> uses_of_key;
+  for (const std::vector<std::vector<assemble_curved_piece>>& face : layouts) {
+    for (const std::vector<assemble_curved_piece>& loop : face) {
+      for (const assemble_curved_piece& piece : loop) {
+        ++uses_of_key[assemble_curved_edge_key(piece.v0, piece.v1)];
+      }
+    }
+  }
   for (std::size_t f = 0; f < faces.size(); ++f) {
     for (std::size_t l = 0; l < layouts[f].size(); ++l) {
       for (std::size_t p = 0; p < layouts[f][l].size(); ++p) {
@@ -885,6 +966,25 @@ inline Result<Brep> assemble_curved_impl(std::span<const CurvedAssembledFace> fa
               if (!(std::abs(std::abs(piece.sweep) - std::abs(slot.sweep)) <= sweep_tolerance)) {
                 continue;
               }
+            } else if (slot.v0 == slot.v1 || piece.v0 == piece.v1) {
+              // Closed edges all collapse onto one seam vertex; the curve is
+              // what distinguishes them. Two uses share the edge only when both
+              // carry the same closed curve (in either orientation).
+              if (slot.has_nurbs != piece.has_nurbs) continue;
+              if (piece.has_nurbs &&
+                  !assemble_curved_same_curve(slot.nurbs, piece.nurbs, tolerance) &&
+                  !assemble_curved_same_curve(slot.nurbs, piece.nurbs.reversed(), tolerance)) {
+                continue;
+              }
+            } else if (piece.has_nurbs && slot.has_nurbs && uses_of_key[key] > 2u) {
+              // Two different open NURBS edges can share the same vertex pair
+              // (the two halves of a closed intersection loop split at one seam
+              // on a periodic face). The curve, not the vertex pair, decides
+              // which uses belong to the same edge.
+              if (!assemble_curved_same_curve(slot.nurbs, piece.nurbs, tolerance) &&
+                  !assemble_curved_same_curve(slot.nurbs, piece.nurbs.reversed(), tolerance)) {
+                continue;
+              }
             }
             edge = candidate;
             break;
@@ -899,7 +999,8 @@ inline Result<Brep> assemble_curved_impl(std::span<const CurvedAssembledFace> fa
           // of this kind, they are an edge of their own and get their own slot.
           if (found != edges_of_key.end()) {
             for (const std::size_t candidate : found->second) {
-              if (edges[candidate].arc != piece.arc && edges[candidate].uses.size() == 1u) {
+              if (edges[candidate].arc != piece.arc && edges[candidate].uses.size() == 1u &&
+                  edges[candidate].v0 != edges[candidate].v1) {
                 edge = candidate;
                 break;
               }
@@ -913,25 +1014,23 @@ inline Result<Brep> assemble_curved_impl(std::span<const CurvedAssembledFace> fa
           slot.arc = piece.arc;
           slot.sweep = piece.sweep;
           slot.circle = piece.circle;
-          const std::vector<std::vector<std::optional<NurbsCurve>>>& face_curves =
-              faces[use.face].curve_spans;
-          if (use.loop < face_curves.size() && piece.start < face_curves[use.loop].size()) {
-            const std::optional<NurbsCurve>& nurbs = face_curves[use.loop][piece.start];
-            if (nurbs.has_value()) {
-              slot.has_nurbs = true;
-              slot.nurbs = *nurbs;
-              // Edge geometry always runs from v0 to v1: a pcurve lists its
-              // points along t0 -> t1, starting at the edge's start vertex. The
-              // face that first defines the edge may walk it either way round,
-              // so orient the stored copy against the welded start point.
-              if (nurbs->is_valid()) {
-                const std::pair<double, double> domain = nurbs->domain();
-                const double to_start = assemble_curved_distance(
-                    nurbs->eval(domain.first), welder.points()[slot.v0]);
-                const double to_end = assemble_curved_distance(
-                    nurbs->eval(domain.second), welder.points()[slot.v0]);
-                if (to_end < to_start) slot.nurbs = nurbs->reversed();
-              }
+          if (!piece.arc && piece.has_nurbs) {
+            slot.has_nurbs = true;
+            slot.nurbs = piece.nurbs;
+            // Edge geometry always runs from v0 to v1: a pcurve lists its
+            // points along t0 -> t1, starting at the edge's start vertex. The
+            // face that first defines the edge may walk it either way round,
+            // so orient the stored copy against the welded start point. A closed
+            // edge has both ends on its one seam vertex, so its orientation is
+            // the defining face's loop orientation.
+            if (piece.nurbs.is_valid() &&
+                !assemble_curved_curve_closed(piece.nurbs, tolerance)) {
+              const std::pair<double, double> domain = piece.nurbs.domain();
+              const double to_start = assemble_curved_distance(
+                  piece.nurbs.eval(domain.first), welder.points()[slot.v0]);
+              const double to_end = assemble_curved_distance(
+                  piece.nurbs.eval(domain.second), welder.points()[slot.v0]);
+              if (to_end < to_start) slot.nurbs = piece.nurbs.reversed();
             }
           }
           edges.push_back(slot);
@@ -964,16 +1063,10 @@ inline Result<Brep> assemble_curved_impl(std::span<const CurvedAssembledFace> fa
         // carry a NURBS curve and it compares equal, or neither does. A face
         // that traverses the edge the other way round may hand its curve over
         // reversed, so the comparison accepts either orientation.
-        const std::vector<std::vector<std::optional<NurbsCurve>>>& face_curves =
-            faces[use.face].curve_spans;
-        std::optional<NurbsCurve> other_curve;
-        if (use.loop < face_curves.size() && piece.start < face_curves[use.loop].size()) {
-          other_curve = face_curves[use.loop][piece.start];
-        }
-        bool matches = other_curve.has_value() == slot.has_nurbs;
+        bool matches = piece.has_nurbs == slot.has_nurbs;
         if (matches && slot.has_nurbs) {
-          matches = assemble_curved_same_curve(*other_curve, slot.nurbs, tolerance) ||
-                    assemble_curved_same_curve(other_curve->reversed(), slot.nurbs, tolerance);
+          matches = assemble_curved_same_curve(piece.nurbs, slot.nurbs, tolerance) ||
+                    assemble_curved_same_curve(piece.nurbs.reversed(), slot.nurbs, tolerance);
         }
         if (!matches) {
           return Error{Errc::invalid_topology,
@@ -1006,6 +1099,15 @@ inline Result<Brep> assemble_curved_impl(std::span<const CurvedAssembledFace> fa
             (piece.sweep < 0.0 ? -1.0 : 1.0) * (alignment >= 0.0 ? 1.0 : -1.0);
         const double slot_direction = slot.sweep < 0.0 ? -1.0 : 1.0;
         use.reversed = piece_direction != slot_direction;
+      } else if (slot.v0 == slot.v1) {
+        // A closed edge has one vertex, so the endpoints cannot tell the
+        // direction; the payload orientation carries it.
+        bool backward = false;
+        if (slot.has_nurbs && piece.has_nurbs) {
+          backward = assemble_curved_same_curve(piece.nurbs.reversed(), slot.nurbs, tolerance) &&
+                     !assemble_curved_same_curve(piece.nurbs, slot.nurbs, tolerance);
+        }
+        use.reversed = backward;
       } else {
         use.reversed = use.v0 != slot.v0;
       }
