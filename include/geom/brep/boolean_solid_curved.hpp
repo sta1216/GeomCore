@@ -237,6 +237,80 @@ struct CurvedBooleanFaceInfo {
   CurvedBooleanBounds bounds{};
 };
 
+// A rational NURBS patch with positive weights lies in the convex hull of its
+// control points, and a face lies inside its bounding box. A plane that has the
+// whole NURBS operand on one closed side (every NURBS control point and every
+// face bounding-box corner within tolerance or on the far side, at least one
+// beyond tolerance) cannot cut that operand: a NURBS patch of the operand can
+// only touch it tangentially. The intersector has no tangent-contact
+// classification for a NURBS patch and cannot trace a frame where the two
+// surface normals are parallel, so such a pair is skipped instead. A plane that
+// crosses the operand, or only touches one patch while the operand lies on both
+// sides of it (a plane through the prism's vertical seams), returns false and
+// still goes to SSI. A plane that contains a whole NURBS face is coplanar
+// contact, not tangent contact, and is also left to SSI so its existing
+// diagnostic is unchanged.
+inline bool curved_boolean_nurbs_plane_tangent_contact(
+    const CurvedBooleanFaceInfo& face_a, const CurvedBooleanFaceInfo& face_b,
+    const std::vector<CurvedBooleanFaceInfo>& infos_a,
+    const std::vector<CurvedBooleanFaceInfo>& infos_b, double tolerance) noexcept {
+  const NurbsSurface* nurbs = nullptr;
+  const Plane3* plane = nullptr;
+  const std::vector<CurvedBooleanFaceInfo>* operand = nullptr;
+  if (const NurbsSurface* nurbs_a = std::get_if<NurbsSurface>(face_a.surface)) {
+    nurbs = nurbs_a;
+    plane = std::get_if<Plane3>(face_b.surface);
+    operand = &infos_a;
+  } else if (const NurbsSurface* nurbs_b = std::get_if<NurbsSurface>(face_b.surface)) {
+    nurbs = nurbs_b;
+    plane = std::get_if<Plane3>(face_a.surface);
+    operand = &infos_b;
+  }
+  if (nurbs == nullptr || plane == nullptr || !nurbs->is_valid()) return false;
+  const double length = std::sqrt(plane->normal[0] * plane->normal[0] +
+                                  plane->normal[1] * plane->normal[1] +
+                                  plane->normal[2] * plane->normal[2]);
+  if (!(length > 0.0) || !std::isfinite(length) || !std::isfinite(plane->offset)) {
+    return false;
+  }
+  double lowest = std::numeric_limits<double>::infinity();
+  double highest = -std::numeric_limits<double>::infinity();
+  auto take = [&](const Point3d& point, double& distance) {
+    distance = plane->signed_distance(point);
+    if (!std::isfinite(distance)) return false;
+    lowest = std::min(lowest, distance);
+    highest = std::max(highest, distance);
+    return true;
+  };
+  for (const CurvedBooleanFaceInfo& face : *operand) {
+    if (const NurbsSurface* other = std::get_if<NurbsSurface>(face.surface)) {
+      if (!other->is_valid()) return false;
+      double face_lowest = std::numeric_limits<double>::infinity();
+      double face_highest = -std::numeric_limits<double>::infinity();
+      for (std::size_t i = 0; i < other->nu(); ++i) {
+        for (std::size_t j = 0; j < other->nv(); ++j) {
+          double distance = 0.0;
+          if (!take(other->control(i, j), distance)) return false;
+          face_lowest = std::min(face_lowest, distance);
+          face_highest = std::max(face_highest, distance);
+        }
+      }
+      if (face_lowest >= -tolerance && face_highest <= tolerance) return false;
+      continue;
+    }
+    for (int corner = 0; corner < 8; ++corner) {
+      Point3d point;
+      for (int axis = 0; axis < 3; ++axis) {
+        point[axis] = (corner & (1 << axis)) != 0 ? face.bounds.hi[axis] : face.bounds.lo[axis];
+      }
+      double distance = 0.0;
+      if (!take(point, distance)) return false;
+    }
+  }
+  return (lowest >= -tolerance && highest > tolerance) ||
+         (highest <= tolerance && lowest < -tolerance);
+}
+
 // Defined below; forward-declared so the rim normalisation can use it.
 inline std::vector<Point3d> curved_boolean_rim_samples(const CircleCurve3& circle, double t0,
                                                        double t1, double deflection);
@@ -1542,6 +1616,51 @@ inline std::vector<std::vector<Point2d>> curved_boolean_clip_pair(
     }
   }
   flush();
+  }
+  // `trim_face_uv_inside` counts a sample within `tolerance` of a ring as
+  // inside so that a point on the boundary belongs to the face. A cut that
+  // only grazes a trimmed region - a line tangent to a circular trim whose
+  // samples sit in that band - then forms a short piece whose every vertex is
+  // inside only through the tolerance. It is not an interior cut and the
+  // splitter would reject its open ends. Keep only pieces with a vertex
+  // strictly inside both regions by ring parity.
+  if (!pieces.empty()) {
+    const auto strict_inside = [](const std::vector<std::vector<Point2d>>& rings,
+                                  const Point2d& uv) {
+      bool inside = false;
+      for (const std::vector<Point2d>& ring : rings) {
+        if (face_query_point_in_ring(ring, uv)) inside = !inside;
+      }
+      return inside;
+    };
+    std::vector<std::vector<Point2d>> interior_pieces;
+    interior_pieces.reserve(pieces.size());
+    for (std::vector<Point2d>& piece : pieces) {
+      bool interior = false;
+      for (const Point2d& uv : piece) {
+        if (!strict_inside(loops, uv)) continue;
+        const Result<Point3d> point = face_uv_eval(face.projection, uv);
+        if (!point.has_value()) continue;
+        const Result<Point2d> project =
+            face_uv_project(other.projection, point.value(), uv[0], true);
+        if (!project.has_value()) continue;
+        Point2d foreign_uv = project.value();
+        if (other.projection.periodic_u()) {
+          foreign_uv[0] = trim_face_wrap_periodic(foreign_uv[0], other.u[0],
+                                                  other.u[1] - other.u[0]);
+        }
+        if (other.projection.periodic_v()) {
+          foreign_uv[1] = trim_face_wrap_periodic(foreign_uv[1], other.v[0],
+                                                  other.v[1] - other.v[0]);
+        }
+        if (strict_inside(other_loops, foreign_uv)) {
+          interior = true;
+          break;
+        }
+      }
+      if (interior) interior_pieces.push_back(std::move(piece));
+    }
+    pieces.swap(interior_pieces);
   }
   // The intersector traces within the surfaces' parameter rectangles, so an end
   // of the clipped chain can sit a few micro-units inside the true boundary
@@ -3215,6 +3334,15 @@ inline Result<CurvedBooleanResult> boolean_solid_curved(const Brep& a, SolidId a
         continue;
       }
       ++report.face_pairs;
+
+      // When a plane has the whole NURBS operand on one closed side it cannot
+      // cut that operand: the pair only touches the plane tangentially. Skip
+      // that pair instead of asking the intersector for a curve that does not
+      // exist (see curved_boolean_nurbs_plane_tangent_contact).
+      if (detail::curved_boolean_nurbs_plane_tangent_contact(face_a, face_b, infos_a,
+                                                             infos_b, tolerance)) {
+        continue;
+      }
 
       SsiPatch patch_a;
       patch_a.surface = *face_a.surface;
