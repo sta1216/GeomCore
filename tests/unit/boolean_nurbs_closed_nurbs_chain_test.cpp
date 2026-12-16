@@ -521,14 +521,7 @@ TEST_CASE("a coarse boolean tolerance heals NURBS slab runs without swallowing n
         expected = prism_volume + box_spec.box_volume - box_spec.intersection_volume;
       }
       CHECK(relative_gap(volume_of(brep), expected) <= kCoarseVolumeGap);
-      // The 1e-3 union keeps a straight cap-to-wall seam at the trim corner
-      // where the coarse 1e-2 tessellation emits a degenerate collinear sliver
-      // on both adjacent faces (the B-rep itself validates and 5e-3/2e-3/1e-3
-      // deflections are watertight). Check the union at the finer deflection
-      // instead of weakening the watertightness contract.
-      check_watertight(operation.name, brep,
-                       operation.op == geom::SolidBooleanOp::union_ ? kCoarseBooleanTolerance
-                                                                   : kTessellationDeflection);
+      check_watertight(operation.name, brep);
     }
   }
 }
