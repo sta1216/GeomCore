@@ -576,6 +576,64 @@ TEST_CASE("coplanar box caps: nested same-direction caps select the outer or inn
   }
 }
 
+// M4o (D2a): the strictly nested inner cap cuts a cavity into the outer cap.
+// Difference and symmetric difference keep the outer box with the inner solid
+// removed; the inner cap is dropped and the outer cap is split along the inner
+// rim and healed back to the exact NURBS/straight boundary of the walls.
+TEST_CASE("coplanar box caps: strictly nested outer-minus-inner caps are trimmed and healed") {
+  const Brep prism = section_prism();
+  const auto box_result = geom::make_box(geom::Point3d{-1.5, -1.5, 0.0},
+                                         geom::Point3d{1.5, 1.5, 2.0}, 1e-9);
+  const auto inner_result = geom::make_box(geom::Point3d{-1.0, -1.0, 0.0},
+                                           geom::Point3d{1.0, 1.0, 2.0}, 1e-9);
+  REQUIRE(box_result.has_value());
+  REQUIRE(inner_result.has_value());
+  const Brep& box = box_result.value();
+  const Brep& inner = inner_result.value();
+  const double prism_volume = 2.0 * std::numbers::pi;
+  const double outer_volume = 18.0;
+  const auto check_trimmed = [&](const char* name, const Brep& left, const Brep& right,
+                                 geom::SolidBooleanOp op, double expected_volume,
+                                 double tolerance) {
+    CAPTURE(tolerance);
+    CAPTURE(name);
+    const auto result = boolean(left, right, op, tolerance);
+    REQUIRE_MESSAGE(result.has_value(), name << ": " << result.error().message);
+    const Brep& brep = result.value();
+    CHECK(brep.face_count() == 10);
+    CHECK(brep.edge_count() == 24);
+    const geom::ValidationReport valid = geom::validate_topology(brep);
+    CHECK_MESSAGE(valid.ok(), name << ": topology is not valid");
+    CHECK(relative_gap(volume_of(brep), expected_volume) <= kPartialRunVolumeGap);
+    check_watertight(name, brep);
+  };
+  for (const double tolerance : {1e-7, 1e-5, 1e-3}) {
+    check_trimmed("box - prism difference", box, prism, geom::SolidBooleanOp::difference,
+                  outer_volume - prism_volume, tolerance);
+    check_trimmed("box - prism symmetric difference", box, prism,
+                  geom::SolidBooleanOp::symmetric_difference, outer_volume - prism_volume,
+                  tolerance);
+    check_trimmed("prism - box symmetric difference", prism, box,
+                  geom::SolidBooleanOp::symmetric_difference, outer_volume - prism_volume,
+                  tolerance);
+    check_trimmed("box - inner box difference", box, inner, geom::SolidBooleanOp::difference,
+                  outer_volume - 8.0, tolerance);
+    check_trimmed("box - inner box symmetric difference", box, inner,
+                  geom::SolidBooleanOp::symmetric_difference, outer_volume - 8.0, tolerance);
+    check_trimmed("inner box - box symmetric difference", inner, box,
+                  geom::SolidBooleanOp::symmetric_difference, outer_volume - 8.0, tolerance);
+  }
+  // The complementary direction remains the D1 empty result at every tolerance.
+  for (const double tolerance : {1e-7, 1e-5, 1e-3}) {
+    for (const Brep* inner_solid : {&prism, &inner}) {
+      const auto empty = boolean(*inner_solid, box, geom::SolidBooleanOp::difference, tolerance);
+      REQUIRE_FALSE(empty.has_value());
+      CHECK(empty.error().code == geom::Errc::numeric_failure);
+      CHECK(std::string{empty.error().message} == "boolean_solid_curved: result is empty");
+    }
+  }
+}
+
 // M4o (D1): only strictly nested same-direction planar pairs are handled. The
 // remaining coplanar contacts must keep the existing unsupported diagnosis.
 TEST_CASE("coplanar box caps: unsupported contacts keep the existing coplanar diagnosis") {
@@ -603,12 +661,6 @@ TEST_CASE("coplanar box caps: unsupported contacts keep the existing coplanar di
           "boolean_solid_curved: coplanar face contact is not supported yet");
   };
 
-  // Cutting an outer coplanar face by the strictly nested inner cap would need
-  // an outer-minus-inner split that D1 deliberately leaves unsupported.
-  expect_coplanar_error(boolean(outer, prism, geom::SolidBooleanOp::difference));
-  expect_coplanar_error(boolean(prism, outer, geom::SolidBooleanOp::symmetric_difference));
-  expect_coplanar_error(boolean(outer, prism, geom::SolidBooleanOp::symmetric_difference));
-
   // Partial overlap and boundary contact are not strict containment.
   expect_coplanar_error(boolean(prism, partial, geom::SolidBooleanOp::union_));
   expect_coplanar_error(boolean(partial, prism, geom::SolidBooleanOp::union_));
@@ -618,4 +670,17 @@ TEST_CASE("coplanar box caps: unsupported contacts keep the existing coplanar di
   // to the prism bottom cap; the pair must still be refused as coplanar contact.
   expect_coplanar_error(boolean(prism, below, geom::SolidBooleanOp::union_));
   expect_coplanar_error(boolean(below, prism, geom::SolidBooleanOp::union_));
+
+  // Identical faces are not strictly nested, and a partial overlap in the
+  // outer-minus-inner direction is still general coplanar overlap in D2a.
+  expect_coplanar_error(boolean(outer, outer, geom::SolidBooleanOp::difference));
+  expect_coplanar_error(boolean(outer, partial, geom::SolidBooleanOp::difference));
+  expect_coplanar_error(boolean(outer, partial, geom::SolidBooleanOp::symmetric_difference));
+
+  // A cylinder cap is strictly inside the box cap, but its rim carrier is a
+  // CircleCurve3, which D2a deliberately leaves outside the trim path.
+  const auto cylinder_result = geom::make_cylinder(
+      geom::Point3d{0.0, 0.0, 0.0}, geom::Vec3d{0.0, 0.0, 1.0}, 0.5, 2.0, 1e-9);
+  REQUIRE(cylinder_result.has_value());
+  expect_coplanar_error(boolean(outer, cylinder_result.value(), geom::SolidBooleanOp::difference));
 }

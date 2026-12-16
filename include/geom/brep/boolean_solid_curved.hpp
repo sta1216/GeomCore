@@ -88,6 +88,7 @@
 
 #include <geom/brep/assemble_curved.hpp>
 #include <geom/brep/boolean_solid.hpp>
+#include <geom/brep/detail/nurbs_chord_sampling.hpp>
 #include <geom/brep/detail/ssi_patch.hpp>
 #include <geom/brep/detail/ssi_solver.hpp>
 #include <geom/brep/detail/ssi_surface.hpp>
@@ -2908,11 +2909,12 @@ inline std::vector<std::vector<std::optional<std::vector<Point2d>>>> curved_bool
   return spans;
 }
 
-// M4o (D1): whole-face decision for a coincident planar pair. Only planar
-// faces with the same unreversed surface direction and a strict nesting of
-// their trimmed regions are handled; every other coplanar contact is left to
-// the SSI coincident diagnosis.
-enum class CurvedBooleanCoplanarAction { none, keep, drop };
+// M4o (D1/D2a): decision for a coincident planar pair. Only planar faces with
+// the same unreversed surface direction and a strict nesting of their trimmed
+// regions are handled; every other coplanar contact is left to the SSI
+// coincident diagnosis. `trim` keeps the outer face after cutting the strictly
+// nested inner footprint out of it.
+enum class CurvedBooleanCoplanarAction { none, keep, drop, trim };
 
 struct CurvedBooleanCoplanarPairActions {
   CurvedBooleanCoplanarAction a = CurvedBooleanCoplanarAction::none;
@@ -3048,12 +3050,14 @@ inline CurvedBooleanCoplanarPairActions curved_boolean_coplanar_actions(
       inner = CurvedBooleanCoplanarAction::keep;
       break;
     case SolidBooleanOp::difference:
-      if (!a_is_inner) return actions;
-      outer = CurvedBooleanCoplanarAction::drop;
+      outer = a_is_inner ? CurvedBooleanCoplanarAction::drop
+                         : CurvedBooleanCoplanarAction::trim;
       inner = CurvedBooleanCoplanarAction::drop;
       break;
     case SolidBooleanOp::symmetric_difference:
-      return actions;
+      outer = CurvedBooleanCoplanarAction::trim;
+      inner = CurvedBooleanCoplanarAction::drop;
+      break;
   }
   if (a_is_inner) {
     actions.a = inner;
@@ -3063,6 +3067,157 @@ inline CurvedBooleanCoplanarPairActions curved_boolean_coplanar_actions(
     actions.b = inner;
   }
   return actions;
+}
+
+// M4o (D2a): an outer cap strictly containing the inner cap is trimmed along
+// the inner cap's single boundary loop. The loop must be made of whole
+// LineCurve3 or NurbsCurve carriers; the cuts use the inner curve projected
+// into the outer cap's plane.
+inline bool curved_boolean_coplanar_single_loop(const Brep& brep,
+                                                const CurvedBooleanFaceInfo& info) noexcept {
+  if (info.loops.size() != 1u || info.synthetic_domain || !brep.face_alive(info.id)) {
+    return false;
+  }
+  const Face& face = brep.face(info.id);
+  if (face.first_loop.is_null() || !brep.loop_alive(face.first_loop)) return false;
+  const Loop& loop = brep.loop(face.first_loop);
+  if (!loop.next.is_null() || loop.start.is_null() || !brep.coedge_alive(loop.start)) {
+    return false;
+  }
+  CoedgeId current = loop.start;
+  std::size_t count = 0u;
+  do {
+    if (!brep.coedge_alive(current)) return false;
+    const Coedge& coedge = brep.coedge(current);
+    if (coedge.loop != face.first_loop || coedge.edge.is_null() ||
+        !brep.edge_alive(coedge.edge)) {
+      return false;
+    }
+    ++count;
+    if (count > brep.coedge_count()) return false;
+    current = coedge.next;
+  } while (current != loop.start);
+  return count > 0u;
+}
+
+inline bool curved_boolean_coplanar_trim_supported(const Brep& inner,
+                                                   const CurvedBooleanFaceInfo& inner_info,
+                                                   const PlaneFrame& outer_frame,
+                                                   double tolerance) noexcept {
+  if (!curved_boolean_coplanar_single_loop(inner, inner_info)) return false;
+  const Loop& loop = inner.loop(inner.face(inner_info.id).first_loop);
+  const GeometryStore& geometry = inner.geometry();
+  CoedgeId current = loop.start;
+  std::size_t count = 0u;
+  do {
+    const Coedge& coedge = inner.coedge(current);
+    const Edge& edge = inner.edge(coedge.edge);
+    if (edge.curve == kNoGeometry || edge.curve >= geometry.curves.size()) return false;
+    if (!std::isfinite(edge.t0) || !std::isfinite(edge.t1) || !(edge.t0 < edge.t1)) {
+      return false;
+    }
+    const CurveGeometry& carrier = geometry.curves[edge.curve];
+    if (const auto* line = std::get_if<LineCurve3>(&carrier)) {
+      if (!line->is_valid()) return false;
+      for (const double parameter : {edge.t0, edge.t1}) {
+        const Point3d point = line->eval(parameter);
+        if (!(std::abs(dot(point - outer_frame.origin, outer_frame.normal)) <= tolerance)) {
+          return false;
+        }
+      }
+    } else if (const auto* curve = std::get_if<NurbsCurve>(&carrier)) {
+      if (!curve->is_valid()) return false;
+      const auto [first, last] = curve->domain();
+      if (!(edge.t0 <= first) || !(edge.t1 >= last)) return false;
+      for (const Point3d& point : curve->control_points()) {
+        if (!(std::abs(dot(point - outer_frame.origin, outer_frame.normal)) <= tolerance)) {
+          return false;
+        }
+      }
+    } else {
+      return false;
+    }
+    ++count;
+    if (count > inner.coedge_count()) return false;
+    current = coedge.next;
+  } while (current != loop.start);
+  return count >= 2u;
+}
+
+inline Result<void> curved_boolean_append_coplanar_trim_cuts(
+    const Brep& inner, const CurvedBooleanFaceInfo& inner_info,
+    const CurvedBooleanFaceInfo& outer_info, std::vector<FaceCut>& cuts,
+    std::vector<NurbsCurve>& cut_curves, double tolerance, std::uint32_t& cut_count) {
+  const auto fail = [&]() -> Result<void> {
+    return Error{Errc::unsupported,
+                 "boolean_solid_curved: coplanar face contact is not supported yet",
+                 outer_info.id.index(), inner_info.id.index()};
+  };
+  if (!curved_boolean_coplanar_trim_supported(inner, inner_info, outer_info.projection.frame,
+                                              tolerance)) {
+    return fail();
+  }
+  const Loop& loop = inner.loop(inner.face(inner_info.id).first_loop);
+  const PlaneFrame& frame = outer_info.projection.frame;
+  std::vector<FaceCut> added_cuts;
+  std::vector<NurbsCurve> added_curves;
+  CoedgeId current = loop.start;
+  std::size_t count = 0u;
+  do {
+    const Coedge& coedge = inner.coedge(current);
+    const Edge& edge = inner.edge(coedge.edge);
+    const CurveGeometry& stored = inner.geometry().curves[edge.curve];
+    NurbsCurve oriented;
+    bool straight = false;
+    if (const auto* line = std::get_if<LineCurve3>(&stored)) {
+      Point3d p0 = line->eval(edge.t0);
+      Point3d p1 = line->eval(edge.t1);
+      if (coedge.reversed) std::swap(p0, p1);
+      oriented = NurbsCurve(1, {0.0, 0.0, 1.0, 1.0}, {p0, p1}, {1.0, 1.0});
+      straight = true;
+    } else {
+      const auto* curve = std::get_if<NurbsCurve>(&stored);
+      if (curve == nullptr) return fail();
+      oriented = coedge.reversed ? curve->reversed() : *curve;
+    }
+    if (!oriented.is_valid()) return fail();
+    const auto [first, last] = oriented.domain();
+    std::vector<Point3d> samples;
+    if (straight) {
+      samples.push_back(oriented.eval(first));
+      samples.push_back(oriented.eval(last));
+    } else {
+      for (const double parameter :
+           nurbs_chord_parameters(oriented, first, last, tolerance, 16384u)) {
+        samples.push_back(oriented.eval(parameter));
+      }
+    }
+    std::vector<Point2d> uv;
+    uv.reserve(samples.size());
+    for (const Point3d& sample : samples) {
+      const Point3d on_plane =
+          sample - frame.normal * dot(sample - frame.origin, frame.normal);
+      uv.push_back(plane_frame_to_2d(frame, on_plane));
+    }
+    if (!curved_boolean_push_cut(added_cuts, std::move(uv), tolerance)) return fail();
+    std::vector<Point3d> controls;
+    controls.reserve(oriented.control_points().size());
+    for (const Point3d& control : oriented.control_points()) {
+      controls.push_back(control - frame.normal * dot(control - frame.origin, frame.normal));
+    }
+    NurbsCurve payload(oriented.degree(), oriented.knots(), std::move(controls),
+                       oriented.weights());
+    if (!payload.is_valid()) return fail();
+    added_curves.push_back(std::move(payload));
+    ++count;
+    if (count > inner.coedge_count()) return fail();
+    current = coedge.next;
+  } while (current != loop.start);
+  if (added_cuts.empty() || added_cuts.size() != added_curves.size()) return fail();
+  cuts.insert(cuts.end(), added_cuts.begin(), added_cuts.end());
+  cut_curves.insert(cut_curves.end(), added_curves.begin(), added_curves.end());
+  cut_count += static_cast<std::uint32_t>(added_cuts.size());
+  return Result<void>{};
 }
 
 }  // namespace detail
@@ -3368,6 +3523,104 @@ inline Result<CurvedBooleanResult> boolean_solid_curved(const Brep& a, SolidId a
   // flag used to reject every NURBS-bounded solid whose caps meet a closed cutter.
   const bool nurbs_chains =
       detail::curved_boolean_has_nurbs(infos_a) || detail::curved_boolean_has_nurbs(infos_b);
+
+  // Membership is decided against a triangulated copy of the other operand.
+  const Result<TriMesh> mesh_a = detail::curved_boolean_solid_mesh(a, infos_a, tolerance);
+  if (!mesh_a.has_value()) {
+    record_failure();
+    return mesh_a.error();
+  }
+  const Result<TriMesh> mesh_b = detail::curved_boolean_solid_mesh(b, infos_b, tolerance);
+  if (!mesh_b.has_value()) {
+    record_failure();
+    return mesh_b.error();
+  }
+
+  double scale = 0.0;
+  for (const detail::CurvedBooleanFaceInfo& info : infos_a) {
+    for (std::size_t axis = 0; axis < 3; ++axis) {
+      scale = std::max(scale, info.bounds.hi[axis] - info.bounds.lo[axis]);
+    }
+  }
+  for (const detail::CurvedBooleanFaceInfo& info : infos_b) {
+    for (std::size_t axis = 0; axis < 3; ++axis) {
+      scale = std::max(scale, info.bounds.hi[axis] - info.bounds.lo[axis]);
+    }
+  }
+  if (!(scale > 0.0)) scale = 1.0;
+
+  // Decide the strictly nested, same-direction planar pairs before SSI runs.
+  // D1 keeps or drops whole faces; D2a trims the outer cap of an outer-minus-
+  // inner pair along the inner cap's boundary. A handled face's other face
+  // pairs must not hand it to the cut machinery. Conflicting actions or trim
+  // partners keep the existing coplanar error.
+  std::vector<detail::CurvedBooleanCoplanarAction> coplanar_a(
+      infos_a.size(), detail::CurvedBooleanCoplanarAction::none);
+  std::vector<detail::CurvedBooleanCoplanarAction> coplanar_b(
+      infos_b.size(), detail::CurvedBooleanCoplanarAction::none);
+  constexpr std::size_t kNoCoplanarTrim = std::numeric_limits<std::size_t>::max();
+  std::vector<std::size_t> trim_partner_a(infos_a.size(), kNoCoplanarTrim);
+  std::vector<std::size_t> trim_partner_b(infos_b.size(), kNoCoplanarTrim);
+  for (std::size_t ia = 0; ia < infos_a.size(); ++ia) {
+    for (std::size_t ib = 0; ib < infos_b.size(); ++ib) {
+      if (!detail::curved_boolean_bounds_overlap(infos_a[ia].bounds, infos_b[ib].bounds,
+                                                 tolerance)) {
+        continue;
+      }
+      const detail::CurvedBooleanCoplanarPairActions pair =
+          detail::curved_boolean_coplanar_actions(a, infos_a[ia], b, infos_b[ib], op,
+                                                  tolerance, scale);
+      const auto none = detail::CurvedBooleanCoplanarAction::none;
+      if (pair.a == none && pair.b == none) continue;
+      const bool conflict_a =
+          pair.a != none && coplanar_a[ia] != none && coplanar_a[ia] != pair.a;
+      const bool conflict_b =
+          pair.b != none && coplanar_b[ib] != none && coplanar_b[ib] != pair.b;
+      if (conflict_a || conflict_b) {
+        record_failure();
+        return Error{Errc::unsupported,
+                     "boolean_solid_curved: coplanar face contact is not supported yet",
+                     infos_a[ia].id.index(), infos_b[ib].id.index()};
+      }
+      if (pair.a == detail::CurvedBooleanCoplanarAction::trim ||
+          pair.b == detail::CurvedBooleanCoplanarAction::trim) {
+        if (trim_partner_a[ia] != kNoCoplanarTrim || trim_partner_b[ib] != kNoCoplanarTrim) {
+          record_failure();
+          return Error{Errc::unsupported,
+                       "boolean_solid_curved: coplanar face contact is not supported yet",
+                       infos_a[ia].id.index(), infos_b[ib].id.index()};
+        }
+        const bool a_is_outer = pair.a == detail::CurvedBooleanCoplanarAction::trim;
+        const detail::CurvedBooleanFaceInfo& outer_info = a_is_outer ? infos_a[ia] : infos_b[ib];
+        const detail::CurvedBooleanFaceInfo& inner_info = a_is_outer ? infos_b[ib] : infos_a[ia];
+        const Brep& outer_brep = a_is_outer ? a : b;
+        const Brep& inner_brep = a_is_outer ? b : a;
+        if (!detail::curved_boolean_coplanar_single_loop(outer_brep, outer_info) ||
+            !detail::curved_boolean_coplanar_trim_supported(inner_brep, inner_info,
+                                                             outer_info.projection.frame,
+                                                             tolerance)) {
+          record_failure();
+          return Error{Errc::unsupported,
+                       "boolean_solid_curved: coplanar face contact is not supported yet",
+                       infos_a[ia].id.index(), infos_b[ib].id.index()};
+        }
+        trim_partner_a[ia] = ib;
+        trim_partner_b[ib] = ia;
+      }
+      if (pair.a != none) coplanar_a[ia] = pair.a;
+      if (pair.b != none) coplanar_b[ib] = pair.b;
+    }
+  }
+
+  // A curved fragment whose result interior lies on the side its own surface
+  // normal points to must be emitted with a flipped normal, and this driver has
+  // no reparameterization for a curved surface (see the harvest lambda below).
+  // Decide that from the operation and the operand bounds before any cut work:
+  // such a fragment is discarded anyway, and a cut that cannot be traced would
+  // otherwise mask the real limitation with a numeric failure. This runs after
+  // the coplanar decision so an unsupported nested cap (for example a
+  // CircleCurve3-bounded inner wall) keeps the coplanar refusal rather than
+  // being masked by a flipped-wall refusal.
   {
     const auto operand_bounds =
         [](const std::vector<detail::CurvedBooleanFaceInfo>& infos) {
@@ -3441,65 +3694,6 @@ inline Result<CurvedBooleanResult> boolean_solid_curved(const Brep& a, SolidId a
     }
   }
 
-  // Membership is decided against a triangulated copy of the other operand.
-  const Result<TriMesh> mesh_a = detail::curved_boolean_solid_mesh(a, infos_a, tolerance);
-  if (!mesh_a.has_value()) {
-    record_failure();
-    return mesh_a.error();
-  }
-  const Result<TriMesh> mesh_b = detail::curved_boolean_solid_mesh(b, infos_b, tolerance);
-  if (!mesh_b.has_value()) {
-    record_failure();
-    return mesh_b.error();
-  }
-
-  double scale = 0.0;
-  for (const detail::CurvedBooleanFaceInfo& info : infos_a) {
-    for (std::size_t axis = 0; axis < 3; ++axis) {
-      scale = std::max(scale, info.bounds.hi[axis] - info.bounds.lo[axis]);
-    }
-  }
-  for (const detail::CurvedBooleanFaceInfo& info : infos_b) {
-    for (std::size_t axis = 0; axis < 3; ++axis) {
-      scale = std::max(scale, info.bounds.hi[axis] - info.bounds.lo[axis]);
-    }
-  }
-  if (!(scale > 0.0)) scale = 1.0;
-
-  // Decide the strictly nested, same-direction planar pairs before SSI runs.
-  // A handled face is kept or dropped whole, so its other face pairs must not
-  // hand it to the cut machinery. A face selected differently by two pairs is
-  // an overlap D1 does not support and keeps the existing coplanar error.
-  std::vector<detail::CurvedBooleanCoplanarAction> coplanar_a(
-      infos_a.size(), detail::CurvedBooleanCoplanarAction::none);
-  std::vector<detail::CurvedBooleanCoplanarAction> coplanar_b(
-      infos_b.size(), detail::CurvedBooleanCoplanarAction::none);
-  for (std::size_t ia = 0; ia < infos_a.size(); ++ia) {
-    for (std::size_t ib = 0; ib < infos_b.size(); ++ib) {
-      if (!detail::curved_boolean_bounds_overlap(infos_a[ia].bounds, infos_b[ib].bounds,
-                                                 tolerance)) {
-        continue;
-      }
-      const detail::CurvedBooleanCoplanarPairActions pair =
-          detail::curved_boolean_coplanar_actions(a, infos_a[ia], b, infos_b[ib], op,
-                                                  tolerance, scale);
-      const auto none = detail::CurvedBooleanCoplanarAction::none;
-      if (pair.a == none && pair.b == none) continue;
-      const bool conflict_a =
-          pair.a != none && coplanar_a[ia] != none && coplanar_a[ia] != pair.a;
-      const bool conflict_b =
-          pair.b != none && coplanar_b[ib] != none && coplanar_b[ib] != pair.b;
-      if (conflict_a || conflict_b) {
-        record_failure();
-        return Error{Errc::unsupported,
-                     "boolean_solid_curved: coplanar face contact is not supported yet",
-                     infos_a[ia].id.index(), infos_b[ib].id.index()};
-      }
-      if (pair.a != none) coplanar_a[ia] = pair.a;
-      if (pair.b != none) coplanar_b[ib] = pair.b;
-    }
-  }
-
   SsiOptions ssi_options;
   ssi_options.tolerance = tolerance;
   ssi_options.analytic_sphere_plane = false;
@@ -3515,6 +3709,39 @@ inline Result<CurvedBooleanResult> boolean_solid_curved(const Brep& a, SolidId a
   // edge per SSI sample.
   std::vector<std::vector<NurbsCurve>> cut_curves_a(infos_a.size());
   std::vector<std::vector<NurbsCurve>> cut_curves_b(infos_b.size());
+
+  // D2a: put the strict inner boundary onto the outer cap before SSI runs.
+  // The outer cap is already excluded from SSI by its trim action.
+  for (std::size_t ia = 0; ia < infos_a.size(); ++ia) {
+    if (coplanar_a[ia] != detail::CurvedBooleanCoplanarAction::trim) continue;
+    const std::size_t ib = trim_partner_a[ia];
+    if (ib >= infos_b.size()) {
+      record_failure();
+      return Error{Errc::unsupported,
+                   "boolean_solid_curved: coplanar face contact is not supported yet", 0u, 0u};
+    }
+    const Result<void> added = detail::curved_boolean_append_coplanar_trim_cuts(
+        b, infos_b[ib], infos_a[ia], cuts_a[ia], cut_curves_a[ia], tolerance, report.cuts);
+    if (!added.has_value()) {
+      record_failure();
+      return added.error();
+    }
+  }
+  for (std::size_t ib = 0; ib < infos_b.size(); ++ib) {
+    if (coplanar_b[ib] != detail::CurvedBooleanCoplanarAction::trim) continue;
+    const std::size_t ia = trim_partner_b[ib];
+    if (ia >= infos_a.size()) {
+      record_failure();
+      return Error{Errc::unsupported,
+                   "boolean_solid_curved: coplanar face contact is not supported yet", 0u, 0u};
+    }
+    const Result<void> added = detail::curved_boolean_append_coplanar_trim_cuts(
+        a, infos_a[ia], infos_b[ib], cuts_b[ib], cut_curves_b[ib], tolerance, report.cuts);
+    if (!added.has_value()) {
+      record_failure();
+      return added.error();
+    }
+  }
 
 
   for (std::size_t ia = 0; ia < infos_a.size(); ++ia) {
@@ -3739,6 +3966,8 @@ inline Result<CurvedBooleanResult> boolean_solid_curved(const Brep& a, SolidId a
                      const std::vector<std::vector<CircleCurve3>>& circles,
                      const std::vector<std::vector<NurbsCurve>>& cut_curves,
                      const std::vector<detail::CurvedBooleanCoplanarAction>& coplanar_actions,
+                     const std::vector<std::size_t>& coplanar_partners,
+                     const std::vector<detail::CurvedBooleanFaceInfo>& other_infos,
                      const TriMesh& other, bool from_a) -> Result<void> {
     // The operand's faces carry boundary pcurves sampled when it was built, at
     // the tolerance its B-rep records. This cut's tolerance does not refine
@@ -3763,6 +3992,12 @@ inline Result<CurvedBooleanResult> boolean_solid_curved(const Brep& a, SolidId a
       // split/heal/canonicalization path so its exact arcs and topology keep
       // agreeing with the retained walls.
       const bool keep_whole = coplanar == detail::CurvedBooleanCoplanarAction::keep;
+      const bool trim_outer = coplanar == detail::CurvedBooleanCoplanarAction::trim;
+      const detail::CurvedBooleanFaceInfo* trim_inner = nullptr;
+      if (trim_outer) {
+        const std::size_t partner = coplanar_partners[index];
+        if (partner < other_infos.size()) trim_inner = &other_infos[partner];
+      }
       // A whole-cone operand's base rim is the seam-only chart's synthetic
       // bottom side: it arrives as straight chords while the cone's own base
       // cap already carries the exact analytic arcs. Healing both fragments
@@ -3862,7 +4097,46 @@ inline Result<CurvedBooleanResult> boolean_solid_curved(const Brep& a, SolidId a
         // original face orientation without any flip.
         bool keep_plus = false;
         bool keep_minus = true;
-        if (!keep_whole) {
+        if (trim_outer) {
+          if (trim_inner == nullptr || trim_inner->surface == nullptr ||
+              std::get_if<Plane3>(trim_inner->surface) == nullptr) {
+            record_failure();
+            return Error{Errc::unsupported,
+                         "boolean_solid_curved: coplanar face contact is not supported yet",
+                         info.id.index(), 0u};
+          }
+          const std::vector<std::vector<Point2d>> inner_loops =
+              detail::curved_boolean_region_loops(*trim_inner);
+          bool trim_classified = false;
+          bool inside_inner = false;
+          for (const Point2d& candidate :
+               detail::curved_boolean_representatives(fragment.loops_uv)) {
+            const Point3d point = detail::face_uv_eval(info.projection, candidate);
+            const Result<Point2d> projected =
+                detail::face_uv_project(trim_inner->projection, point, 0.0, false);
+            if (!projected.has_value()) {
+              record_failure();
+              return projected.error();
+            }
+            if (detail::trim_face_uv_on_ring(inner_loops, projected.value(), tolerance)) {
+              continue;
+            }
+            inside_inner =
+                detail::trim_face_uv_inside(inner_loops, projected.value(), 0.0);
+            trim_classified = true;
+            break;
+          }
+          if (!trim_classified) {
+            record_failure();
+            return Error{Errc::numeric_failure,
+                         "boolean_solid_curved: fragment representative lies on the other solid",
+                         info.id.index(), 0u};
+          }
+          if (inside_inner) {
+            ++report.dropped;
+            continue;
+          }
+        } else if (!keep_whole) {
           // Classification is a numeric membership test, so a probe point that
           // lands on the other body's shell is ambiguous. Walk the fragment's
           // candidates from the deepest inradius inward and take the first answer.
@@ -4078,13 +4352,15 @@ inline Result<CurvedBooleanResult> boolean_solid_curved(const Brep& a, SolidId a
   };
 
   const Result<void> harvested_a =
-      harvest(a, infos_a, cuts_a, circles_a, cut_curves_a, coplanar_a, mesh_b.value(), true);
+      harvest(a, infos_a, cuts_a, circles_a, cut_curves_a, coplanar_a, trim_partner_a, infos_b,
+              mesh_b.value(), true);
   if (!harvested_a.has_value()) {
     record_failure();
     return harvested_a.error();
   }
   const Result<void> harvested_b =
-      harvest(b, infos_b, cuts_b, circles_b, cut_curves_b, coplanar_b, mesh_a.value(), false);
+      harvest(b, infos_b, cuts_b, circles_b, cut_curves_b, coplanar_b, trim_partner_b, infos_a,
+              mesh_a.value(), false);
   if (!harvested_b.has_value()) {
     record_failure();
     return harvested_b.error();
@@ -4144,8 +4420,23 @@ inline Result<CurvedBooleanResult> boolean_solid_curved(const Brep& a, SolidId a
                  "boolean_solid_curved: result is not a single connected component", 0u, 0u};
   }
 
+  bool has_trim_contact = false;
+  for (const detail::CurvedBooleanCoplanarAction action : coplanar_a) {
+    if (action == detail::CurvedBooleanCoplanarAction::trim) {
+      has_trim_contact = true;
+      break;
+    }
+  }
+  if (!has_trim_contact) {
+    for (const detail::CurvedBooleanCoplanarAction action : coplanar_b) {
+      if (action == detail::CurvedBooleanCoplanarAction::trim) {
+        has_trim_contact = true;
+        break;
+      }
+    }
+  }
   Result<Brep> assembled = assemble_curved_solid(assembled_faces, tolerance);
-  if (!assembled.has_value() && nurbs_chains) {
+  if (!assembled.has_value() && (nurbs_chains || has_trim_contact)) {
     // A NURBS payload edge has its corners snapped by the trim within the junction
     // slack, so its assembled vertices can sit a chord deviation apart and the weld
     // at the plain tolerance splits them. Retry at that slack rather than widening
