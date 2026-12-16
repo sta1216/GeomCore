@@ -400,3 +400,63 @@ TEST_CASE("a fine boolean tolerance heals NURBS slab runs sampled at the operand
     }
   }
 }
+
+// M4l: a box whose four side faces touch the inscribed closed-section prism
+// along vertical tangents. The four NURBS wall patches meet the box side
+// planes tangentially, and at tolerance 1e-3 the traced lines of the cap
+// planes graze the circular cap boundary inside the trim band. Intersection
+// and union are regular solids at every tolerance in the window.
+TEST_CASE("tangent box contact: a NURBS prism and a touching box intersect and unite across the tolerance window") {
+  const Brep prism = section_prism();
+  const auto box_result = geom::make_box(geom::Point3d{-1.0, -1.0, -1.0},
+                                         geom::Point3d{1.0, 1.0, 3.0}, 1e-9);
+  REQUIRE(box_result.has_value());
+  const Brep& box = box_result.value();
+  const double prism_volume = 2.0 * std::numbers::pi;
+  const struct {
+    const char* name;
+    geom::SolidBooleanOp op;
+    double expected_volume;
+  } operations[] = {
+      {"intersection", geom::SolidBooleanOp::intersection, prism_volume},
+      {"union", geom::SolidBooleanOp::union_, 16.0},
+  };
+  for (const double tolerance : {1e-7, 1e-5, 1e-3}) {
+    CAPTURE(tolerance);
+    for (const auto& operation : operations) {
+      CAPTURE(operation.name);
+      const auto result = boolean(prism, box, operation.op, tolerance);
+      REQUIRE_MESSAGE(result.has_value(),
+                      operation.name << ": " << result.error().message);
+      const Brep& brep = result.value();
+      CHECK(brep.face_count() == 6);
+      CHECK(brep.edge_count() == 12);
+      const geom::ValidationReport valid = geom::validate_topology(brep);
+      CHECK_MESSAGE(valid.ok(), operation.name << ": topology is not valid");
+      CHECK(relative_gap(volume_of(brep), operation.expected_volume) <= kPartialRunVolumeGap);
+      check_watertight(operation.name, brep);
+    }
+  }
+}
+
+// M4l: the prism is inscribed in the box, so the differences are legitimately
+// rejected: the box removes the whole prism (empty) and the prism splits the
+// box into four corner columns (not a single connected component). Both must
+// keep their existing diagnosis instead of failing to cut.
+TEST_CASE("tangent box contact: the differences are diagnosed instead of failing to cut") {
+  const Brep prism = section_prism();
+  const auto box_result = geom::make_box(geom::Point3d{-1.0, -1.0, -1.0},
+                                         geom::Point3d{1.0, 1.0, 3.0}, 1e-9);
+  REQUIRE(box_result.has_value());
+  const Brep& box = box_result.value();
+  for (const double tolerance : {1e-7, 1e-5, 1e-3}) {
+    CAPTURE(tolerance);
+    const auto removed = boolean(prism, box, geom::SolidBooleanOp::difference, tolerance);
+    REQUIRE_FALSE(removed.has_value());
+    CHECK(removed.error().message == "boolean_solid_curved: result is empty");
+    const auto remaining = boolean(box, prism, geom::SolidBooleanOp::difference, tolerance);
+    REQUIRE_FALSE(remaining.has_value());
+    CHECK(remaining.error().message ==
+          "boolean_solid_curved: result is not a single connected component");
+  }
+}
