@@ -413,18 +413,24 @@ TEST_CASE("nurbs cone boolean: kept faces keep the operand's pcurves") {
 }
 
 TEST_CASE("nurbs cone boolean: survives the tolerance sweep") {
-  // The cone's stable window is the fine tolerance only: at 1e-4 the welder
-  // refuses the result ("result touches itself along an edge") because the
-  // coarser cone trace samples no longer weld across the cut faces. The design
-  // lets a new cutter narrow the window and record it in the ADR (D4); pinning
-  // both halves keeps a widening visible.
+  // The cone's window holds both 1e-5 and 1e-4: M4m's strict whole-curve healing
+  // window no longer swallows the coarser trace's cut neighbours, so the welder
+  // assembles the 1e-4 results instead of refusing them with a self-touch. The
+  // coarse results agree with the fine ones; pinning both tolerances keeps any
+  // later narrowing visible (M4d-5d D3).
   const geom::Brep prism = section_prism(3.0, kTolerance);
   const geom::Brep cone = cone_cutter();
-  const geom::Result<geom::Brep> coarse =
-      boolean(prism, cone, geom::SolidBooleanOp::intersection, 1e-4);
-  REQUIRE(!coarse.has_value());
-  CHECK(std::string_view(coarse.error().message) ==
-        "boolean_solid_curved: result touches itself along an edge");
+  for (geom::SolidBooleanOp op :
+       {geom::SolidBooleanOp::difference, geom::SolidBooleanOp::intersection,
+        geom::SolidBooleanOp::union_}) {
+    const geom::Result<geom::Brep> fine = boolean(prism, cone, op, kTolerance);
+    REQUIRE_MESSAGE(fine.has_value(), fine.error().message);
+    const geom::Result<geom::Brep> coarse = boolean(prism, cone, op, 1e-4);
+    REQUIRE_MESSAGE(coarse.has_value(), coarse.error().message);
+    CHECK(geom::validate_topology(coarse.value()).ok());
+    CHECK(relative_gap(volume_of(coarse.value(), kTolerance), volume_of(fine.value(), kTolerance)) <=
+          kSweepGap);
+  }
   double first = 0.0;
   double second = 0.0;
   for (double* volume : {&first, &second}) {

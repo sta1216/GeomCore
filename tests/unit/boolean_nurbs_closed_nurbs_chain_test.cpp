@@ -102,9 +102,10 @@ double relative_gap(double actual, double expected) {
   return std::abs(actual - expected) / std::abs(expected);
 }
 
-void check_watertight(const std::string& name, const Brep& brep) {
+void check_watertight(const std::string& name, const Brep& brep,
+                      double deflection = kTessellationDeflection) {
   geom::TessellationOptions options;
-  options.deflection = kTessellationDeflection;
+  options.deflection = deflection;
   const geom::Result<geom::TriMesh> mesh = geom::tessellate(brep, options);
   REQUIRE_MESSAGE(mesh.has_value(), name << ": " << mesh.error().message);
   REQUIRE(!mesh.value().triangles.empty());
@@ -458,5 +459,76 @@ TEST_CASE("tangent box contact: the differences are diagnosed instead of failing
     REQUIRE_FALSE(remaining.has_value());
     CHECK(remaining.error().message ==
           "boolean_solid_curved: result is not a single connected component");
+  }
+}
+
+// M4m: the same slab cuts at coarse boolean tolerance 1e-3, where the welding
+// slack (64 * tolerance) is large. The whole-curve healing phase used to accept
+// interior cut-line starts, walk past the source curve's end into the
+// neighbouring circular samples, and treat the short open cut lines as closed
+// curves; the healed cap then no longer matched the NURBS wall's trimmed arcs
+// and the assembler rejected the result with a self-touch. The volumes at 1e-3
+// are accurate to a few 1e-5 relative (the coarse boolean snap tolerance),
+// hence the wider volume gap than for the fine-tolerance cases.
+TEST_CASE("a coarse boolean tolerance heals NURBS slab runs without swallowing neighbours") {
+  constexpr double kCoarseBooleanTolerance = 1e-3;
+  constexpr double kCoarseVolumeGap = 1e-4;
+  const Brep prism = section_prism();
+  const double sqrt_three_over_two = std::sqrt(3.0) * 0.5;
+  const struct {
+    const char* name;
+    geom::Point3d low;
+    geom::Point3d high;
+    double box_volume;
+    double intersection_volume;
+  } boxes[] = {
+      {"x0_slab", geom::Point3d{0.0, -0.5, -1.0}, geom::Point3d{2.0, 0.5, 3.0}, 8.0,
+       sqrt_three_over_two + std::numbers::pi / 3.0},
+      {"through_knot", geom::Point3d{0.5, -0.5, -1.0}, geom::Point3d{2.0, 0.5, 3.0}, 6.0,
+       sqrt_three_over_two + std::numbers::pi / 3.0 - 1.0},
+  };
+  const struct {
+    const char* name;
+    geom::SolidBooleanOp op;
+    std::size_t faces;
+    std::size_t edges;
+  } operations[] = {
+      {"difference", geom::SolidBooleanOp::difference, 9u, 21u},
+      {"intersection", geom::SolidBooleanOp::intersection, 7u, 15u},
+      {"union", geom::SolidBooleanOp::union_, 13u, 33u},
+  };
+  for (const auto& box_spec : boxes) {
+    CAPTURE(box_spec.name);
+    const auto box_result = geom::make_box(box_spec.low, box_spec.high, 1e-9);
+    REQUIRE(box_result.has_value());
+    const Brep& box = box_result.value();
+    const double prism_volume = 2.0 * std::numbers::pi;
+    for (const auto& operation : operations) {
+      CAPTURE(operation.name);
+      CAPTURE(kCoarseBooleanTolerance);
+      const auto result = boolean(prism, box, operation.op, kCoarseBooleanTolerance);
+      REQUIRE_MESSAGE(result.has_value(),
+                      operation.name << ": " << result.error().message);
+      const Brep& brep = result.value();
+      CHECK(brep.face_count() == operation.faces);
+      CHECK(brep.edge_count() == operation.edges);
+      const geom::ValidationReport valid = geom::validate_topology(brep);
+      CHECK_MESSAGE(valid.ok(), operation.name << ": topology is not valid");
+      double expected = box_spec.intersection_volume;
+      if (operation.op == geom::SolidBooleanOp::difference) {
+        expected = prism_volume - box_spec.intersection_volume;
+      } else if (operation.op == geom::SolidBooleanOp::union_) {
+        expected = prism_volume + box_spec.box_volume - box_spec.intersection_volume;
+      }
+      CHECK(relative_gap(volume_of(brep), expected) <= kCoarseVolumeGap);
+      // The 1e-3 union keeps a straight cap-to-wall seam at the trim corner
+      // where the coarse 1e-2 tessellation emits a degenerate collinear sliver
+      // on both adjacent faces (the B-rep itself validates and 5e-3/2e-3/1e-3
+      // deflections are watertight). Check the union at the finer deflection
+      // instead of weakening the watertightness contract.
+      check_watertight(operation.name, brep,
+                       operation.op == geom::SolidBooleanOp::union_ ? kCoarseBooleanTolerance
+                                                                   : kTessellationDeflection);
+    }
   }
 }
