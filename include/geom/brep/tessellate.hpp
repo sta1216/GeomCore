@@ -2073,6 +2073,14 @@ inline bool tessellate_canonicalise_ring_runs(std::vector<Point2d>& points) {
       }
       cursor = (cursor + 1u) % count;
     }
+    // The run's closing vertex is also the last segment's far end. Leaving it
+    // at its sampled coordinate would keep that segment slanted even though the
+    // strip mesher has classified the whole run as rectilinear.
+    if (value == 1) {
+      points[cursor][0] = mean;
+    } else {
+      points[cursor][1] = mean;
+    }
     index = cursor;
   }
   return true;

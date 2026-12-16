@@ -751,3 +751,19 @@ TEST_CASE("trimmed tessellation: a seam T-junction refines without duplicate poi
   }
   CHECK(state.mesh.positions.size() >= entry);
 }
+
+TEST_CASE("trimmed tessellation: canonical ring runs include the closing vertex") {
+  // A rectangle whose right and top sides are sampled with a small inward
+  // drift. The canonicaliser classifies the two side runs as rectilinear, but
+  // must also flatten each run's closing vertex; otherwise the last segment of
+  // each run stays slanted and the strip decomposition rejects the ring.
+  std::vector<geom::Point2d> ring = {
+      {0.0, 0.0}, {1.0, 0.0}, {1.0001, 0.5}, {1.0002, 1.0},
+      {1.0003, 1.5}, {0.5, 1.4999}, {0.0, 1.4998}};
+  REQUIRE(geom::detail::tessellate_canonicalise_ring_runs(ring));
+  CHECK(ring[1][0] == ring[2][0]);
+  CHECK(ring[2][0] == ring[3][0]);
+  CHECK(ring[3][0] == ring[4][0]);
+  CHECK(ring[4][1] == ring[5][1]);
+  CHECK(ring[5][1] == ring[6][1]);
+}
