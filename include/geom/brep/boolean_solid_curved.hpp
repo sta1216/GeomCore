@@ -2908,6 +2908,163 @@ inline std::vector<std::vector<std::optional<std::vector<Point2d>>>> curved_bool
   return spans;
 }
 
+// M4o (D1): whole-face decision for a coincident planar pair. Only planar
+// faces with the same unreversed surface direction and a strict nesting of
+// their trimmed regions are handled; every other coplanar contact is left to
+// the SSI coincident diagnosis.
+enum class CurvedBooleanCoplanarAction { none, keep, drop };
+
+struct CurvedBooleanCoplanarPairActions {
+  CurvedBooleanCoplanarAction a = CurvedBooleanCoplanarAction::none;
+  CurvedBooleanCoplanarAction b = CurvedBooleanCoplanarAction::none;
+};
+
+inline double curved_boolean_coplanar_segment_distance(const Point2d& a0, const Point2d& a1,
+                                                       const Point2d& b0,
+                                                       const Point2d& b1) noexcept {
+  const double da_x = a1[0] - a0[0];
+  const double da_y = a1[1] - a0[1];
+  const double db_x = b1[0] - b0[0];
+  const double db_y = b1[1] - b0[1];
+  const double denominator = da_x * db_y - da_y * db_x;
+  const double offset_x = b0[0] - a0[0];
+  const double offset_y = b0[1] - a0[1];
+  if (denominator != 0.0) {
+    const double ta = (offset_x * db_y - offset_y * db_x) / denominator;
+    const double tb = (offset_x * da_y - offset_y * da_x) / denominator;
+    if (ta >= 0.0 && ta <= 1.0 && tb >= 0.0 && tb <= 1.0) return 0.0;
+  }
+  const double dab = face_query_point_segment_distance(a0, b0, b1);
+  const double dae = face_query_point_segment_distance(a1, b0, b1);
+  const double dba = face_query_point_segment_distance(b0, a0, a1);
+  const double dbe = face_query_point_segment_distance(b1, a0, a1);
+  return std::min(std::min(dab, dae), std::min(dba, dbe));
+}
+
+// The outer rings must contain every point of the inner rings, no outer point
+// may lie inside the inner region, and the two boundaries must stay separated
+// by more than the margin. The segment test is also what rejects a tangency
+// at a point that both polygons visit.
+inline bool curved_boolean_coplanar_uv_inside_strict(
+    const std::vector<std::vector<Point2d>>& inner,
+    const std::vector<std::vector<Point2d>>& outer, double margin) noexcept {
+  if (inner.empty() || outer.empty()) return false;
+  for (const std::vector<Point2d>& ring : inner) {
+    if (ring.size() < 3) return false;
+    for (const Point2d& point : ring) {
+      if (!trim_face_uv_inside(outer, point, 0.0)) return false;
+    }
+  }
+  for (const std::vector<Point2d>& ring : outer) {
+    if (ring.size() < 3) return false;
+    for (const Point2d& point : ring) {
+      if (trim_face_uv_inside(inner, point, 0.0)) return false;
+    }
+  }
+  for (const std::vector<Point2d>& inner_ring : inner) {
+    for (std::size_t i = 0; i < inner_ring.size(); ++i) {
+      const Point2d& inner0 = inner_ring[i];
+      const Point2d& inner1 = inner_ring[(i + 1) % inner_ring.size()];
+      for (const std::vector<Point2d>& outer_ring : outer) {
+        for (std::size_t j = 0; j < outer_ring.size(); ++j) {
+          const Point2d& outer0 = outer_ring[j];
+          const Point2d& outer1 = outer_ring[(j + 1) % outer_ring.size()];
+          if (curved_boolean_coplanar_segment_distance(inner0, inner1, outer0, outer1) <=
+              margin) {
+            return false;
+          }
+        }
+      }
+    }
+  }
+  return true;
+}
+
+inline CurvedBooleanCoplanarPairActions curved_boolean_coplanar_actions(
+    const Brep& a, const CurvedBooleanFaceInfo& face_a, const Brep& b,
+    const CurvedBooleanFaceInfo& face_b, SolidBooleanOp op, double tolerance,
+    double scale) {
+  CurvedBooleanCoplanarPairActions actions;
+  // A reversed planar face carries its surface normal in the face flag; only
+  // the canonical unreversed planar representation enters D1.
+  if (a.face(face_a.id).reversed || b.face(face_b.id).reversed) return actions;
+  if (std::get_if<Plane3>(face_a.surface) == nullptr ||
+      std::get_if<Plane3>(face_b.surface) == nullptr) {
+    return actions;
+  }
+  const PlaneFrame& frame_a = face_a.projection.frame;
+  const PlaneFrame& frame_b = face_b.projection.frame;
+  const Vec3d normal_a = frame_a.normal;
+  const Vec3d normal_b = frame_b.normal;
+  if (!(dot(normal_a, normal_b) > 0.0)) return actions;
+  const double angle_limit = std::max(1e-12, tolerance / (2.0 * scale));
+  if (!(norm2(cross(normal_a, normal_b)) <= angle_limit)) return actions;
+  const auto face_on_plane = [tolerance](const CurvedBooleanFaceInfo& face,
+                                         const PlaneFrame& frame) {
+    for (const FaceUvLoop& loop : face.loops) {
+      for (const Point2d& uv : loop.points) {
+        const Point3d point = plane_frame_to_3d(face.projection.frame, uv);
+        if (std::abs(dot(point - frame.origin, frame.normal)) > tolerance) return false;
+      }
+    }
+    return true;
+  };
+  if (!face_on_plane(face_a, frame_b) || !face_on_plane(face_b, frame_a)) return actions;
+  const auto loops_in_frame = [](const CurvedBooleanFaceInfo& face,
+                                 const PlaneFrame& frame) {
+    std::vector<std::vector<Point2d>> loops;
+    loops.reserve(face.loops.size());
+    for (const FaceUvLoop& loop : face.loops) {
+      std::vector<Point2d> ring;
+      ring.reserve(loop.points.size());
+      for (const Point2d& uv : loop.points) {
+        ring.push_back(
+            plane_frame_to_2d(frame, plane_frame_to_3d(face.projection.frame, uv)));
+      }
+      loops.push_back(std::move(ring));
+    }
+    return loops;
+  };
+  const std::vector<std::vector<Point2d>> loops_a = loops_in_frame(face_a, frame_a);
+  const std::vector<std::vector<Point2d>> loops_b = loops_in_frame(face_b, frame_b);
+  const std::vector<std::vector<Point2d>> loops_b_in_a = loops_in_frame(face_b, frame_a);
+  const std::vector<std::vector<Point2d>> loops_a_in_b = loops_in_frame(face_a, frame_b);
+  const double margin = std::max(8.0 * tolerance, 1e-9 * scale);
+  const bool b_inside_a =
+      curved_boolean_coplanar_uv_inside_strict(loops_b_in_a, loops_a, margin);
+  const bool a_inside_b =
+      curved_boolean_coplanar_uv_inside_strict(loops_a_in_b, loops_b, margin);
+  if (a_inside_b == b_inside_a) return actions;
+  const bool a_is_inner = a_inside_b;
+  CurvedBooleanCoplanarAction outer = CurvedBooleanCoplanarAction::none;
+  CurvedBooleanCoplanarAction inner = CurvedBooleanCoplanarAction::none;
+  switch (op) {
+    case SolidBooleanOp::union_:
+      outer = CurvedBooleanCoplanarAction::keep;
+      inner = CurvedBooleanCoplanarAction::drop;
+      break;
+    case SolidBooleanOp::intersection:
+      outer = CurvedBooleanCoplanarAction::drop;
+      inner = CurvedBooleanCoplanarAction::keep;
+      break;
+    case SolidBooleanOp::difference:
+      if (!a_is_inner) return actions;
+      outer = CurvedBooleanCoplanarAction::drop;
+      inner = CurvedBooleanCoplanarAction::drop;
+      break;
+    case SolidBooleanOp::symmetric_difference:
+      return actions;
+  }
+  if (a_is_inner) {
+    actions.a = inner;
+    actions.b = outer;
+  } else {
+    actions.a = outer;
+    actions.b = inner;
+  }
+  return actions;
+}
+
 }  // namespace detail
 
 // Boolean combination of two analytic B-rep solids.
@@ -3309,6 +3466,40 @@ inline Result<CurvedBooleanResult> boolean_solid_curved(const Brep& a, SolidId a
   }
   if (!(scale > 0.0)) scale = 1.0;
 
+  // Decide the strictly nested, same-direction planar pairs before SSI runs.
+  // A handled face is kept or dropped whole, so its other face pairs must not
+  // hand it to the cut machinery. A face selected differently by two pairs is
+  // an overlap D1 does not support and keeps the existing coplanar error.
+  std::vector<detail::CurvedBooleanCoplanarAction> coplanar_a(
+      infos_a.size(), detail::CurvedBooleanCoplanarAction::none);
+  std::vector<detail::CurvedBooleanCoplanarAction> coplanar_b(
+      infos_b.size(), detail::CurvedBooleanCoplanarAction::none);
+  for (std::size_t ia = 0; ia < infos_a.size(); ++ia) {
+    for (std::size_t ib = 0; ib < infos_b.size(); ++ib) {
+      if (!detail::curved_boolean_bounds_overlap(infos_a[ia].bounds, infos_b[ib].bounds,
+                                                 tolerance)) {
+        continue;
+      }
+      const detail::CurvedBooleanCoplanarPairActions pair =
+          detail::curved_boolean_coplanar_actions(a, infos_a[ia], b, infos_b[ib], op,
+                                                  tolerance, scale);
+      const auto none = detail::CurvedBooleanCoplanarAction::none;
+      if (pair.a == none && pair.b == none) continue;
+      const bool conflict_a =
+          pair.a != none && coplanar_a[ia] != none && coplanar_a[ia] != pair.a;
+      const bool conflict_b =
+          pair.b != none && coplanar_b[ib] != none && coplanar_b[ib] != pair.b;
+      if (conflict_a || conflict_b) {
+        record_failure();
+        return Error{Errc::unsupported,
+                     "boolean_solid_curved: coplanar face contact is not supported yet",
+                     infos_a[ia].id.index(), infos_b[ib].id.index()};
+      }
+      if (pair.a != none) coplanar_a[ia] = pair.a;
+      if (pair.b != none) coplanar_b[ib] = pair.b;
+    }
+  }
+
   SsiOptions ssi_options;
   ssi_options.tolerance = tolerance;
   ssi_options.analytic_sphere_plane = false;
@@ -3334,6 +3525,11 @@ inline Result<CurvedBooleanResult> boolean_solid_curved(const Brep& a, SolidId a
         continue;
       }
       ++report.face_pairs;
+
+      if (coplanar_a[ia] != detail::CurvedBooleanCoplanarAction::none ||
+          coplanar_b[ib] != detail::CurvedBooleanCoplanarAction::none) {
+        continue;
+      }
 
       // When a plane has the whole NURBS operand on one closed side it cannot
       // cut that operand: the pair only touches the plane tangentially. Skip
@@ -3541,8 +3737,9 @@ inline Result<CurvedBooleanResult> boolean_solid_curved(const Brep& a, SolidId a
   auto harvest = [&](const Brep& brep, const std::vector<detail::CurvedBooleanFaceInfo>& infos,
                      const std::vector<std::vector<FaceCut>>& cuts,
                      const std::vector<std::vector<CircleCurve3>>& circles,
-                     const std::vector<std::vector<NurbsCurve>>& cut_curves, const TriMesh& other,
-                     bool from_a) -> Result<void> {
+                     const std::vector<std::vector<NurbsCurve>>& cut_curves,
+                     const std::vector<detail::CurvedBooleanCoplanarAction>& coplanar_actions,
+                     const TriMesh& other, bool from_a) -> Result<void> {
     // The operand's faces carry boundary pcurves sampled when it was built, at
     // the tolerance its B-rep records. This cut's tolerance does not refine
     // that stored sampling, so it is the floor under the strict healing window.
@@ -3555,6 +3752,17 @@ inline Result<CurvedBooleanResult> boolean_solid_curved(const Brep& a, SolidId a
     }
     for (std::size_t index = 0; index < infos.size(); ++index) {
       const detail::CurvedBooleanFaceInfo& info = infos[index];
+      const detail::CurvedBooleanCoplanarAction coplanar = coplanar_actions[index];
+      if (coplanar == detail::CurvedBooleanCoplanarAction::drop) {
+        ++report.dropped;
+        continue;
+      }
+      // A retained coplanar cap is kept whole: no cut exists on it, and
+      // reclassifying it against the other operand would reverse the very
+      // membership decision that selected it. It still goes through the normal
+      // split/heal/canonicalization path so its exact arcs and topology keep
+      // agreeing with the retained walls.
+      const bool keep_whole = coplanar == detail::CurvedBooleanCoplanarAction::keep;
       // A whole-cone operand's base rim is the seam-only chart's synthetic
       // bottom side: it arrives as straight chords while the cone's own base
       // cap already carries the exact analytic arcs. Healing both fragments
@@ -3649,47 +3857,55 @@ inline Result<CurvedBooleanResult> boolean_solid_curved(const Brep& a, SolidId a
           record_failure();
           return healed.error();
         }
-        // Classification is a numeric membership test, so a probe point that
-        // lands on the other body's shell is ambiguous. Walk the fragment's
-        // candidates from the deepest inradius inward and take the first answer.
-        bool classified = false;
-        bool other_in = false;
-        for (const Point2d& candidate : detail::curved_boolean_representatives(fragment.loops_uv)) {
-          // The probe is a numeric membership test with an on-surface band. A
-          // fragment that grazes the other body starts out entirely inside that
-          // band, so the band is narrowed until the point falls clearly to one
-          // side; the geometry does not change, only the question gets sharper.
-          bool done = false;
-          for (const double band : {tolerance, 0.25 * tolerance, 0.0625 * tolerance}) {
-            const Result<bool> probe = point_in_tessellation(
-                other, detail::face_uv_eval(info.projection, candidate), band);
-            if (probe.has_value()) {
-              classified = true;
-              other_in = probe.value();
-              done = true;
+        // A kept coplanar cap is already decided: its interior is the side its
+        // unreversed plane points away from (keep_plus false), matching the
+        // original face orientation without any flip.
+        bool keep_plus = false;
+        bool keep_minus = true;
+        if (!keep_whole) {
+          // Classification is a numeric membership test, so a probe point that
+          // lands on the other body's shell is ambiguous. Walk the fragment's
+          // candidates from the deepest inradius inward and take the first answer.
+          bool classified = false;
+          bool other_in = false;
+          for (const Point2d& candidate :
+               detail::curved_boolean_representatives(fragment.loops_uv)) {
+            // The probe is a numeric membership test with an on-surface band. A
+            // fragment that grazes the other body starts out entirely inside that
+            // band, so the band is narrowed until the point falls clearly to one
+            // side; the geometry does not change, only the question gets sharper.
+            bool done = false;
+            for (const double band : {tolerance, 0.25 * tolerance, 0.0625 * tolerance}) {
+              const Result<bool> probe = point_in_tessellation(
+                  other, detail::face_uv_eval(info.projection, candidate), band);
+              if (probe.has_value()) {
+                classified = true;
+                other_in = probe.value();
+                done = true;
+                break;
+              }
+              if (probe.error().code != Errc::numeric_failure) {
+                record_failure();
+                return probe.error();
+              }
+            }
+            if (done) {
               break;
             }
-            if (probe.error().code != Errc::numeric_failure) {
-              record_failure();
-              return probe.error();
-            }
           }
-          if (done) {
-            break;
+          if (!classified) {
+            record_failure();
+            return Error{Errc::numeric_failure,
+                         "boolean_solid_curved: fragment representative lies on the other solid",
+                         info.id.index(), 0u};
           }
+          keep_plus =
+              from_a ? detail::solid_boolean_member(false, other_in, op)
+                     : detail::solid_boolean_member(other_in, false, op);
+          keep_minus =
+              from_a ? detail::solid_boolean_member(true, other_in, op)
+                     : detail::solid_boolean_member(other_in, true, op);
         }
-        if (!classified) {
-          record_failure();
-          return Error{Errc::numeric_failure,
-                       "boolean_solid_curved: fragment representative lies on the other solid",
-                       info.id.index(), 0u};
-        }
-        const bool keep_plus =
-            from_a ? detail::solid_boolean_member(false, other_in, op)
-                   : detail::solid_boolean_member(other_in, false, op);
-        const bool keep_minus =
-            from_a ? detail::solid_boolean_member(true, other_in, op)
-                   : detail::solid_boolean_member(other_in, true, op);
         if (keep_plus == keep_minus) {
           ++report.dropped;
           continue;
@@ -3862,13 +4078,13 @@ inline Result<CurvedBooleanResult> boolean_solid_curved(const Brep& a, SolidId a
   };
 
   const Result<void> harvested_a =
-      harvest(a, infos_a, cuts_a, circles_a, cut_curves_a, mesh_b.value(), true);
+      harvest(a, infos_a, cuts_a, circles_a, cut_curves_a, coplanar_a, mesh_b.value(), true);
   if (!harvested_a.has_value()) {
     record_failure();
     return harvested_a.error();
   }
   const Result<void> harvested_b =
-      harvest(b, infos_b, cuts_b, circles_b, cut_curves_b, mesh_a.value(), false);
+      harvest(b, infos_b, cuts_b, circles_b, cut_curves_b, coplanar_b, mesh_a.value(), false);
   if (!harvested_b.has_value()) {
     record_failure();
     return harvested_b.error();

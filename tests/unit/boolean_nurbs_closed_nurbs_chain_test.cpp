@@ -525,3 +525,97 @@ TEST_CASE("a coarse boolean tolerance heals NURBS slab runs without swallowing n
     }
   }
 }
+
+// M4o (D1): the prism and the box share the bottom cap plane z = 0 (outward
+// normal -z) and the top cap plane z = 2 (outward normal +z). Each prism cap is
+// strictly inside the matching box cap with the same direction. The union is
+// the box and the intersection is the prism; their cap faces must be kept whole
+// rather than cut, healed or classified as coincident fragments.
+TEST_CASE("coplanar box caps: nested same-direction caps select the outer or inner face") {
+  const Brep prism = section_prism();
+  const auto box_result = geom::make_box(geom::Point3d{-1.5, -1.5, 0.0},
+                                         geom::Point3d{1.5, 1.5, 2.0}, 1e-9);
+  REQUIRE(box_result.has_value());
+  const Brep& box = box_result.value();
+  const double prism_volume = 2.0 * std::numbers::pi;
+  const struct {
+    const char* name;
+    geom::SolidBooleanOp op;
+    double expected_volume;
+  } operations[] = {
+      {"intersection", geom::SolidBooleanOp::intersection, prism_volume},
+      {"union", geom::SolidBooleanOp::union_, 18.0},
+  };
+  const auto check_result = [&](const Brep& left, const Brep& right,
+                                const auto& operation, double tolerance) {
+    CAPTURE(tolerance);
+    CAPTURE(operation.name);
+    const auto result = boolean(left, right, operation.op, tolerance);
+    REQUIRE_MESSAGE(result.has_value(), operation.name << ": " << result.error().message);
+    const Brep& brep = result.value();
+    CHECK(brep.face_count() == 6);
+    CHECK(brep.edge_count() == 12);
+    const geom::ValidationReport valid = geom::validate_topology(brep);
+    CHECK_MESSAGE(valid.ok(), operation.name << ": topology is not valid");
+    CHECK(relative_gap(volume_of(brep), operation.expected_volume) <= kPartialRunVolumeGap);
+    check_watertight(operation.name, brep);
+  };
+  for (const double tolerance : {1e-7, 1e-5, 1e-3}) {
+    for (const auto& operation : operations) {
+      check_result(prism, box, operation, tolerance);
+    }
+    const auto empty = boolean(prism, box, geom::SolidBooleanOp::difference, tolerance);
+    REQUIRE_FALSE(empty.has_value());
+    CHECK(empty.error().code == geom::Errc::numeric_failure);
+    CHECK(std::string{empty.error().message} == "boolean_solid_curved: result is empty");
+  }
+  // The outer face belongs to A when the operands are swapped; the face-level
+  // action table must not assume that the outer cap is always on B.
+  for (const auto& operation : operations) {
+    check_result(box, prism, operation, kTolerance);
+  }
+}
+
+// M4o (D1): only strictly nested same-direction planar pairs are handled. The
+// remaining coplanar contacts must keep the existing unsupported diagnosis.
+TEST_CASE("coplanar box caps: unsupported contacts keep the existing coplanar diagnosis") {
+  const Brep prism = section_prism();
+  const auto outer_result = geom::make_box(geom::Point3d{-1.5, -1.5, 0.0},
+                                           geom::Point3d{1.5, 1.5, 2.0}, 1e-9);
+  const auto partial_result = geom::make_box(geom::Point3d{-0.5, -0.5, 0.0},
+                                             geom::Point3d{1.5, 1.5, 2.0}, 1e-9);
+  const auto touching_result = geom::make_box(geom::Point3d{-1.0, -1.0, 0.0},
+                                              geom::Point3d{1.0, 1.0, 2.0}, 1e-9);
+  const auto below_result = geom::make_box(geom::Point3d{-1.5, -1.5, -2.0},
+                                           geom::Point3d{1.5, 1.5, 0.0}, 1e-9);
+  REQUIRE(outer_result.has_value());
+  REQUIRE(partial_result.has_value());
+  REQUIRE(touching_result.has_value());
+  REQUIRE(below_result.has_value());
+  const Brep& outer = outer_result.value();
+  const Brep& partial = partial_result.value();
+  const Brep& touching = touching_result.value();
+  const Brep& below = below_result.value();
+  const auto expect_coplanar_error = [](const geom::Result<Brep>& result) {
+    REQUIRE_FALSE(result.has_value());
+    CHECK(result.error().code == geom::Errc::unsupported);
+    CHECK(std::string{result.error().message} ==
+          "boolean_solid_curved: coplanar face contact is not supported yet");
+  };
+
+  // Cutting an outer coplanar face by the strictly nested inner cap would need
+  // an outer-minus-inner split that D1 deliberately leaves unsupported.
+  expect_coplanar_error(boolean(outer, prism, geom::SolidBooleanOp::difference));
+  expect_coplanar_error(boolean(prism, outer, geom::SolidBooleanOp::symmetric_difference));
+  expect_coplanar_error(boolean(outer, prism, geom::SolidBooleanOp::symmetric_difference));
+
+  // Partial overlap and boundary contact are not strict containment.
+  expect_coplanar_error(boolean(prism, partial, geom::SolidBooleanOp::union_));
+  expect_coplanar_error(boolean(partial, prism, geom::SolidBooleanOp::union_));
+  expect_coplanar_error(boolean(prism, touching, geom::SolidBooleanOp::union_));
+
+  // The box below z = 0 has its top cap on z = 0 with outward normal +z, opposite
+  // to the prism bottom cap; the pair must still be refused as coplanar contact.
+  expect_coplanar_error(boolean(prism, below, geom::SolidBooleanOp::union_));
+  expect_coplanar_error(boolean(below, prism, geom::SolidBooleanOp::union_));
+}
