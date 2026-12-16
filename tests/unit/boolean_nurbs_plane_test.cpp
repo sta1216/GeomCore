@@ -242,3 +242,35 @@ TEST_CASE("nurbs boolean: a backwards-walked cut heals in ring order") {
   // Winding is preserved: the healed ring must keep the sign of the original.
   CHECK(area2(fragment.loops_uv[0]) * before > 0.0);
 }
+
+// M4m: the whole-curve healing phase must stop at the source curve's true end.
+// At a coarse boolean tolerance the welding slack is 8 * 0.064 = 0.512; a run
+// starting at the curve's first point used to walk past the last point into the
+// following ring point (still within the slack of the curve), accept it as the
+// end, and delete it when the run was rebuilt. The point 0.2 past the curve's
+// end must survive the collapse of the whole-curve run.
+TEST_CASE("nurbs boolean: whole-curve healing does not swallow the point after the curve") {
+  const geom::NurbsCurve chain(1, {0.0, 0.0, 1.0, 1.0},
+                               {{0.0, 0.0, 0.0}, {1.0, 0.0, 0.0}}, {1.0, 1.0});
+  REQUIRE(chain.is_valid());
+  geom::CurvedFragment fragment;
+  fragment.loops = {{{0.0, 0.0, 0.0},
+                     {0.5, 0.0, 0.0},
+                     {1.0, 0.0, 0.0},
+                     {1.2, 0.0, 0.0},
+                     {1.2, 1.0, 0.0},
+                     {0.0, 1.0, 0.0}}};
+  fragment.loops_uv = {{{0.0, 0.0}, {0.5, 0.0}, {1.0, 0.0}, {1.2, 0.0}, {1.2, 1.0}, {0.0, 1.0}}};
+  const geom::Result<void> healed =
+      geom::detail::split_solid_heal_fragment_curves(fragment, {chain}, 0.064, 1e-5);
+  REQUIRE(healed.has_value());
+  // The run (0,0,0) -> (1,0,0) collapses to its exact curve span ...
+  REQUIRE(fragment.loops[0].size() == 5u);
+  REQUIRE(fragment.curve_spans[0].size() == 5u);
+  REQUIRE(fragment.curve_spans[0][0].has_value());
+  CHECK(fragment.curve_spans[0][0]->degree() == 1);
+  // ... and the ring point 0.2 past the curve's end is kept, not stitched away.
+  CHECK(fragment.loops[0][2][0] == doctest::Approx(1.2));
+  CHECK(fragment.loops[0][2][1] == doctest::Approx(0.0));
+  CHECK(fragment.loops[0][2][2] == doctest::Approx(0.0));
+}

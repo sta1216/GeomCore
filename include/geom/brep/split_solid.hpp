@@ -706,7 +706,7 @@ inline Result<void> split_solid_heal_fragment_curves(CurvedFragment& fragment,
     const std::pair<double, double> domain = source.domain();
     const Point3d first = source.eval(domain.first);
     const Point3d last = source.eval(domain.second);
-    if (norm2(first - last) <= slack) {
+    if (norm2(first - last) <= curve_slack) {
       split_solid_heal_closed_curve(fragment, source, tolerance);
       continue;
     }
@@ -739,8 +739,8 @@ inline Result<void> split_solid_heal_fragment_curves(CurvedFragment& fragment,
              split_solid_curve_distance(source, point, curve_slack) <= curve_slack;
     };
     const auto parameter_at = [&](const Point3d& point) -> std::optional<double> {
-      if (norm2(point - first) <= slack) return domain.first;
-      if (norm2(point - last) <= slack) return domain.second;
+      if (norm2(point - first) <= curve_slack) return domain.first;
+      if (norm2(point - last) <= curve_slack) return domain.second;
       if (source.degree() == 1) {
         const double fraction = split_solid_curve_fraction(source, point);
         return domain.first + fraction * (domain.second - domain.first);
@@ -774,16 +774,16 @@ inline Result<void> split_solid_heal_fragment_curves(CurvedFragment& fragment,
         // the curve that the collapsed segment follows, so the run's own
         // direction decides whether the stored span is `source` or
         // `source.reversed()`.
-        const bool starts_at_first = norm2(points[i] - first) <= slack;
-        if (!starts_at_first && norm2(points[i] - last) > slack) continue;
+        const bool starts_at_first = norm2(points[i] - first) <= curve_slack;
+        if (!starts_at_first && norm2(points[i] - last) > curve_slack) continue;
         const std::size_t next_forward = (i + 1) % count;
         const std::size_t next_backward = (i + count - 1) % count;
         int direction = 0;
         if (!spans[next_forward].has_value() &&
-            split_solid_curve_distance(source, points[next_forward]) <= slack) {
+            split_solid_curve_distance(source, points[next_forward]) <= curve_slack) {
           direction = 1;
         } else if (!spans[next_backward].has_value() &&
-                   split_solid_curve_distance(source, points[next_backward]) <= slack) {
+                   split_solid_curve_distance(source, points[next_backward]) <= curve_slack) {
           direction = -1;
         }
         if (direction == 0) continue;
@@ -794,19 +794,20 @@ inline Result<void> split_solid_heal_fragment_curves(CurvedFragment& fragment,
         std::size_t steps = 0;
         const Point3d expected_end = starts_at_first ? last : first;
         while (steps + 2 < count) {
+          if (norm2(points[j] - expected_end) <= curve_slack) break;
           const std::size_t next = advance(j);
           if (spans[next].has_value() || (next < arcs.size() && arcs[next].has_value())) {
             // The run may end on a point that already belongs to the next
             // curve's span (the shared corner); accept it when it is the
             // expected end.
-            if (norm2(points[next] - expected_end) <= slack) {
+            if (norm2(points[next] - expected_end) <= curve_slack) {
               j = next;
               ++steps;
             }
             break;
           }
-          if (split_solid_curve_distance(source, points[next]) > slack) {
-            if (norm2(points[next] - expected_end) <= slack) {
+          if (split_solid_curve_distance(source, points[next]) > curve_slack) {
+            if (norm2(points[next] - expected_end) <= curve_slack) {
               j = next;
               ++steps;
             }
@@ -816,7 +817,7 @@ inline Result<void> split_solid_heal_fragment_curves(CurvedFragment& fragment,
           ++steps;
         }
         if (steps == 0) continue;
-        if (norm2(points[j] - expected_end) > slack) continue;
+        if (norm2(points[j] - expected_end) > curve_slack) continue;
         const std::size_t keep = count - steps + 1;
         std::vector<Point3d> kept_points(keep);
         std::vector<Point2d> kept_uv(keep);
@@ -830,7 +831,7 @@ inline Result<void> split_solid_heal_fragment_curves(CurvedFragment& fragment,
         // the payload onto the wrong segments.
         const std::size_t a = direction > 0 ? i : j;
         const std::size_t b = direction > 0 ? j : i;
-        const bool a_is_first = norm2(points[a] - first) <= slack;
+        const bool a_is_first = norm2(points[a] - first) <= curve_slack;
         // Snap the collapsed endpoints onto the curve's own endpoints so both
         // faces of the shared edge carry bit-identical corner points.
         kept_points[0] = a_is_first ? first : last;
